@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GankCam</title>
+<title>ZergVOD</title>
 <link rel="icon" id="fav">
 <style>
 :root{color-scheme:dark light;--bg:#161616;--side:#1d1d1d;--fg:#ececec;--muted:#a6a6a6;--line:#2c2c2c;--hover:#262626;--sel:#2d2d2d;--kill:#57cd80;--death:#ff7070;--accent:#4cc2ff;--tag:#262626}
@@ -291,7 +291,7 @@ $('#statsBtn').onclick = async () => {
   if (!statsShown) return;
   const tbl = (rows, first) => rows && rows.length ? `<table class="tbl"><tr><th>${first}</th><th class="n">Kills</th><th class="n">Deaths</th></tr>${rows.map(r => `<tr><td>${esc(r.label)}</td><td class="n k">${r.kills}</td><td class="n d">${r.deaths}</td></tr>`).join('')}</table>` : '<p class="note">Not enough fights yet.</p>';
   let h = '<div class="wrap"><h2>Stats</h2>';
-  if (!st || !st.total) h += '<p class="meta">Kills and deaths collect here while GankCam records (from your public killboard). Play a while and check back.</p>';
+  if (!st || !st.total) h += '<p class="meta">Kills and deaths collect here while ZergVOD records (from your public killboard). Play a while and check back.</p>';
   else {
     h += `<p class="meta">${st.total} fights since ${new Date(st.since).toLocaleDateString()}</p><p class="score"><b class="k" style="color:var(--kill)">${st.kills}</b> kills &nbsp;&middot;&nbsp; <b style="color:var(--death)">${st.deaths}</b> deaths${st.silver ? ` &nbsp;&middot;&nbsp; ${(st.silver.lost / 1e6).toFixed(1)}M silver lost, ${(st.silver.destroyed / 1e6).toFixed(1)}M destroyed` : ''}</p>`;
     h += '<div class="cols"><div><h3>Against these weapons</h3>' + tbl(st.byFoeWeapon, 'Enemy weapon') + '</div>';
@@ -903,7 +903,7 @@ async function poll() {
     if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
     else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
     if (state.select) { await refresh(); select(state.select); }
-  } catch (e) { offline = true; $('#status').textContent = 'GankCam is not running'; $('#dot').className = 'dot'; }
+  } catch (e) { offline = true; $('#status').textContent = 'ZergVOD is not running'; $('#dot').className = 'dot'; }
 }
 poll(); setInterval(() => { if (!document.hidden) poll(); }, 2500);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); }); // brought to front by the tray or a toast: catch up at once

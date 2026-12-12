@@ -1,4 +1,4 @@
-// The only window GankCam has. Built in code with native controls, themed to match Windows; opens instantly.
+// The only window ZergVOD has. Built in code with native controls, themed to match Windows; opens instantly.
 // Four pages (Recording, Hotkeys, Albion features, Storage) with an Advanced fold; first run asks only three things.
 using System;
 using System.Collections.Generic;
@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace GankCam
+namespace ZergVOD
 {
     class SettingsForm : Form
     {
@@ -29,7 +29,7 @@ namespace GankCam
 
         static readonly string[] Servers = { "americas", "europe", "asia" };
         static readonly int[] Qualities = { 25, 20, 16 };
-        static readonly int[] Fpss = { 30, 60 };
+        static readonly int[] Fpss = { 0, 30, 60 };
         static readonly int[] Lengths = { 30, 60, 120, 180, 300 };
         static readonly string[] Encoders = { "auto", "nvenc", "qsv", "amf", "mf", "x264" };
         static readonly string[] Codecs = { "auto", "h264", "hevc", "av1" };
@@ -60,7 +60,7 @@ namespace GankCam
             this.cfg = cfg;
             this.welcome = welcome;
             using (var g = CreateGraphics()) dpi = g.DpiX / 96f;
-            Text = welcome ? "Welcome to GankCam" : "GankCam settings";
+            Text = welcome ? "Welcome to ZergVOD" : "ZergVOD settings";
             Font = Theme.Body;
             BackColor = Theme.Bg; ForeColor = Theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -73,7 +73,7 @@ namespace GankCam
 
             var o = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(pad, S(20)), BackColor = Theme.Bg };
             Controls.Add(o);
-            Add(o, new Label { Text = welcome ? "Welcome to GankCam" : "GankCam", Font = Theme.Title, AutoSize = true, Margin = new Padding(0) });
+            Add(o, new Label { Text = welcome ? "Welcome to ZergVOD" : "ZergVOD", Font = Theme.Title, AutoSize = true, Margin = new Padding(0) });
             Add(o, new Label { Text = welcome ? "Three things and you're set. Everything else is in Settings later." : status, ForeColor = Theme.SubText, AutoSize = true, Margin = new Padding(0, S(2), 0, S(4)) });
 
             if (welcome)
@@ -85,7 +85,7 @@ namespace GankCam
                 player = Field(t, "Character name", cfg.PlayerName, "In-game name");
                 server = Combo(t, "Server", new[] { "Americas", "Europe", "Asia" }, Array.IndexOf(Servers, (cfg.Server ?? "").ToLowerInvariant()), 0);
                 Section(t, "Storage");
-                Hint(t, "Oldest recordings go to the Recycle Bin when GankCam passes this. Kept ones stay.");
+                Hint(t, "Oldest recordings go to the Recycle Bin when ZergVOD passes this. Kept ones stay.");
                 limit = Combo(t, "Use up to", limits.Select(x => x + " GB" + (x == suggested ? " (suggested)" : "")).ToArray(), Array.IndexOf(limits, cfg.StorageLimitGB > 0 ? cfg.StorageLimitGB : suggested), 0);
             }
             else
@@ -159,7 +159,7 @@ namespace GankCam
             var t = Column();
             Section(t, "Recording", true);
             quality = Combo(t, "Quality", new[] { "Balanced - smaller files", "High", "Ultra - large files" }, Array.IndexOf(Qualities, cfg.Quality), 1);
-            fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 0);
+            fps = Combo(t, "Frame rate", new[] { "Automatic", "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 0);
             clipLen = Combo(t, "Clip length", new[] { "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes" }, Array.IndexOf(Lengths, cfg.BufferSeconds), 2);
             codec = Combo(t, "Format", new[] { "Automatic", "Compatible (H.264)", "Efficient (HEVC)", "Smallest (AV1, newer GPUs)" }, Array.IndexOf(Codecs, (cfg.Codec ?? "auto").ToLowerInvariant()), 0);
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
@@ -170,6 +170,18 @@ namespace GankCam
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
             screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
             HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out when you alt-tab. Uses more CPU than Windowed Fullscreen.");
+            var tune = new LinkLabel { Text = "Fine-tune audio sync", AutoSize = true, Margin = new Padding(0, S(10), 0, 0) };
+            StyleLink(tune);
+            tune.LinkClicked += async (s, e) =>
+            {
+                tune.Enabled = false; tune.Text = "Listening for the test tone...";
+                string msg = await System.Threading.Tasks.Task.Run(() => AudioSync.Calibrate(cfg));
+                if (IsDisposed) return;
+                tune.Enabled = true; tune.Text = "Fine-tune audio sync";
+                MessageBox.Show(this, msg, "ZergVOD");
+            };
+            Span(adv, tune);
+            HintIn(adv, "Optional. Audio is already in sync from the capture clocks. This plays a short soft tone and flashes a small square to measure your output device more exactly.");
             return t;
         }
 
@@ -311,29 +323,29 @@ namespace GankCam
             if (cfg.FeatWebhook && !Webhook.Valid(cfg.WebhookUrl))
             {
                 cfg.FeatWebhook = false;
-                MessageBox.Show(this, "That doesn't look like a Discord webhook URL, so the webhook stays off.\n\nIn Discord: channel settings > Integrations > Webhooks > Copy Webhook URL.", "GankCam");
+                MessageBox.Show(this, "That doesn't look like a Discord webhook URL, so the webhook stays off.\n\nIn Discord: channel settings > Integrations > Webhooks > Copy Webhook URL.", "ZergVOD");
             }
             cfg.StorageLimitGB = limits[Math.Max(0, limit.SelectedIndex)];
             cfg.SessionKeepDays = KeepDays[Math.Max(0, keepDays.SelectedIndex)];
             cfg.MinFreeGB = MinFree[Math.Max(0, minFree.SelectedIndex)];
             cfg.ShrinkOldSessions = shrink.Checked;
             cfg.ScreenFallback = screenFb.Checked;
-            string def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "GankCam");
+            string def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ZergVOD");
             cfg.OutputDir = string.Equals(outDir.Text.Trim(), def, StringComparison.OrdinalIgnoreCase) ? "" : outDir.Text.Trim();
             SetStartup(startup.Checked);
         }
 
         static bool IsStartup()
         {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("GankCam") != null;
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("ZergVOD") != null;
         }
 
         static void SetStartup(bool on)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
-                if (on) k.SetValue("GankCam", "\"" + Application.ExecutablePath + "\"");
-                else if (k.GetValue("GankCam") != null) k.DeleteValue("GankCam");
+                if (on) k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\"");
+                else if (k.GetValue("ZergVOD") != null) k.DeleteValue("ZergVOD");
             }
         }
 
@@ -436,7 +448,7 @@ namespace GankCam
                 if (IsDisposed) return;
                 ffInstall.Enabled = true;
                 UpdateFf();
-                MessageBox.Show(this, "winget couldn't start: " + ex.Message + "\n\nDownload FFmpeg from gyan.dev and put ffmpeg.exe and ffprobe.exe next to GankCam.exe.", "GankCam");
+                MessageBox.Show(this, "winget couldn't start: " + ex.Message + "\n\nDownload FFmpeg from gyan.dev and put ffmpeg.exe and ffprobe.exe next to ZergVOD.exe.", "ZergVOD");
             }
         }
 

@@ -1,5 +1,5 @@
 // Headless end-to-end test + resource measurement:
-//   GankCam.exe --test <seconds> <windowExeRegex> [gameExeForTrack2] [outDir]
+//   ZergVOD.exe --test <seconds> <windowExeRegex> [gameExeForTrack2] [outDir]
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -8,13 +8,13 @@ using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 
-namespace GankCam
+namespace ZergVOD
 {
     static class SelfTest
     {
-        /// GankCam.exe --test-fallback <seconds> <windowExe> <gameExe> <outDir>
-        /// Runs the tray app's restart handling against a recorder. With GANKCAM_FAKE_BLACK=1 the picture counts as black
-        /// (exclusive fullscreen): expect one restart into screen mode and no loop. With GANKCAM_STRESS_RESTART=1 every
+        /// ZergVOD.exe --test-fallback <seconds> <windowExe> <gameExe> <outDir>
+        /// Runs the tray app's restart handling against a recorder. With ZERGVOD_FAKE_BLACK=1 the picture counts as black
+        /// (exclusive fullscreen): expect one restart into screen mode and no loop. With ZERGVOD_STRESS_RESTART=1 every
         /// tick asks for a restart: expect the guard to stop after its limit. Never saves settings.
         public static int RunFallback(Config cfg, string[] args)
         {
@@ -50,7 +50,7 @@ namespace GankCam
             return pass ? 0 : 1;
         }
 
-        /// GankCam.exe --test-replay <windowExe> <outDir> [player] [server]
+        /// ZergVOD.exe --test-replay <windowExe> <outDir> [player] [server]
         /// Replays real killboard events (public API) through the real feature code: automatic clips cut from a live
         /// recording (event times moved to 30 s ago), silver pricing (Albion Data Project), and ZvZ battle linking
         /// at the events' real times. Without a player it picks the killer of a recent guild kill. Settings are not saved.
@@ -194,7 +194,7 @@ namespace GankCam
                 ff.Refresh(); me.Refresh();
                 say(string.Format("ffmpeg  CPU {0:0.0}% of all cores, RAM avg {1} MB, peak {2} MB",
                     100 * (ff.TotalProcessorTime - ffCpu0).TotalSeconds / wall, ffSum / Math.Max(1, n) / 1048576, ffPeak / 1048576));
-                say(string.Format("GankCam CPU {0:0.0}% of all cores, RAM peak {1} MB (private {2} MB)",
+                say(string.Format("ZergVOD CPU {0:0.0}% of all cores, RAM peak {1} MB (private {2} MB)",
                     100 * (me.TotalProcessorTime - meCpu0).TotalSeconds / wall, mePeak / 1048576, me.PrivateMemorySize64 / 1048576));
             }
 

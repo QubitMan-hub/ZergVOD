@@ -9,7 +9,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace GankCam
+namespace ZergVOD
 {
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDeviceEnumerator
@@ -435,11 +435,11 @@ namespace GankCam
         long originFrame;
         volatile bool stop;
 
-        public AudioEngine(Config cfg)
+        public AudioEngine(Config cfg, int fps)
         {
             micInMix = cfg.MicInMix;
             int systemMs, gameMs;
-            AudioSync.Get(cfg, out systemMs, out gameMs);
+            AudioSync.Get(cfg, fps, out systemMs, out gameMs);
             systemAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, systemMs));
             gameAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, gameMs));
             vad = cfg.FeatComms;
@@ -448,7 +448,7 @@ namespace GankCam
             discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
             ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
             mic = new CaptureSource("mic", SourceKind.Microphone, null);
-            string tag = "gankcam_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
+            string tag = "zergvod_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
             for (int i = 0; i < Tracks; i++) Pipes[i] = new PipeOut(tag + "_" + (i + 1));
         }
 

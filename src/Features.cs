@@ -13,7 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace GankCam
+namespace ZergVOD
 {
     /// Plain HTTP with an honest User-Agent, one request at a time and at least a second apart.
     static class Http
@@ -360,12 +360,12 @@ namespace GankCam
                     { "color", kill ? 0x3FB950 : 0xE5534B },
                     { "timestamp", Albion.Time(ev).ToString("o") },
                     { "fields", fields },
-                    { "footer", new Dictionary<string, object> { { "text", "GankCam · data from the public Albion killboard" } } }
+                    { "footer", new Dictionary<string, object> { { "text", "ZergVOD · data from the public Albion killboard" } } }
                 };
                 if (main.Length > 0) embed["thumbnail"] = new Dictionary<string, object> { { "url", "https://render.albiononline.com/v1/item/" + Uri.EscapeDataString(main) + ".png?size=128" } };
-                string payload = new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "username", "GankCam" }, { "embeds", new[] { embed } } });
+                string payload = new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "username", "ZergVOD" }, { "embeds", new[] { embed } } });
 
-                string boundary = "gankcam" + Guid.NewGuid().ToString("N");
+                string boundary = "zergvod" + Guid.NewGuid().ToString("N");
                 Http.Throttle();
                 var req = Http.Request(cfg, cfg.WebhookUrl);
                 req.Method = "POST";
@@ -509,7 +509,7 @@ namespace GankCam
             return d.Exists ? d.GetFiles("*.mp4") : Enumerable.Empty<FileInfo>();
         }
 
-        /// Bytes GankCam's recordings use (sessions, clips, shared copies, callouts).
+        /// Bytes ZergVOD's recordings use (sessions, clips, shared copies, callouts).
         public static long Used(Config cfg)
         {
             long n = 0;

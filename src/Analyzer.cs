@@ -9,7 +9,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace GankCam
+namespace ZergVOD
 {
     static class Albion
     {
@@ -137,7 +137,7 @@ namespace GankCam
             }
             finally
             {
-                lock (status) status[sidecar] = html != null ? (Albion.LastError != null ? "partial: " + Albion.LastError : "done") : (status[sidecar] == "running" ? "The review failed - see GankCam.log." : status[sidecar]);
+                lock (status) status[sidecar] = html != null ? (Albion.LastError != null ? "partial: " + Albion.LastError : "done") : (status[sidecar] == "running" ? "The review failed - see ZergVOD.log." : status[sidecar]);
             }
             return html;
         }
@@ -475,7 +475,7 @@ footer{margin-top:48px;color:var(--muted);font-size:13px}
                 foreach (var m in markers) b.Append("<li><span class=sub>" + Clock(m.Key) + "</span> &nbsp; " + Esc(m.Value) + "</li>");
                 b.Append("</ul>");
             }
-            b.Append("</main><footer>Built by GankCam from the public Albion killboard. Every fight is also a chapter in the VOD.</footer></body></html>");
+            b.Append("</main><footer>Built by ZergVOD from the public Albion killboard. Every fight is also a chapter in the VOD.</footer></body></html>");
             return b.ToString();
         }
 
