@@ -111,7 +111,7 @@ namespace GankCam
             };
         }
 
-        static string CachePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.encoder.txt"); } }
+        static string CachePath { get { return Path.Combine(Program.DataDir, "encoder.txt"); } }
 
         /// Picks the first pipeline that really encodes on this PC (tested against a short desktop capture).
         public static Pipeline PickEncoder(Config cfg, bool forceProbe)

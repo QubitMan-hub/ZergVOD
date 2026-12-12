@@ -1,4 +1,4 @@
-# Builds GankCam.exe with the C# compiler that ships with Windows (.NET Framework 4.x). No SDK needed.
+﻿# Builds GankCam.exe with the C# compiler that ships with Windows (.NET Framework 4.x). No SDK needed.
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -11,7 +11,7 @@ $refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Form
     ForEach-Object { '/r:' + (Join-Path $fw $_) }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
 
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output `
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/win32manifest:$(Join-Path $root 'src\app.manifest')" `
     "/out:$(Join-Path $out 'GankCam.exe')" @refs @src
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 Write-Host "Built $(Join-Path $out 'GankCam.exe')"

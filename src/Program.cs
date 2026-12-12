@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -15,12 +15,18 @@ namespace GankCam
 {
     static class Program
     {
-        public static string ConfigPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.json"); } }
+        // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
+        public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
+        public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
+        public static string ConfigPath { get { return Path.Combine(ConfigDir, "settings.json"); } }
 
         [STAThread]
         static int Main(string[] args)
         {
-            Log.FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.log");
+            Directory.CreateDirectory(ConfigDir); Directory.CreateDirectory(DataDir);
+            Log.FilePath = Path.Combine(DataDir, "GankCam.log");
+            string legacy = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.json"); // v1 kept it next to the exe
+            if (File.Exists(legacy) && !File.Exists(ConfigPath)) { try { File.Move(legacy, ConfigPath); } catch { } }
             bool firstRun = !File.Exists(ConfigPath);
             var cfg = Config.Load(ConfigPath);
 
@@ -37,7 +43,9 @@ namespace GankCam
                 if (!created) { MessageBox.Show("GankCam is already running (see the tray).", "GankCam"); return 0; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApp(cfg, firstRun));
+                var app = new TrayApp(cfg, firstRun || Array.IndexOf(args, "--settings") >= 0);
+                if (Array.IndexOf(args, "--menu") >= 0) app.PreviewMenu(); // design check: pops the tray menu
+                Application.Run(app);
             }
             return 0;
         }
@@ -109,10 +117,11 @@ namespace GankCam
             rec.Notify = (msg, err) => ui.Post(_ => Toast(msg, err), null);
             Ff.Locate(cfg);
 
-            var menu = new ContextMenuStrip();
-            miStatus = new ToolStripMenuItem("GankCam") { Enabled = false };
+            var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
+            menu.HandleCreated += (s, e) => Theme.ApplyFrame(menu.Handle, true);
+            miStatus = new ToolStripMenuItem("GankCam") { Tag = Theme.SubText, Padding = new Padding(0, 4, 0, 4) };
             miClip = new ToolStripMenuItem("Save clip", null, (s, e) => SaveClip());
-            miSession = new ToolStripMenuItem("Start session recording", null, (s, e) => ToggleSession());
+            miSession = new ToolStripMenuItem("Record session", null, (s, e) => ToggleSession());
             miMarker = new ToolStripMenuItem("Add marker", null, (s, e) => Marker());
             miArm = new ToolStripMenuItem("Start buffer now", null, (s, e) => ToggleArm());
             menu.Items.AddRange(new ToolStripItem[] {
@@ -123,6 +132,7 @@ namespace GankCam
                 new ToolStripSeparator(),
                 new ToolStripMenuItem("Exit", null, (s, e) => Quit()) });
             menu.Opening += (s, e) => RefreshMenu();
+            foreach (ToolStripItem it in menu.Items) if (it is ToolStripMenuItem && it != miStatus) it.Padding = new Padding(4, 3, 4, 3);
 
             tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true, Text = "GankCam" };
             tray.DoubleClick += (s, e) => OpenFolder();
@@ -138,6 +148,13 @@ namespace GankCam
 
             if (firstRun || Ff.Ffmpeg == null) ShowSettings();
             else Toast("Running in the tray. It starts recording when Albion opens.\n" + cfg.HotkeySaveClip + " saves the last " + cfg.BufferSeconds + " s.", false);
+        }
+
+        public void PreviewMenu()
+        {
+            var t = new System.Windows.Forms.Timer { Interval = 800 };
+            t.Tick += (s, e) => { t.Stop(); tray.ContextMenuStrip.Show(new Point(400, 300)); };
+            t.Start();
         }
 
         void RegisterKeys()
@@ -163,33 +180,63 @@ namespace GankCam
         {
             if (state == lastIconState) return;
             lastIconState = state;
-            using (var bmp = new Bitmap(32, 32))
+            var old = tray.Icon;
+            tray.Icon = MakeIcon(state, SystemInformation.SmallIconSize.Width);
+            if (old != null) old.Dispose();
+            tray.Text = state == 2 ? "GankCam - recording session" : state == 1 ? "GankCam - buffer on" : "GankCam - waiting for Albion";
+        }
+
+        /// Lens mark drawn at the native tray size: a ring in the taskbar's text colour, the dot carries state.
+        public static Icon MakeIcon(int state, int size)
+        {
+            using (var bmp = new Bitmap(size, size))
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (var ring = new Pen(Color.FromArgb(230, 230, 230), 3)) g.DrawEllipse(ring, 3, 3, 26, 26);
-                Color c = state == 2 ? Color.FromArgb(235, 60, 60) : state == 1 ? Color.FromArgb(70, 200, 110) : Color.FromArgb(120, 120, 120);
-                using (var br = new SolidBrush(c)) g.FillEllipse(br, 9, 9, 14, 14);
+                float w = Math.Max(1.5f, size / 10f), pad = w / 2 + size / 32f;
+                Color ink = Theme.TaskbarLight ? Color.FromArgb(32, 32, 32) : Color.FromArgb(240, 240, 240);
+                using (var ring = new Pen(ink, w)) g.DrawEllipse(ring, pad, pad, size - 2 * pad, size - 2 * pad);
+                Color c = state == 2 ? Color.FromArgb(240, 68, 68) : state == 1 ? Color.FromArgb(58, 196, 108) : Color.FromArgb(Theme.TaskbarLight ? 150 : 140, ink);
+                float d = size * 0.42f;
+                using (var br = new SolidBrush(c)) g.FillEllipse(br, (size - d) / 2, (size - d) / 2, d, d);
                 IntPtr h = bmp.GetHicon();
-                var old = tray.Icon;
-                tray.Icon = (Icon)Icon.FromHandle(h).Clone();
+                var ico = (Icon)Icon.FromHandle(h).Clone();
                 DestroyIcon(h);
-                if (old != null) old.Dispose();
+                return ico;
             }
-            tray.Text = state == 2 ? "GankCam - recording session" : state == 1 ? "GankCam - buffer on" : "GankCam - waiting for Albion";
         }
+
+        static string Friendly(string enc)
+        {
+            if (enc.StartsWith("qsv")) return "Intel Quick Sync";
+            if (enc.StartsWith("nvenc")) return "NVIDIA NVENC";
+            if (enc.StartsWith("amf")) return "AMD AMF";
+            if (enc == "mf") return "Media Foundation";
+            if (enc == "x264") return "x264 on CPU";
+            return enc;
+        }
+
+        string StatusText()
+        {
+            if (rec.Armed) return (rec.InSession ? "Recording session" : "Keeping the last " + Clip(cfg.BufferSeconds)) + "  ·  " + Friendly(rec.EncoderName);
+            if (Ff.Ffmpeg == null) return "FFmpeg missing - open Settings";
+            return "Waiting for Albion";
+        }
+
+        static string Clip(int s) { return s % 60 == 0 ? (s / 60) + (s == 60 ? " minute" : " minutes") : s + " seconds"; }
 
         void RefreshMenu()
         {
-            miStatus.Text = rec.Armed
-                ? (rec.InSession ? "Recording session" : "Buffering last " + cfg.BufferSeconds + " s") + " (" + rec.EncoderName + ")"
-                : Ff.Ffmpeg == null ? "FFmpeg missing - open Settings" : "Waiting for Albion";
-            miClip.Text = "Save clip\t" + cfg.HotkeySaveClip;
-            miSession.Text = (rec.InSession ? "Stop session recording" : "Start session recording") + "\t" + cfg.HotkeyToggleSession;
-            miMarker.Text = "Add marker\t" + cfg.HotkeyMarker;
+            miStatus.Text = StatusText();
+            miStatus.Tag = !rec.Armed ? Theme.SubText : rec.InSession ? Theme.Rec : Theme.Live;
+            miClip.ShortcutKeyDisplayString = cfg.HotkeySaveClip;
+            miSession.Text = rec.InSession ? "Stop session recording" : "Record session";
+            miSession.ShortcutKeyDisplayString = cfg.HotkeyToggleSession;
+            miMarker.ShortcutKeyDisplayString = cfg.HotkeyMarker;
             miClip.Enabled = miMarker.Enabled = rec.Armed;
             miArm.Text = rec.Armed ? "Stop buffer" : "Start buffer now";
+            miArm.Visible = !(rec.Armed && gameSeen); // only offer manual control when Albion isn't driving it
         }
 
         void Background(Action a)
@@ -307,7 +354,8 @@ namespace GankCam
         {
             if (open != null) { open.Activate(); return; }
             keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
-            open = new SettingsForm(cfg);
+            open = new SettingsForm(cfg, StatusText());
+            open.Icon = MakeIcon(rec.Armed ? (rec.InSession ? 2 : 1) : 0, 32);
             open.FormClosed += (s, e) =>
             {
                 bool saved = open.DialogResult == DialogResult.OK;
