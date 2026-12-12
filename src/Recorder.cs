@@ -752,11 +752,11 @@ namespace ZergVOD
                 cur = InProgress(done);
                 var all = new List<SegEntry>(done);
                 if (cur.End > cur.Start) all.Add(cur);
-                if (all.Count == 0) { LastError = "Buffer is still empty"; return null; }
+                if (all.Count == 0) { LastError = "Nothing recorded yet. Try again in a few seconds."; return null; }
                 double end = Math.Min(to, all[all.Count - 1].End);
                 double start = double.IsNaN(from) ? end - lastSeconds : from;
                 start = Math.Max(start, all[0].Start);
-                if (end - start < 1) { LastError = "That moment is no longer in the buffer"; return null; }
+                if (end - start < 1) { LastError = "That moment is too long ago to save"; return null; }
                 chosen = all.Where(s => s.End > start && s.Start < end).ToList();
                 from = start; to = end;
             }

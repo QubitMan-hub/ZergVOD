@@ -28,12 +28,12 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 
 | Default hotkey | What it does |
 |---|---|
-| **Alt+F10** | Save the last 2 minutes as a clip (you hear a short sound) |
-| **Alt+F9** | Start/stop recording the whole session |
+| **Alt+F9** | Start recording; press again to stop and save. Nothing records until you press it |
+| **Alt+F10** | While recording, save the last 2 minutes as a clip (you hear a short sound) |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
 - **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for ZergVOD. In exclusive **Fullscreen** it switches to recording the screen by itself and masks the picture after it detects that Albion lost focus; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
-- **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
+- **Tray icon:** grey means ready (press Alt+F9 to record), red means recording. If you turn on **Always keep the last 2 minutes while Albion is open** in Settings, green means it is keeping them: Alt+F10 then saves a clip at any time, without a session, at the cost of about 6% CPU the whole time Albion is open. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\ZergVOD\Clips` and `Videos\ZergVOD\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
 
@@ -101,7 +101,7 @@ All optional, all in **Settings > Albion features**. Session review and the draw
 |---|---|---|
 | **Session review** (on) | Kills and deaths become chapters, clips and a breakdown (above) | One killboard check every 4 min while recording |
 | **Drawing tools** (on) | Draw calls, zones and roles on the video (above) | Nothing until you press Draw |
-| **Automatic kill and death clips** | Saves a clip of every kill and death, 25 s before to 8 s after, without pressing anything | Killboard check every minute while Albion runs; the clip buffer grows to 10 minutes (about 0.75 GB in `%TEMP%`) so a clip is still there when the killboard catches up |
+| **Automatic kill and death clips** | Saves a clip of every kill and death, 25 s before to 8 s after, without pressing anything | Killboard check every minute while recording; the clip buffer grows to 10 minutes (about 0.75 GB in `%TEMP%`) so a clip is still there when the killboard catches up |
 | **Silver cost** | Prices the gear in each fight with [Albion Data Project](https://www.albion-online-data.com/) market prices: "Gear lost: 933k silver", plus a session total | A handful of price lookups per review, cached for 6 hours |
 | **Weak-spot stats** | Keeps your fights across sessions and shows what keeps killing you: by enemy weapon, by your build, by fight size, repeat killers. **Stats** in Recordings | A small `stats.json` |
 | **ZvZ battles** | Links official battle reports to the session: guild kills and guildmate deaths, listed under the video | A few lookups after each session |
@@ -225,6 +225,32 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 - **Exclusive fullscreen** can hand window capture a black picture. If ZergVOD sees two 10 s stretches of pure black while Albion fills its monitor, it switches to recording that monitor, and checks the foreground window five times a second. A few frames of another window can appear before the black mask takes effect. For window-only capture, turn off the screen fallback in Settings > Recording > Advanced. If Albion goes back to windowed, so does ZergVOD. Other recorders such as Medal and OBS's Game Capture load code into the game to grab its frames; Albion's rules rule that out, so ZergVOD records the screen instead. Monitor capture can also include notifications drawn over the game.
 - **The recorder never restarts in a loop:** restarts back off (5, 10, 20 s) and stop after 3 in 10 minutes, with one notification.
 - ffmpeg runs inside a Windows job object, so it never outlives ZergVOD.
+
+## Updates and release signing
+
+ZergVOD checks GitHub's public releases list shortly after it starts and every 6 hours (turn it off with
+**Tell me when a new version is out** in Settings). When there is a newer version, Recordings shows
+**Update now**. The updater installs a file only if all of these hold:
+
+- its SHA-256 matches `ZergVOD.exe.sha256` from the release
+- `ZergVOD.exe.sig` is a valid RSA-3072 signature (PKCS#1 v1.5, SHA-256) of the exe, made with the
+  release key whose public half is pinned in `src/Updater.cs` (`Signature.PinnedKey`)
+- it is a newer version than the one running
+
+A checksum alone only proves the file arrived intact. The signature proves it came from the release key,
+which is not stored with the release files: it lives only in the `ZERGVOD_SIGNING_KEY` Actions secret
+(used only by `.github/workflows/release.yml`) and in the owner's offline backup. The workflow releases
+only `v*` tags whose commit is on `main`, refuses to publish if the self-tests fail, and checks the new
+signature against the pinned key before publishing. A repository ruleset lets only the owner create `v*` tags.
+
+**Rotating the key** (if it may have leaked, or to replace it):
+
+1. Make a new key pair (RSA, 3072 bits or more) and keep the private key offline.
+2. Put the new public key in `Signature.PinnedKey` and release that version **signed with the old key**,
+   so existing installs accept it.
+3. Replace the `ZERGVOD_SIGNING_KEY` secret with the new private key. Releases after this are signed with it.
+4. If the old key leaked, skip step 2: friends download the new version by hand once, because a leaked key
+   must not be trusted for the hand-over.
 
 ## Building and testing
 

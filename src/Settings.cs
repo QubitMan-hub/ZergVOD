@@ -153,6 +153,8 @@ namespace ZergVOD
             ClientSize = new Size(size.Width + 2 * pad, size.Height + S(20) + S(18));
         }
 
+        static string Minutes(int s) { return s % 60 == 0 ? (s / 60) + (s == 60 ? " minute" : " minutes") : s + " seconds"; }
+
         void Add(TableLayoutPanel o, Control c) { o.RowCount++; o.Controls.Add(c, 0, o.RowCount - 1); }
 
         TableLayoutPanel RecordingPage()
@@ -166,8 +168,8 @@ namespace ZergVOD
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
             startup = ToggleRow(t, "Start with Windows", IsStartup());
-            autoRec = ToggleRow(t, "Record automatically when Albion opens", cfg.AutoArm);
-            Hint(t, "Off: nothing records until you press the record hotkey (Alt+F9), and the same key stops it.");
+            autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm);
+            Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 6% CPU) runs the whole time Albion is open.");
             updates = ToggleRow(t, "Tell me when a new version is out", cfg.CheckUpdates);
 
             var adv = Fold(t);

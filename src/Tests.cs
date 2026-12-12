@@ -1,0 +1,134 @@
+// Checks that need no GPU, no game and no network, so they run on a CI runner before every release:
+//   ZergVOD.exe --unit <results.txt>     exit code 0 = all passed
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace ZergVOD
+{
+    static class UnitTests
+    {
+        static StringBuilder log;
+        static int failed;
+
+        static void Check(string name, bool ok, string detail = null)
+        {
+            log.AppendLine((ok ? "PASS " : "FAIL ") + name + (ok || detail == null ? "" : ": " + detail));
+            if (!ok) failed++;
+        }
+
+        static void Try(string name, Action a)
+        {
+            try { a(); } catch (Exception e) { Check(name, false, e.GetType().Name + ": " + e.Message); }
+        }
+
+        public static int Run(string outFile)
+        {
+            log = new StringBuilder(); failed = 0;
+            string tmp = Path.Combine(Path.GetTempPath(), "zergvod-unit-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                Try("killboard parsing", Killboard);
+                Try("chapters", () => Chapters(tmp));
+                Try("signatures", Signatures);
+                Try("settings migration", () => Migration(tmp));
+            }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+            log.AppendLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
+            File.WriteAllText(outFile, log.ToString());
+            return failed == 0 ? 0 : 1;
+        }
+
+        static void Killboard()
+        {
+            // the shape of an event from gameinfo.albiononline.com, trimmed
+            var ev = Json.Parse("{\"TimeStamp\":\"2026-12-13T02:58:34.1234567891Z\",\"Killer\":{\"Name\":\"QubitMan\",\"Equipment\":{\"MainHand\":{\"Type\":\"T8_2H_CLAYMORE@3\"},\"Head\":null}},"
+                + "\"Victim\":{\"Name\":\"Someone\"},\"Participants\":[{\"Name\":\"A\"},{\"Name\":\"B\"}]}");
+            var t = Albion.Time(ev);
+            Check("timestamp with 10 fraction digits", t == new DateTime(2026, 12, 13, 2, 58, 34, DateTimeKind.Utc).AddTicks(1234567), t.ToString("o"));
+            Check("timestamp is UTC", t.Kind == DateTimeKind.Utc || t.Kind == DateTimeKind.Unspecified);
+            Check("missing timestamp", Albion.Time(Json.Parse("{}")) == DateTime.MinValue);
+            var eq = Json.Get(ev, "Killer", "Equipment");
+            Check("item type", Albion.Item(eq, "MainHand") == "T8_2H_CLAYMORE@3");
+            Check("empty slot", Albion.Item(eq, "Head") == "");
+            Check("pretty item", Albion.Pretty("T8_2H_CLAYMORE@3") == "T8.3 Claymore", Albion.Pretty("T8_2H_CLAYMORE@3"));
+            Check("pretty item, no enchant", Albion.Pretty("T4_MAIN_SWORD") == "T4.0 Sword", Albion.Pretty("T4_MAIN_SWORD"));
+            Check("arrays come back as object[]", Json.Get(ev, "Participants") is object[]);
+            Check("nested string", Json.Str(ev, "Victim", "Name") == "Someone");
+        }
+
+        static void Chapters(string tmp)
+        {
+            string f = Path.Combine(tmp, "meta.txt");
+            Ff.WriteChapters(f, new List<KeyValuePair<double, string>>
+            {
+                new KeyValuePair<double, string>(65, "Death = lesson; #1"),
+                new KeyValuePair<double, string>(12.5, "Kill"),
+                new KeyValuePair<double, string>(500, "after the end"),
+            }, 120);
+            string s = File.ReadAllText(f);
+            Check("header", s.StartsWith(";FFMETADATA1\n"));
+            Check("a Start chapter is added", s.Contains("START=0\nEND=12500\ntitle=Start"));
+            Check("chapters are sorted", s.IndexOf("title=Kill") < s.IndexOf("title=Death"));
+            Check("last chapter ends at the video end", s.Contains("START=65000\nEND=120000"));
+            Check("special characters escaped", s.Contains("title=Death \\= lesson\\; \\#1"), s);
+            Check("marks past the end are dropped", !s.Contains("after the end"));
+            Ff.WriteChapters(f, new List<KeyValuePair<double, string>>(), 60);
+            Check("no chapters", File.ReadAllText(f) == ";FFMETADATA1\n");
+        }
+
+        static void Signatures()
+        {
+            byte[] exe = Encoding.UTF8.GetBytes("pretend this is ZergVOD.exe");
+            using (var good = new RSACryptoServiceProvider(3072))
+            using (var other = new RSACryptoServiceProvider(3072))
+            using (var small = new RSACryptoServiceProvider(1024))
+            {
+                good.PersistKeyInCsp = false; other.PersistKeyInCsp = false; small.PersistKeyInCsp = false;
+                string pub = good.ToXmlString(false);
+                string sig;
+                using (var sha = SHA256.Create()) sig = Convert.ToBase64String(good.SignData(exe, sha));
+                Check("valid signature accepted", Signature.Verify(exe, sig, pub));
+                var changed = (byte[])exe.Clone(); changed[0] ^= 1;
+                Check("changed file refused", !Signature.Verify(changed, sig, pub));
+                string wrong;
+                using (var sha = SHA256.Create()) wrong = Convert.ToBase64String(other.SignData(exe, sha));
+                Check("other key refused", !Signature.Verify(exe, wrong, pub));
+                Check("empty signature refused", !Signature.Verify(exe, "", pub));
+                Check("garbage signature refused", !Signature.Verify(exe, "not base64!", pub));
+                string weak;
+                using (var sha = SHA256.Create()) weak = Convert.ToBase64String(small.SignData(exe, sha));
+                Check("keys under 3072 bits refused", !Signature.Verify(exe, weak, small.ToXmlString(false)));
+            }
+            using (var pinned = new RSACryptoServiceProvider())
+            {
+                pinned.PersistKeyInCsp = false;
+                pinned.FromXmlString(Signature.PinnedKey);
+                Check("pinned key is a 3072-bit public key", pinned.KeySize == 3072 && pinned.PublicOnly);
+            }
+        }
+
+        static void Migration(string tmp)
+        {
+            // settings as 1.2 wrote them: 30 fps default, recording started when Albion opened
+            string f = Path.Combine(tmp, "settings.json");
+            File.WriteAllText(f, "{\"ConfigVersion\":4,\"Fps\":30,\"AutoArm\":true,\"PlayerName\":\"QubitMan\",\"Server\":\"asia\",\"Codec\":\"hevc\"}");
+            var c = Config.Load(f);
+            Check("version brought up to date", c.ConfigVersion == Config.CurrentVersion, c.ConfigVersion.ToString());
+            Check("30 fps becomes automatic", c.Fps == 0);
+            Check("recording becomes hotkey-only", !c.AutoArm);
+            Check("update check on by default", c.CheckUpdates);
+            Check("player kept", c.PlayerName == "QubitMan" && c.Server == "asia");
+            Check("written back", File.ReadAllText(f).Contains("\"CheckUpdates\""));
+            File.WriteAllText(f, "{\"ConfigVersion\":6,\"Fps\":30,\"AutoArm\":true,\"CheckUpdates\":false}");
+            c = Config.Load(f);
+            Check("current settings left alone", c.Fps == 30 && c.AutoArm && !c.CheckUpdates);
+            File.WriteAllText(f, "{ not json");
+            c = Config.Load(f);
+            Check("broken file falls back to defaults", !c.AutoArm && c.CheckUpdates);
+        }
+    }
+}

@@ -11,6 +11,32 @@ namespace ZergVOD
 {
     /// Looks for a newer release on GitHub (public API, honest User-Agent, nothing about the user is sent)
     /// and installs it on request: download, check its SHA-256, swap the exe, restart.
+    /// Release signatures: RSA-3072, PKCS#1 v1.5 over SHA-256 of ZergVOD.exe, base64 in ZergVOD.exe.sig.
+    /// The private key lives outside GitHub's release files (a secret used only by the release workflow),
+    /// so a checksum from the same release is not enough: an update must be signed by this key.
+    static class Signature
+    {
+        public const string PinnedKey = "<RSAKeyValue><Modulus>rxnoSU1DQgX8Sk+asaGjfsbITc6Zcn6OqRGRmH4xIpcanFTafa/pJ180353LkkpW/r3oxp6R2//6vz/De6Vd32IDlu/V7n1iYBFMCZU7D9Xy1UROfQh+eWfjdgzrWDWgTCER1e3AzSsxGLR2+5CnY4xD68x4gUlbQyMBv+1hHk21wgGBq5PZ33VzwHf9VJIdfE3u/F11OL3uh9x/ruMGt6vQHlXTJq5VGilQkKhEVaMQeDeqXo1b9BZAA38EXWrgChvRcf7cOnwCgH2Mio4oWF3gId8+uNFHkPMc1Z9zuvNrhVDvyM6jHky3zn8/N6J+++JEwyFr+1s+dJqTsZwVMKcvpxrX5Fh8KzOE7clYgEGPI5VA7Vo0Wq/aAq/ZgAwGCg5MXqPgzURPcVVnAQoHyFzTCNUMF78BsFi2y3WO81H78uLc1Z9sPIAvZIRc+vbv/rJz4QgWRflMgWc5gGeUPFGJZts0V+4ljbF0PONkcnlB2xb5FCa7Xf/6ykh9q9AF</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+
+        public static bool Verify(byte[] data, string sigBase64, string publicKeyXml)
+        {
+            try
+            {
+                byte[] sig = Convert.FromBase64String((sigBase64 ?? "").Trim());
+                using (var rsa = new RSACryptoServiceProvider())
+                {
+                    rsa.PersistKeyInCsp = false;
+                    rsa.FromXmlString(publicKeyXml);
+                    if (rsa.KeySize < 3072) return false;
+                    using (var sha = SHA256.Create()) return rsa.VerifyData(data, sha, sig);
+                }
+            }
+            catch { return false; }
+        }
+
+        public static bool VerifyFile(string file, string sigFile) { return Verify(File.ReadAllBytes(file), File.ReadAllText(sigFile), PinnedKey); }
+    }
+
     static class Updater
     {
         static string Api
@@ -24,7 +50,7 @@ namespace ZergVOD
 
         public static string Latest;   // newer version on GitHub, or null
         public static string Status = ""; // "", "downloading", "error: ..."
-        static string exeUrl, shaUrl;
+        static string exeUrl, shaUrl, sigUrl;
         static int installing;
 
         public static void Start(Config cfg)
@@ -55,7 +81,7 @@ namespace ZergVOD
                 string tag = (Json.Get(d, "tag_name") as string ?? "").TrimStart('v', 'V');
                 Version remote, local;
                 if (!Version.TryParse(tag, out remote) || !Version.TryParse(Program.Version, out local) || remote <= local) return;
-                string exe = null, sha = null;
+                string exe = null, sha = null, sig = null;
                 var assets = Json.Get(d, "assets") as System.Collections.IEnumerable; // object[] from the parser
                 if (assets != null)
                     foreach (var a in assets)
@@ -63,9 +89,10 @@ namespace ZergVOD
                         string name = Json.Get(a, "name") as string, url = Json.Get(a, "browser_download_url") as string;
                         if (name == "ZergVOD.exe") exe = url;
                         else if (name == "ZergVOD.exe.sha256") sha = url;
+                        else if (name == "ZergVOD.exe.sig") sig = url;
                     }
-                if (exe == null || sha == null) { Log.Info("update " + tag + " has no ZergVOD.exe yet"); return; }
-                exeUrl = exe; shaUrl = sha; Latest = tag;
+                if (exe == null || sha == null || sig == null) { Log.Info("update " + tag + " is missing ZergVOD.exe, its checksum or its signature: not offered"); return; }
+                exeUrl = exe; shaUrl = sha; sigUrl = sig; Latest = tag;
                 Log.Info("update available: " + tag);
             }
             catch (Exception e) { Log.Info("update check: " + e.Message); }
@@ -96,6 +123,15 @@ namespace ZergVOD
                     using (var sha = SHA256.Create()) using (var fs = File.OpenRead(file))
                         got = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
                     if (got != want) throw new Exception("the download didn't match its checksum");
+                    string signature;
+                    using (var resp = Http.Request(cfg, sigUrl).GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream()))
+                        signature = sr.ReadToEnd();
+                    if (!Signature.Verify(File.ReadAllBytes(file), signature, Signature.PinnedKey))
+                    {
+                        try { File.Delete(file); } catch { }
+                        throw new Exception("its signature isn't from ZergVOD's release key, so it was not installed");
+                    }
                     if (AssemblyName.GetAssemblyName(file).Version < Version.Parse(Latest)) throw new Exception("the download is an older version");
 
                     // a running exe can be renamed but not overwritten: move it aside, put the new one in its place
