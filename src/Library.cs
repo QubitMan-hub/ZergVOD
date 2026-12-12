@@ -347,7 +347,7 @@ namespace ZergVOD
                     Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method);
                     return;
                 case "/favicon.png":
-                    using (var ico = TrayApp.MakeIcon(1, 64)) using (var bmp = ico.ToBitmap()) using (var ms = new MemoryStream())
+                    using (var bmp = TrayApp.DrawMark(64, TrayApp.Gold, TrayApp.Gold, false, true)) using (var ms = new MemoryStream())
                     { bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png); Send(s, 200, "image/png", ms.ToArray(), null, method); }
                     return;
                 case "/api/state":

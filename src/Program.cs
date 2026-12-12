@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.4.1";
+        public const string Version = "1.5.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -479,6 +479,17 @@ namespace ZergVOD
             {
                 retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
             }
+            if (!cfg.AutoArm && manualArm && rec.Armed)
+            {
+                // hotkey recording: when Albion closes, finish and save instead of recording an empty screen
+                if (running) gameSeen = true;
+                else if (gameSeen)
+                {
+                    gameSeen = false; manualArm = false; busy = true;
+                    Background(() => { try { if (rec.InSession) rec.StopSession(); rec.Disarm(); } finally { busy = false; } });
+                    Toast("Albion closed: recording stopped and saved.", false);
+                }
+            }
             if (cfg.AutoArm && Ff.Ffmpeg != null)
             {
                 if (running && !rec.Armed && Environment.TickCount - retryAt >= 0) { gameSeen = true; Arm(); }
@@ -555,7 +566,7 @@ namespace ZergVOD
 
         void SaveClip()
         {
-            if (!rec.Armed) { Toast("Buffer isn't running yet.", true); return; }
+            if (!rec.Armed) { Toast("Not recording. Press " + cfg.HotkeyToggleSession + " to start.", true); return; }
             Background(() =>
             {
                 string p = rec.SaveClip(Activities.ClipSeconds(cfg));
@@ -568,9 +579,11 @@ namespace ZergVOD
         {
             if (rec.InSession)
             {
-                Background(() => rec.StopSession());
+                bool stopAll = !cfg.AutoArm && manualArm; // hotkey mode: the same key stops everything
+                if (stopAll) { manualArm = false; gameSeen = false; busy = true; }
+                Background(() => { try { rec.StopSession(); if (stopAll) rec.Disarm(); } finally { if (stopAll) busy = false; } });
                 if (cfg.ClipSound) Sfx.Play("stop");
-                Toast("Session stopped - saving...", false);
+                Toast(stopAll ? "Recording stopped - saving..." : "Session stopped - saving...", false);
             }
             else
             {
@@ -588,7 +601,7 @@ namespace ZergVOD
                         if (rec.StartSession()) ui.Post(_ =>
                         {
                             if (cfg.ClipSound) Sfx.Play("start");
-                            Toast("Session recording started", false);
+                            Toast(cfg.AutoArm ? "Session recording started" : "Recording. " + cfg.HotkeySaveClip + " saves a clip, " + cfg.HotkeyToggleSession + " stops.", false);
                         }, null);
                     }
                     finally { busy = false; }

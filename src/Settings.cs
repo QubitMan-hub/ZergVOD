@@ -18,7 +18,7 @@ namespace ZergVOD
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, limit, keepDays, minFree;
-        Toggle micMix, sound, startup, shrink, screenFb;
+        Toggle micMix, sound, startup, shrink, screenFb, autoRec;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
@@ -61,6 +61,7 @@ namespace ZergVOD
             this.welcome = welcome;
             using (var g = CreateGraphics()) dpi = g.DpiX / 96f;
             Text = welcome ? "Welcome to ZergVOD" : "ZergVOD settings";
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             Font = Theme.Body;
             BackColor = Theme.Bg; ForeColor = Theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -165,6 +166,8 @@ namespace ZergVOD
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
             startup = ToggleRow(t, "Start with Windows", IsStartup());
+            autoRec = ToggleRow(t, "Record automatically when Albion opens", cfg.AutoArm);
+            Hint(t, "Off: nothing records until you press the record hotkey (Alt+F9), and the same key stops it.");
 
             var adv = Fold(t);
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
@@ -313,7 +316,7 @@ namespace ZergVOD
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
                 || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms;
             cfg.Encoder = enc; cfg.Codec = cod;
-            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked;
+            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;
             cfg.PlayerName = player.Text.Trim();

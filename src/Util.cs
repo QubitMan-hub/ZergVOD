@@ -99,7 +99,7 @@ namespace ZergVOD
             AudioBitrateKbps = 160;
             GameExe = "Albion-Online.exe";
             CaptureWindowExe = "";
-            AutoArm = true;
+            AutoArm = false; // nothing records until the hotkey
             HotkeySaveClip = "Alt+F10";
             HotkeyToggleSession = "Alt+F9";
             HotkeyMarker = "Alt+F8";
@@ -127,7 +127,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 5;
+        public const int CurrentVersion = 6;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -189,6 +189,11 @@ namespace ZergVOD
             {
                 // 1.2.1 and 1.2.2 defaulted to 30 fps; automatic now picks 60 on a graphics-card encoder
                 if (c.Fps == 30) c.Fps = 0;
+                c.ConfigVersion = 5;
+            }
+            if (c.ConfigVersion < 6)
+            {
+                c.AutoArm = false; // 1.5: recording starts and stops only with the hotkey (a setting turns automatic back on)
                 c.ConfigVersion = CurrentVersion;
             }
             c.Save(path); // writes new keys back so friends can see every option
