@@ -2,6 +2,8 @@
 
 A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts buffering when Albion opens, and saves the last 2 minutes when you press a key. It can also record whole sessions and turn them into a VOD review: every kill and death from the killboard becomes a chapter, a highlight clip and a short coach-style breakdown.
 
+**[⬇ Download GankCam.exe](https://github.com/QubitMan-hub/GankCam/releases/latest/download/GankCam.exe)** (Windows 10/11, about 280 KB) · [all releases](https://github.com/QubitMan-hub/GankCam/releases)
+
 - **Light.** One small exe (about 280 KB) that drives `ffmpeg.exe`. The game is captured on the GPU with no CPU copy, and the clip buffer lives on disk, not in RAM. See [Measured cost](#measured-cost).
 - **Plays by Albion's rules.** Capture uses Windows Graphics Capture (`gfxcapture`), the same API as the Snipping Tool. Nothing is injected into the game, nothing is read from it, and nothing happens live. See [Fair play](#fair-play).
 - **Separate audio tracks** in every clip, so you can mute comms or boost the game when editing:
@@ -25,7 +27,7 @@ A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts 
    ```
 
    Or skip this step: GankCam's settings window has an **Install FFmpeg** button, and a **Locate...** link if you already have FFmpeg somewhere else.
-2. **Get GankCam.exe.** Either use the exe a friend sent you, or build it yourself (no SDK needed: it uses the C# compiler built into Windows):
+2. **Get GankCam.exe.** [Download it here](https://github.com/QubitMan-hub/GankCam/releases/latest/download/GankCam.exe): the link always gives the newest version. Or use the exe a friend sent you, or build it yourself (no SDK needed: it uses the C# compiler built into Windows):
 
    ```powershell
    git clone https://github.com/QubitMan-hub/GankCam; cd GankCam; .\build.ps1
