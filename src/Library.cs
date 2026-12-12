@@ -142,7 +142,9 @@ namespace ZergVOD
             string url = "http://127.0.0.1:" + port + "/?t=" + token + (id != null ? "#" + id : "");
             string edge = FindEdge();
             if (edge == null) { Process.Start(url); return; }
-            string profile = Path.Combine(Program.DataDir, "viewer");
+            // a fresh profile: the old "viewer" one came over from GankCam with its icon cached
+            string profile = Path.Combine(Program.DataDir, "window");
+            if (w == IntPtr.Zero) try { var old = Path.Combine(Program.DataDir, "viewer"); if (Directory.Exists(old)) Directory.Delete(old, true); } catch { }
             var psi = new ProcessStartInfo(edge, "--app=\"" + url + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
                 + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication --window-size=1400,880") { UseShellExecute = false };
             if (w == IntPtr.Zero) { Process.Start(psi); return; }

@@ -167,7 +167,7 @@ const when = (name, iso) => { const m = /(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)/.ex
   return d.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric', month: 'short'}) + ' \u00b7 ' + d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'}); };
 
 let openPanel = new URLSearchParams(location.search).get('p'), offline = false, items = [], filter = 'all', cur = null, state = {}, ver = null, curJob = null;
-$('#fav').href = url('/favicon.png', {});
+$('#fav').href = url('/favicon.png', {v: 2});
 
 document.querySelectorAll('.seg [data-f]').forEach(b => b.onclick = () => {
   filter = b.dataset.f; document.querySelectorAll('.seg [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); renderList(); });

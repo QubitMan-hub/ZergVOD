@@ -10,23 +10,24 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.5.1";
+        public const string Version = "1.5.2";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
         public static string ConfigPath { get { return Path.Combine(ConfigDir, "settings.json"); } }
 
-        const string OldName = "GankCam"; // this app's name before 1.3
+        const string OldName = "GankCam"; // this app's name before 1.3, only used to move old settings over
 
         /// Moves settings, data, the default recordings folder and the startup entry over from the old name, once.
         static void MigrateOldName(Config cfg)
         {
+            try { File.Delete(Path.Combine(DataDir, OldName + ".log")); } catch { }
             if (string.IsNullOrEmpty(cfg.OutputDir))
             {
                 string videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
