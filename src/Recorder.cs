@@ -185,6 +185,7 @@ namespace GankCam
         public readonly List<KeyValuePair<DateTime, string>> Markers = new List<KeyValuePair<DateTime, string>>();
         public Action<string, bool> Notify = delegate { };
         public string LastError = "";
+        public volatile string LastSaved; // newest clip/session, for "click the toast to watch it"
         readonly object lk = new object();
 
         // session state
@@ -402,6 +403,7 @@ namespace GankCam
             try { Directory.Delete(tmp, true); } catch { }
             if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
             Log.Info("clip saved " + outp);
+            LastSaved = outp;
             return outp;
         }
 
@@ -510,10 +512,11 @@ namespace GankCam
                 string sidecar = Path.Combine(Path.GetDirectoryName(outp), name + ".session.json");
                 File.WriteAllText(sidecar, Json.Pretty(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(side)));
                 Log.Info("session saved " + outp);
+                LastSaved = outp;
                 Notify("Session saved: " + Path.GetFileName(outp), false);
                 if (cfg.AnalyzeAfterSession && !string.IsNullOrEmpty(cfg.PlayerName))
                 {
-                    string report = Analyzer.Run(cfg, sidecar);
+                    string report = ReviewJobs.RunNow(cfg, sidecar);
                     if (report != null) Notify("VOD review ready", false);
                 }
             }

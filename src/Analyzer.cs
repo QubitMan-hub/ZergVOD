@@ -127,6 +127,32 @@ namespace GankCam
         public List<string> Notes = new List<string>();
     }
 
+    /// One review build per session at a time; the Recordings window shows the status.
+    static class ReviewJobs
+    {
+        static readonly Dictionary<string, string> status = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static string Status(string sidecar) { lock (status) { string v; return status.TryGetValue(sidecar, out v) ? v : null; } }
+
+        public static string RunNow(Config cfg, string sidecar)
+        {
+            lock (status) { if (status.ContainsKey(sidecar) && status[sidecar] == "running") return null; status[sidecar] = "running"; }
+            string html = null;
+            try
+            {
+                if (string.IsNullOrEmpty(cfg.PlayerName)) { lock (status) status[sidecar] = "Set your character name in Settings first."; return null; }
+                html = Analyzer.Run(cfg, sidecar);
+            }
+            finally
+            {
+                lock (status) status[sidecar] = html != null ? (Albion.LastError != null ? "partial: " + Albion.LastError : "done") : (status[sidecar] == "running" ? "The review failed - see GankCam.log." : status[sidecar]);
+            }
+            return html;
+        }
+
+        public static void Start(Config cfg, string sidecar) { System.Threading.ThreadPool.QueueUserWorkItem(_ => RunNow(cfg, sidecar)); }
+    }
+
     static class Analyzer
     {
         static string Esc(string s) { return System.Net.WebUtility.HtmlEncode(s ?? ""); }
@@ -218,6 +244,7 @@ namespace GankCam
             string html = Path.Combine(rdir, "review.html");
             File.WriteAllText(html, Html(cfg, name, video, start, dur, fights, markers, comms, myId), new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(rdir, "review.md"), Markdown(cfg, name, start, dur, fights, markers), new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(rdir, "review.json"), ReviewJson(cfg, start, dur, fights, markers, comms), new UTF8Encoding(false)); // read by the Recordings window
             Log.Info("review written " + html + " (" + fights.Count + " fights)");
             return html;
         }
@@ -443,6 +470,45 @@ footer{margin-top:48px;color:var(--muted);font-size:13px}
             }
             b.Append("</main><footer>Built by GankCam from the public Albion killboard. Every fight is also a chapter in the VOD.</footer></body></html>");
             return b.ToString();
+        }
+
+        /// Machine-readable review for the in-app Recordings window.
+        static string ReviewJson(Config cfg, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms)
+        {
+            var s = Summarize(fights);
+            var take = new List<string>(s.Takeaways);
+            if (s.BestKill != null) take.Add("Best kill: " + s.BestKill);
+            if (s.Nemesis != null) take.Add("Nemesis: " + s.Nemesis);
+            var d = new Dictionary<string, object>();
+            d["player"] = cfg.PlayerName; d["server"] = cfg.Server; d["startUtc"] = start.ToString("o"); d["duration"] = dur;
+            d["kills"] = s.Kills; d["deaths"] = s.Deaths; d["fameWon"] = s.FameWon; d["fameLost"] = s.FameLost;
+            d["takeaways"] = take;
+            d["fights"] = fights.Select(f =>
+            {
+                var killer = Json.Get(f.Ev, "Killer"); var victim = Json.Get(f.Ev, "Victim");
+                int n = (int)Json.Num(f.Ev, "numberOfParticipants");
+                var them = f.IsKill ? victim : killer;
+                double fame = Json.Num(f.Ev, "TotalVictimKillFame");
+                string guild = Json.Str(them, "GuildName");
+                return new Dictionary<string, object>
+                {
+                    { "t", f.T }, { "kill", f.IsKill },
+                    { "who", f.IsKill ? Json.Str(victim, "Name") : "Killed by " + Json.Str(killer, "Name") + (n > 1 ? " +" + (n - 1) : "") },
+                    { "sub", string.Join(" \u00b7 ", new[] { guild, fame > 0 ? N(fame) + " fame" : "" }.Where(x => x.Length > 0).ToArray()) },
+                    { "verdict", f.Verdict }, { "notes", f.Notes }, { "clip", f.Clip }, { "thumb", f.Thumb },
+                    { "me", Side(f.IsKill ? killer : victim) }, { "them", Side(them) },
+                    { "eventId", Json.Str(f.Ev, "EventId") },
+                    { "comms", comms.Where(c => c.Key >= f.T - 20 && c.Key <= f.T + 5).Select(c => Clock(c.Key) + "  " + c.Value).ToList() }
+                };
+            }).ToList();
+            d["markers"] = markers.Select(m => new Dictionary<string, object> { { "t", m.Key }, { "label", m.Value } }).ToList();
+            return new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(d);
+        }
+
+        static Dictionary<string, object> Side(object p)
+        {
+            string w = Albion.Item(Json.Get(p, "Equipment"), "MainHand");
+            return new Dictionary<string, object> { { "name", Json.Str(p, "Name") }, { "weapon", w.Length > 0 ? Albion.Pretty(w) : "" }, { "icon", w }, { "ip", Json.Num(p, "AverageItemPower") } };
         }
 
         /// Weapon icon + name for the gear line (icons load from Albion's public render service).

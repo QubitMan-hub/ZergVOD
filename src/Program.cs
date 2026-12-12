@@ -45,6 +45,8 @@ namespace GankCam
                 Application.SetCompatibleTextRenderingDefault(false);
                 var app = new TrayApp(cfg, firstRun || Array.IndexOf(args, "--settings") >= 0);
                 if (Array.IndexOf(args, "--menu") >= 0) app.PreviewMenu(); // design check: pops the tray menu
+                int ri = Array.IndexOf(args, "--recordings");
+                if (ri >= 0) app.OpenRecordings(ri + 1 < args.Length ? args[ri + 1] : null);
                 Application.Run(app);
             }
             return 0;
@@ -106,6 +108,8 @@ namespace GankCam
         readonly System.Windows.Forms.Timer timer;
         readonly SynchronizationContext ui;
         ToolStripMenuItem miStatus, miClip, miSession, miMarker, miArm;
+        readonly Library lib;
+        string toastOpens; // file to open when the current toast is clicked
         bool manualArm, busy, gameSeen;
         int lastIconState = -1, retryAt, nextPoll;
 
@@ -114,7 +118,8 @@ namespace GankCam
             this.cfg = cfg;
             ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             rec = new Recorder(cfg);
-            rec.Notify = (msg, err) => ui.Post(_ => Toast(msg, err), null);
+            rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
+            lib = new Library(cfg, StatusText);
             Ff.Locate(cfg);
 
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
@@ -125,9 +130,8 @@ namespace GankCam
             miMarker = new ToolStripMenuItem("Add marker", null, (s, e) => Marker());
             miArm = new ToolStripMenuItem("Start buffer now", null, (s, e) => ToggleArm());
             menu.Items.AddRange(new ToolStripItem[] {
-                miStatus, new ToolStripSeparator(), miClip, miSession, miMarker, new ToolStripSeparator(), miArm,
-                new ToolStripMenuItem("Review last session", null, (s, e) => ReviewLast()),
-                new ToolStripMenuItem("Open recordings", null, (s, e) => OpenFolder()),
+                miStatus, new ToolStripMenuItem("Recordings", null, (s, e) => OpenRecordings(null)) { Font = new Font(Theme.Body, FontStyle.Bold) },
+                new ToolStripSeparator(), miClip, miSession, miMarker, new ToolStripSeparator(), miArm,
                 new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings()),
                 new ToolStripSeparator(),
                 new ToolStripMenuItem("Exit", null, (s, e) => Quit()) });
@@ -135,7 +139,9 @@ namespace GankCam
             foreach (ToolStripItem it in menu.Items) if (it is ToolStripMenuItem && it != miStatus) it.Padding = new Padding(4, 3, 4, 3);
 
             tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true, Text = "GankCam" };
-            tray.DoubleClick += (s, e) => OpenFolder();
+            tray.DoubleClick += (s, e) => OpenRecordings(null);
+            tray.BalloonTipClicked += (s, e) => { if (toastOpens != null) OpenRecordings(toastOpens); };
+            tray.BalloonTipClosed += (s, e) => toastOpens = null;
             SetIcon(0);
 
             keys = new HotkeyWindow();
@@ -168,8 +174,14 @@ namespace GankCam
             if (bad.Count > 0) Toast("Hotkey unavailable (used by another app?): " + string.Join(", ", bad.ToArray()), true);
         }
 
+        public void OpenRecordings(string select)
+        {
+            try { lib.Open(select); } catch (Exception e) { Log.Info("recordings: " + e); Toast("Couldn't open Recordings: " + e.Message, true); }
+        }
+
         void Toast(string msg, bool error)
         {
+            toastOpens = null;
             tray.BalloonTipTitle = "GankCam";
             tray.BalloonTipText = msg;
             tray.BalloonTipIcon = error ? ToolTipIcon.Warning : ToolTipIcon.None;
@@ -301,7 +313,7 @@ namespace GankCam
             {
                 string p = rec.SaveClip(cfg.BufferSeconds);
                 if (p != null && cfg.ClipSound) SystemSounds.Asterisk.Play();
-                ui.Post(_ => Toast(p != null ? "Clip saved: " + Path.GetFileName(p) : rec.LastError, p == null), null);
+                ui.Post(_ => { Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null); toastOpens = p; }, null);
             });
         }
 
@@ -326,27 +338,6 @@ namespace GankCam
             if (!rec.Armed) return;
             rec.AddMarker();
             if (cfg.ClipSound) SystemSounds.Exclamation.Play();
-        }
-
-        void ReviewLast()
-        {
-            string dir = Path.Combine(cfg.ResolvedOutputDir, "Sessions");
-            var side = Directory.Exists(dir) ? new DirectoryInfo(dir).GetFiles("*.session.json").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault() : null;
-            if (side == null) { Toast("No sessions yet. Record one with " + cfg.HotkeyToggleSession + ".", true); return; }
-            if (string.IsNullOrEmpty(cfg.PlayerName)) { Toast("Set your character name in Settings first.", true); ShowSettings(); return; }
-            Toast("Building review...", false);
-            Background(() =>
-            {
-                string html = Analyzer.Run(cfg, side.FullName);
-                if (html != null) Process.Start(html);
-                else ui.Post(_ => Toast("Review failed - see GankCam.log", true), null);
-            });
-        }
-
-        void OpenFolder()
-        {
-            Directory.CreateDirectory(cfg.ResolvedOutputDir);
-            Process.Start("explorer.exe", "\"" + cfg.ResolvedOutputDir + "\"");
         }
 
         SettingsForm open;

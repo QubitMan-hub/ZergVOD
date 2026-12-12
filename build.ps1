@@ -7,11 +7,11 @@ $fw = Split-Path $csc
 $out = Join-Path $root 'bin'
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll' |
+$refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll','Microsoft.VisualBasic.dll' |
     ForEach-Object { '/r:' + (Join-Path $fw $_) }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
 
 & $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/win32manifest:$(Join-Path $root 'src\app.manifest')" `
-    "/out:$(Join-Path $out 'GankCam.exe')" @refs @src
+    "/resource:$(Join-Path $root 'src\library.html'),GankCam.library.html" "/out:$(Join-Path $out 'GankCam.exe')" @refs @src
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 Write-Host "Built $(Join-Path $out 'GankCam.exe')"
