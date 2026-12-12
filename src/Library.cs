@@ -23,8 +23,9 @@ namespace GankCam
         readonly Func<string> status;
         TcpListener listener;
         int port;
-        readonly string token = Guid.NewGuid().ToString("N");
+        string token;
         volatile string pendingSelect;
+        bool samePort;
         DateTime lastPing = DateTime.MinValue;
         static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         readonly Semaphore thumbGate = new Semaphore(2, 2); // at most 2 ffmpeg thumbnailers at once
@@ -32,7 +33,18 @@ namespace GankCam
         string MetaPath { get { return Path.Combine(Program.DataDir, "library.json"); } }
         string ThumbDir { get { return Path.Combine(Program.DataDir, "thumbs"); } }
 
-        public Library(Config cfg, Func<string> status) { this.cfg = cfg; this.status = status; }
+        readonly Action<Action> onUi;
+        public Library(Config cfg, Func<string> status, Action<Action> onUi) { this.cfg = cfg; this.status = status; this.onUi = onUi; }
+
+        /// Puts a file on the clipboard the way Explorer does, so Ctrl+V in Discord attaches it.
+        void CopyFile(string path)
+        {
+            onUi(() =>
+            {
+                try { var sc = new System.Collections.Specialized.StringCollection(); sc.Add(path); System.Windows.Forms.Clipboard.SetFileDropList(sc); }
+                catch (Exception e) { Log.Info("clipboard: " + e.Message); }
+            });
+        }
 
         string Root { get { return cfg.ResolvedOutputDir; } }
 
@@ -45,9 +57,22 @@ namespace GankCam
                 if (saved != null) foreach (var kv in saved) { var d = kv.Value as Dictionary<string, object>; if (d != null) meta[kv.Key] = d; }
             }
             catch { }
-            listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
+            // Same port and secret across restarts (kept in the user's own LocalAppData), so an open
+            // Recordings window simply reconnects when GankCam restarts.
+            string keyFile = Path.Combine(Program.DataDir, "viewer.key");
+            int want = 0;
+            try { var k = File.ReadAllText(keyFile).Split('|'); want = int.Parse(k[0]); token = k[1]; } catch { }
+            if (string.IsNullOrEmpty(token) || token.Length < 32) token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, want);
+                if (want > 0) listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); // our old connections may sit in TIME_WAIT
+                listener.Start();
+            }
+            catch (SocketException) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
             port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            samePort = port == want;
+            try { File.WriteAllText(keyFile, port + "|" + token); } catch { }
             var t = new Thread(() =>
             {
                 while (true)
@@ -106,7 +131,7 @@ namespace GankCam
             EnsureStarted();
             string id = selectPath != null ? Id(selectPath) : null;
             IntPtr w = FindViewer();
-            if (w != IntPtr.Zero && (DateTime.UtcNow - lastPing).TotalSeconds < 10)
+            if (w != IntPtr.Zero && (samePort || (DateTime.UtcNow - lastPing).TotalSeconds < 10)) // the open window polls this port and will pick it up
             {
                 pendingSelect = id; // the open page picks this up on its next poll
                 if (IsIconic(w)) ShowWindow(w, 9);
@@ -117,12 +142,19 @@ namespace GankCam
             string edge = FindEdge();
             if (edge == null) { Process.Start(url); return; }
             string profile = Path.Combine(Program.DataDir, "viewer");
-            Process.Start(new ProcessStartInfo(edge, "--app=\"" + url + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
-                + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication --window-size=1400,880") { UseShellExecute = false });
-            if (w != IntPtr.Zero) // a window left over from an earlier GankCam run: close it once the new one is up
-                ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(2500); PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero); });
+            var psi = new ProcessStartInfo(edge, "--app=\"" + url + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
+                + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication --window-size=1400,880") { UseShellExecute = false };
+            if (w == IntPtr.Zero) { Process.Start(psi); return; }
+            // A window left over from a run on another port: close it and let Edge exit before opening a fresh one,
+            // otherwise Edge hands the new window to the closing browser process.
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                for (int i = 0; i < 40 && FindViewer() != IntPtr.Zero; i++) Thread.Sleep(100);
+                Thread.Sleep(1500);
+                Process.Start(psi);
+            });
         }
-
         // ---------- ids & files ----------
         string Id(string path)
         {
@@ -354,6 +386,16 @@ namespace GankCam
                     string asset = dir != null && name != null && name.IndexOfAny(new[] { '/', '\\' }) < 0 ? Path.Combine(dir, name) : null;
                     SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
                     return;
+                case "/api/sharejob":
+                    string jid; q.TryGetValue("job", out jid);
+                    var job = jid != null ? Share.Get(jid) : null;
+                    if (job == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+                    SendJson(s, new Dictionary<string, object>
+                    {
+                        { "state", job.State }, { "progress", job.Progress }, { "error", job.Error }, { "res", job.Res },
+                        { "bytes", job.Bytes }, { "out", job.Output != null ? Id(job.Output) : null }, { "name", job.Output != null ? Path.GetFileName(job.Output) : null }
+                    });
+                    return;
                 case "/thumb":
                     SendFile(s, Thumb(file), "image/jpeg", hdr, method);
                     return;
@@ -380,6 +422,14 @@ namespace GankCam
                     if (parsed == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
                     if (parsed.Count == 0) { if (File.Exists(DrawFile(file))) File.Delete(DrawFile(file)); }
                     else File.WriteAllText(DrawFile(file), dj, new UTF8Encoding(false));
+                    SendJson(s, "ok");
+                    return;
+                case "/api/share":
+                    var sj = Share.Start(cfg, file, Encoding.UTF8.GetString(body), Path.Combine(Root, "Shared"), CopyFile);
+                    SendJson(s, sj == null ? null : sj.Id);
+                    return;
+                case "/api/copyfile":
+                    CopyFile(file);
                     SendJson(s, "ok");
                     return;
                 case "/api/snapshot": // PNG of a frame + drawing, for Discord

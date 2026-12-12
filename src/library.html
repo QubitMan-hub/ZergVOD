@@ -47,7 +47,7 @@ h2{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.primary:hover{filter:brightness(1.08)}
 .btn.danger{color:var(--death)}
-.btn[disabled]{opacity:.5;cursor:default}
+.btn[disabled]{opacity:.5;cursor:default;filter:none}
 .tracks{display:flex;align-items:center;gap:10px;margin:4px 0 6px;color:var(--muted);font-size:13px}
 h3{font-size:15px;font-weight:600;margin:28px 0 10px}
 .score{font-size:17px;line-height:1.5;margin:6px 0 4px}.score .k{color:var(--kill)}.score .d{color:var(--death)}
@@ -101,6 +101,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .chip .g{width:16px;height:16px;flex:none}
 .custom{font:inherit;font-size:13px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px 11px;width:150px;line-height:1.6}
 .custom:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+.lab{color:var(--muted);font-size:13px;min-width:52px}
 .hint{margin:8px 2px 0;color:var(--muted);font-size:13px;line-height:1.5;max-width:90ch}
 .hint b{color:var(--fg);font-weight:600}
 .callouts li{display:flex;align-items:center;gap:2px}
@@ -140,7 +141,7 @@ const size = b => b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.roun
 const when = (name, iso) => { const m = /(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)/.exec(name); const d = m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : new Date(iso);
   return d.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric', month: 'short'}) + ' \u00b7 ' + d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'}); };
 
-let items = [], filter = 'all', cur = null, state = {}, ver = null, curJob = null;
+let openPanel = new URLSearchParams(location.search).get('p'), offline = false, items = [], filter = 'all', cur = null, state = {}, ver = null, curJob = null;
 $('#fav').href = url('/favicon.png', {});
 
 document.querySelectorAll('.seg [data-f]').forEach(b => b.onclick = () => {
@@ -183,13 +184,15 @@ async function select(id, keepTime) {
   const same = cur && cur.id === id; cur = {...meta, ...it}; curJob = it.job;
   if (!same) {
     if (Ink.on) Ink.exit();
+    Shr.reset();
     $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div>
       <div class="titlebar"><div><h2>${meta.kind === 'session' ? 'Session' : 'Clip'} &middot; ${esc(when(meta.name, meta.when))}</h2>
       <p class="meta">${mins(meta.dur)} &middot; ${size(meta.size)} &middot; ${esc(meta.name)}.mp4</p></div>
-      <div class="actions" id="acts"></div></div><div class="tracks" id="tracks"></div><div class="drawbar" id="drawbar" hidden></div>
+      <div class="actions" id="acts"></div></div><div class="tracks" id="tracks"></div><div class="drawbar" id="drawbar" hidden></div><div class="drawbar" id="sharebar" hidden></div>
       <div id="callouts" class="callouts"></div><div id="analysis"></div></div>`;
     tracks();
     Ink.attach();
+    if (openPanel) { const p = openPanel; openPanel = null; $('#v').addEventListener('loadeddata', () => p === 'share' ? Shr.open() : p === 'draw' ? Ink.toggle() : 0, {once: true}); }
     $('#v').addEventListener('timeupdate', follow);
     actions();
   }
@@ -200,10 +203,10 @@ function actions(confirming) {
   const a = $('#acts'); if (!a) return;
   a.innerHTML = confirming
     ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
-    : `<button class="btn" id="draw" title="Draw on the video (D)">Draw</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
+    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button><button class="btn" id="draw" title="Draw on the video (D)">Draw</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
   if (confirming) { $('#yes').onclick = async () => { const id = cur.id; $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#draw').onclick = () => Ink.toggle(); $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); $('#draw').onclick = () => Ink.toggle(); $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
 
 function tracks() {
@@ -534,6 +537,7 @@ const Ink = (() => {
   // ---------- mode ----------
   function enter() {
     if (!v || !v.videoWidth) return;
+    if (Shr.on) Shr.close();
     v.pause(); on = true;
     edit = near() || marks.find(m => !m.shapes.length && Math.abs(m.t - v.currentTime) < .3);
     if (!edit) { edit = {t: Math.round(v.currentTime * 1000) / 1000, shapes: []}; marks.push(edit); }
@@ -639,7 +643,8 @@ const Ink = (() => {
     const typing = e.target.closest && e.target.closest('input,textarea');
     if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
     const k = e.key.toLowerCase();
-    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey) { enter(); e.preventDefault(); } return; }
+    if (Shr.on) return;
+    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey) { enter(); e.preventDefault(); } else if (k === 's' && !e.ctrlKey && !e.altKey) { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); } return; }
     if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'y') { doRedo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
@@ -648,7 +653,145 @@ const Ink = (() => {
   });
   addEventListener('beforeunload', () => { if (on) save(); });
 
-  return {attach, toggle, exit, get on() { return on; }};
+  function overlays(a, b) {
+    return marks.filter(m => m.shapes.length && m.t >= a && m.t < b).map(m => {
+      const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+      paint(c.getContext('2d'), m.shapes, {x: 0, y: 0, w: c.width, h: c.height});
+      return {t: m.t, png: c.toDataURL('image/png')};
+    });
+  }
+  const count = (a, b) => marks.filter(m => m.shapes.length && m.t >= a && m.t < b).length;
+
+  return {attach, toggle, exit, overlays, count, get on() { return on; }};
+})();
+
+// ---------- share: a small, Discord-ready clip on the clipboard ----------
+const Shr = (() => {
+  const SIZES = [[10, 'Discord', 'Free Discord upload limit'], [50, 'Nitro Basic', 'Nitro Basic upload limit'], [500, 'Nitro', 'Nitro upload limit']];
+  let on = false, a = 0, b = 0, tracks = null, limit = 10, freeze = true, job = null, done = null, previewing = false;
+  const v = () => $('#v');
+  const dur = () => (v() && v().duration) || (cur && cur.dur) || 0;
+  const fights = () => (cur && cur.review && cur.review.fights) || [];
+
+  function fightNear(t) {
+    let best = null;
+    for (const f of fights()) { const d = t < f.t - 25 ? f.t - 25 - t : t > f.t + 8 ? t - f.t - 8 : 0; if (!best || d < best.d) best = {f, d}; }
+    return best && best.f;
+  }
+  function set(x, y) { const D = dur(); a = Math.max(0, Math.min(x, D - 1)); b = Math.min(D, Math.max(y, a + 1)); }
+  function preset(k) {
+    const t = v().currentTime, D = dur();
+    if (k === 'all') set(0, D);
+    else if (k === 'fight') { const f = fightNear(t); if (f) set(f.t - 25, f.t + 8); }
+    else set(t - 20, t + 10);
+  }
+
+  function plan(seconds) { // mirrors Share.Plan on the server
+    const audioK = limit <= 10 ? 96 : 128, videoK = Math.min(12000, limit * 8 * 1024 * .9 / Math.max(1, seconds) - audioK);
+    if (videoK < 250) return null;
+    const h = Math.min(videoK >= 3500 ? 1080 : videoK >= 1600 ? 720 : videoK >= 800 ? 540 : 480, v().videoHeight || 1080);
+    return {h, fps: videoK >= 3000 ? 60 : 30};
+  }
+  function maxFor() { const audioK = limit <= 10 ? 96 : 128; return Math.floor(limit * 8 * 1024 * .9 / (250 + audioK)); }
+
+  function open() {
+    if (!v() || !v().videoWidth) return;
+    if (Ink.on) Ink.exit();
+    on = true; done = null; v().pause();
+    const n = (cur.tracks || []).length;
+    if (!tracks) tracks = n > 1 ? [...Array(n).keys()].slice(1) : [0];
+    const t = v().currentTime, D = dur();
+    if (cur.kind === 'clip' && D <= 120) set(0, D);
+    else { const f = fightNear(t); if (f && t >= f.t - 25 && t <= f.t + 8) set(f.t - 25, f.t + 8); else set(t - 20, t + 10); }
+    $('#tracks').hidden = true; $('#sharebar').hidden = false;
+    const s = $('#share'); if (s) s.textContent = 'Close';
+    render();
+  }
+  function close() {
+    on = false; previewing = false;
+    const sb = $('#sharebar'), tb = $('#tracks'); if (sb) sb.hidden = true; if (tb) tb.hidden = false;
+    const s = $('#share'); if (s) s.textContent = 'Share';
+  }
+  function reset() { if (on) close(); tracks = null; job = null; done = null; }
+
+  function render() {
+    const box = $('#sharebar'); if (!box || !on) return;
+    const len = b - a, nCall = Ink.count(a, b), outLen = len + (freeze ? nCall * 3 : 0), p = plan(outLen), names = cur.tracks || [];
+    let h = `<div class="drow"><span class="lab">Part</span>
+      <button class="chip" id="sIn" title="Set the start to where the video is (I)">Start ${clock(a)}</button><span class="sub">to</span>
+      <button class="chip" id="sOut" title="Set the end to where the video is (O)">End ${clock(b)}</button>
+      <span class="sub">&middot; ${mins(len)}</span><span class="sep"></span>
+      ${fights().length ? '<button class="chip" data-p="fight" title="25 s before to 8 s after the nearest fight">This fight</button>' : ''}
+      <button class="chip" data-p="around" title="20 s before to 10 s after where you are">Around here</button>
+      ${dur() <= 600 ? '<button class="chip" data-p="all">Whole ' + (cur.kind === 'clip' ? 'clip' : 'video') + '</button>' : ''}
+      <button class="tool" id="sPrev" title="Play just this part">${previewing ? 'Stop' : 'Preview'}</button></div>`;
+    if (names.length > 1) h += `<div class="drow"><span class="lab">Audio</span>` + names.slice(1).map((n, i) =>
+      `<button class="chip" data-tr="${i + 1}" aria-pressed="${tracks.includes(i + 1)}">${esc(n)}</button>`).join('') + '</div>';
+    h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[1]} &middot; ${z[0]} MB</button>`).join('');
+    if (nCall) h += `<span class="sep"></span><button class="chip" id="sFz" aria-pressed="${freeze}" title="Freeze 3 s on each drawing so people can read it">Pause on drawings (${nCall})</button>`;
+    h += '</div>';
+    const busy = job && !done;
+    let msg;
+    if (busy) msg = `<span class="spin"></span>Making your clip... ${Math.round((job.progress || 0) * 100)}%`;
+    else if (done) msg = `<b>Copied ${esc(done.name)}</b> (${(done.bytes / 1048576).toFixed(1)} MB). Paste it into Discord with Ctrl+V.`;
+    else if (job && job.error) msg = `<b>Couldn't make it.</b> ${esc(job.error)}`;
+    else if (!p) msg = `<b>Too long for ${limit} MB.</b> Keep it under ${mins(maxFor())} or pick a bigger size.`;
+    else if (!tracks.length) msg = '<b>Pick at least one audio track.</b>';
+    else msg = `${p.h}p &middot; ${p.fps} fps &middot; ${mins(outLen)}${nCall && freeze ? ' with drawings' : ''} &middot; under ${limit} MB`;
+    h += `<div class="drow" style="margin-top:10px"><p class="hint" style="margin:0;flex:1;max-width:none">${msg}</p>`;
+    if (done) h += `<button class="btn" id="sAgain">Copy again</button><button class="btn" id="sShow">Show in folder</button>`;
+    else h += `<button class="btn primary" id="sGo" ${busy || !p || !tracks.length ? 'disabled' : ''}>Share</button>`;
+    h += '</div>';
+    box.innerHTML = h;
+    $('#sIn').onclick = () => { set(v().currentTime, b > v().currentTime + 1 ? b : v().currentTime + 10); changed(); };
+    $('#sOut').onclick = () => { set(a < v().currentTime - 1 ? a : v().currentTime - 10, v().currentTime); changed(); };
+    box.querySelectorAll('[data-p]').forEach(x => x.onclick = () => { preset(x.dataset.p); changed(); });
+    box.querySelectorAll('[data-tr]').forEach(x => x.onclick = () => { const n = +x.dataset.tr; tracks = tracks.includes(n) ? tracks.filter(y => y !== n) : tracks.concat(n).sort(); changed(); });
+    box.querySelectorAll('[data-mb]').forEach(x => x.onclick = () => { limit = +x.dataset.mb; changed(); });
+    const fz = $('#sFz'); if (fz) fz.onclick = () => { freeze = !freeze; changed(); };
+    $('#sPrev').onclick = preview;
+    const go = $('#sGo'); if (go) go.onclick = start;
+    const ag = $('#sAgain'); if (ag) ag.onclick = () => api('/api/copyfile?id=' + done.out, {method: 'POST'}).then(() => toast('Copied. Paste it into Discord with Ctrl+V.'));
+    const sh = $('#sShow'); if (sh) sh.onclick = () => api('/api/reveal?id=' + done.out, {method: 'POST'});
+  }
+  function changed() { done = null; if (job && job.state !== 'running') job = null; render(); }
+
+  function preview() {
+    const vid = v();
+    if (previewing) { previewing = false; vid.pause(); render(); return; }
+    previewing = true; vid.currentTime = a; vid.play(); render();
+    const stop = () => { if (!previewing || vid.currentTime >= b || vid.paused) { vid.removeEventListener('timeupdate', stop); if (previewing && vid.currentTime >= b) vid.pause(); previewing = false; render(); } };
+    vid.addEventListener('timeupdate', stop);
+  }
+
+  async function start() {
+    previewing = false; v().pause(); done = null;
+    const body = {start: a, end: b, tracks, limitMB: limit, freeze: freeze && Ink.count(a, b) > 0, height: v().videoHeight, overlays: freeze ? Ink.overlays(a, b) : []};
+    const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)});
+    if (!id) { toast('Already making a clip. Wait for it to finish.'); return; }
+    job = {state: 'running', progress: 0}; render();
+    const forId = cur.id;
+    while (true) {
+      await new Promise(r => setTimeout(r, 500));
+      const st = await api('/api/sharejob?job=' + id).catch(() => null);
+      if (!st || !cur || cur.id !== forId) return;
+      job = st;
+      if (st.state === 'done') { done = st; toast('Copied. Paste it into Discord with Ctrl+V.', 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'})); }
+      if (on) render();
+      if (st.state !== 'running') return;
+    }
+  }
+
+  document.addEventListener('keydown', e => {
+    if (!on || (e.target.closest && e.target.closest('input,textarea'))) return;
+    const k = e.key.toLowerCase();
+    if (k === 'escape' || (k === 's' && !e.ctrlKey)) { close(); e.preventDefault(); }
+    else if (k === 'i') { $('#sIn').click(); e.preventDefault(); }
+    else if (k === 'o') { $('#sOut').click(); e.preventDefault(); }
+    else if (k === 'enter') { const g = $('#sGo'); if (g && !g.disabled) g.click(); e.preventDefault(); }
+  });
+
+  return {open, close, reset, get on() { return on; }};
 })();
 
 async function refresh(force) {
@@ -662,15 +805,17 @@ async function refresh(force) {
 async function poll() {
   try {
     state = await api('/api/state');
+    if (offline) { offline = false; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
     document.documentElement.style.setProperty('--accent', state.accent);
     $('#status').textContent = state.status;
     $('#dot').className = 'dot' + (/Recording/.test(state.status) ? ' rec' : /Keeping/.test(state.status) ? ' live' : '');
     if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
     else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
     if (state.select) { await refresh(); select(state.select); }
-  } catch (e) { $('#status').textContent = 'GankCam is not running'; $('#dot').className = 'dot'; }
+  } catch (e) { offline = true; $('#status').textContent = 'GankCam is not running'; $('#dot').className = 'dot'; }
 }
 poll(); setInterval(() => { if (!document.hidden) poll(); }, 2500);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); }); // brought to front by the tray or a toast: catch up at once
 </script>
 </body>
 </html>
