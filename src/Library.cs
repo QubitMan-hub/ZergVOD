@@ -34,6 +34,7 @@ namespace ZergVOD
         string ThumbDir { get { return Path.Combine(Program.DataDir, "thumbs"); } }
 
         readonly Action<Action> onUi;
+        public Action OpenSettings = delegate { };
         public Library(Config cfg, Func<string> status, Action<Action> onUi) { this.cfg = cfg; this.status = status; this.onUi = onUi; }
 
         /// Puts a file on the clipboard the way Explorer does, so Ctrl+V in Discord attaches it.
@@ -414,6 +415,10 @@ namespace ZergVOD
                         { "state", job.State }, { "progress", job.Progress }, { "error", job.Error }, { "res", job.Res },
                         { "bytes", job.Bytes }, { "out", job.Output != null ? Id(job.Output) : null }, { "name", job.Output != null ? Path.GetFileName(job.Output) : null }
                     });
+                    return;
+                case "/api/settings":
+                    if (method == "POST") onUi(OpenSettings);
+                    SendJson(s, "ok");
                     return;
                 case "/api/stats":
                     SendJson(s, cfg.FeatStats ? Stats.Summary() : null);

@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.5.0";
+        public const string Version = "1.5.1";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -186,6 +186,7 @@ namespace ZergVOD
             rec = new Recorder(cfg);
             rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
             lib = new Library(cfg, StatusText, a => ui.Post(_ => a(), null));
+            lib.OpenSettings = () => ShowSettings();
             kb = new Killboard(cfg, rec);
             rec.AfterSession = AfterSession;
             Ff.Locate(cfg);
@@ -649,7 +650,7 @@ namespace ZergVOD
             if (open != null) { open.Activate(); return; }
             keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
             open = new SettingsForm(cfg, StatusText(), welcome);
-            open.Icon = MakeIcon(rec.Armed ? (rec.InSession ? 2 : 1) : 0, 32);
+            open.Shown += (s, e) => { open.TopMost = true; open.Activate(); open.TopMost = false; }; // in front of Recordings
             open.FormClosed += (s, e) =>
             {
                 bool saved = open.DialogResult == DialogResult.OK;
