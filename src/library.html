@@ -143,7 +143,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 <body>
 <aside>
   <div class="side-head">
-    <div class="head-row"><h1>Recordings</h1><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button></div>
+    <div class="head-row"><h1>Recordings</h1><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div>
     <div class="seg" role="group" aria-label="Filter">
       <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button>
     </div>
@@ -198,7 +198,7 @@ $('#list').addEventListener('keydown', e => {
 function emptyState() {
   const hk = state.hotkeys || {};
   $('#main').innerHTML = `<div class="empty"><div><h2>No recordings yet</h2>
-    <p>Start Albion and press <kbd>${esc(hk.clip || 'Alt+F10')}</kbd> after a fight to keep the last couple of minutes,<br>or <kbd>${esc(hk.session || 'Alt+F9')}</kbd> to record a whole session with a review.</p></div></div>`;
+    <p>In Albion, press <kbd>${esc(hk.session || 'Alt+F9')}</kbd> to start recording and again to stop.<br>While recording, <kbd>${esc(hk.clip || 'Alt+F10')}</kbd> saves the last couple of minutes as a clip.</p></div></div>`;
 }
 
 async function select(id, keepTime) {
@@ -280,6 +280,7 @@ function battles() {
 // ---------- stats page ----------
 let statsShown = false;
 function statsOff() { statsShown = false; $('#statsBtn').setAttribute('aria-pressed', false); }
+$('#setBtn').onclick = () => api('/api/settings', {method: 'POST'});
 $('#statsBtn').onclick = async () => {
   if (statsShown) { statsOff(); cur = null; refresh(); return; }
   if (Ink.on) Ink.exit(); Shr.reset();
