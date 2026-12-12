@@ -31,14 +31,20 @@ namespace GankCam
             for (int i = 0; i < secs; i++)
             {
                 Thread.Sleep(1000);
-                rec.Tick();
+                if (!rec.Tick()) { say("capture stopped: " + rec.Tail()); rec.Disarm(); Write(res); return 1; }
                 if (!rec.RestartWanted) continue;
-                if (guard.Allow(Environment.TickCount)) { restarts++; say("restart " + restarts + " at +" + i + " s (screen mode " + Recorder.ScreenMode + ")"); rec.Disarm(); rec.Arm(); }
+                if (guard.Allow(Environment.TickCount))
+                {
+                    restarts++; say("restart " + restarts + " at +" + i + " s (screen mode " + Recorder.ScreenMode + ")");
+                    rec.Disarm();
+                    if (!rec.Arm()) { say("restart failed: " + rec.LastError); Write(res); return 1; }
+                }
                 else if (guard.Tripped) { if (!tripped) say("restart limit reached at +" + i + " s"); tripped = true; rec.ClearRestart(); }
             }
             rec.Disarm();
             bool stress = Recorder.StressRestart;
             bool pass = stress ? (tripped && restarts <= guard.Max) : (restarts <= 2 && !tripped);
+            if (Recorder.FakeBlack && !stress) pass = restarts == 1 && Recorder.ScreenMode && !tripped;
             say("restarts: " + restarts + ", limit reached: " + tripped + ", screen mode: " + Recorder.ScreenMode + " => " + (pass ? "PASS" : "FAIL"));
             Write(res);
             return pass ? 0 : 1;
@@ -160,6 +166,8 @@ namespace GankCam
             var rec = new Recorder(cfg);
             if (!rec.Arm()) { say("arm failed: " + rec.LastError); Write(res); return 3; }
             var me = Process.GetCurrentProcess();
+            string session = null;
+            rec.AfterSession = path => session = path;
             var ff = rec.FfmpegProcess;
             Thread.Sleep(3000);
             rec.StartSession();
@@ -196,10 +204,10 @@ namespace GankCam
             rec.StopSession();
             rec.Disarm();
             for (int i = 0; i < 600 && rec.PendingBuilds > 0; i++) Thread.Sleep(100);
-            string sdir = Path.Combine(cfg.ResolvedOutputDir, "Sessions");
-            if (Directory.Exists(sdir)) foreach (var f in Directory.GetFiles(sdir, "*.mp4")) say("session file: " + f);
+            bool saved = rec.PendingBuilds == 0 && File.Exists(session);
+            say(saved ? "session file: " + session : "session save FAILED");
             Write(res);
-            return clip != null ? 0 : 1;
+            return clip != null && saved ? 0 : 1;
         }
 
         static void Write(StringBuilder sb)

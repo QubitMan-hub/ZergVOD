@@ -78,53 +78,79 @@ namespace GankCam
         public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) { Done.Set(); }
     }
 
-    /// Jitter buffer for one capture stream. Capture thread writes, pump thread reads.
+    /// Stores PCM at the time the device captured it. Process loopback and endpoint
+    /// loopback deliver different-sized batches, even when they contain the same sound.
     class PcmBuffer
     {
-        const int Bpf = 4;                         // bytes per frame (s16 stereo)
-        const int Prime = 48000 * Bpf * 40 / 1000; // 40 ms before playback starts
-        const int MaxLatency = 48000 * Bpf * 300 / 1000;
-        readonly byte[] ring = new byte[48000 * Bpf * 2];
-        int read, count;
-        bool primed;
+        const int Rate = 48000, Bpf = 4, Capacity = Rate * 2;
+        readonly byte[] ring = new byte[Capacity * Bpf];
         readonly object lk = new object();
+        long oldest, end;
 
-        public void Write(IntPtr src, int bytes, bool silent)
+        public static long NowFrame()
         {
+            return (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (double)Rate / System.Diagnostics.Stopwatch.Frequency);
+        }
+
+        void Store(long frame, int count, IntPtr data, bool silence)
+        {
+            int offset = (int)(frame % Capacity) * Bpf;
+            int bytes = count * Bpf;
+            int first = Math.Min(bytes, ring.Length - offset);
+            if (silence)
+            {
+                Array.Clear(ring, offset, first);
+                Array.Clear(ring, 0, bytes - first);
+            }
+            else
+            {
+                Marshal.Copy(data, ring, offset, first);
+                if (bytes > first) Marshal.Copy(IntPtr.Add(data, first), ring, 0, bytes - first);
+            }
+        }
+
+        public void Write(IntPtr data, int frames, int flags, long qpc100ns)
+        {
+            long now = NowFrame();
+            long start = (long)Math.Round(qpc100ns * (Rate / 10000000.0));
             lock (lk)
             {
-                for (int done = 0; done < bytes; )
+                if ((flags & 4) != 0 || start <= 0 || Math.Abs(now - start) > Capacity)
+                    start = end != 0 && Math.Abs(now - end) < Rate / 5 ? end : now - frames;
+                if (Math.Abs(start - end) <= 2) start = end; // rounding between device and PCM clocks
+                if (frames > Capacity)
                 {
-                    int w = (read + count) % ring.Length;
-                    int n = Math.Min(bytes - done, ring.Length - w);
-                    if (silent) Array.Clear(ring, w, n); else Marshal.Copy(new IntPtr(src.ToInt64() + done), ring, w, n);
-                    done += n;
-                    count += n;
-                    if (count > ring.Length) { int over = count - ring.Length; read = (read + over) % ring.Length; count = ring.Length; }
+                    int skip = frames - Capacity;
+                    data = IntPtr.Add(data, skip * Bpf);
+                    start += skip;
+                    frames = Capacity;
                 }
-                if (count > MaxLatency) { int drop = count - Prime; drop -= drop % Bpf; read = (read + drop) % ring.Length; count -= drop; }
+                if (end == 0 || start >= end + Capacity) oldest = end = start;
+                if (start > end) Store(end, (int)(start - end), IntPtr.Zero, true);
+                int overlap = (int)Math.Min(frames, Math.Max(0, end - start));
+                if (overlap == frames) return;
+                Store(start + overlap, frames - overlap, IntPtr.Add(data, overlap * Bpf), (flags & 2) != 0);
+                end = start + frames;
+                oldest = Math.Max(oldest, end - Capacity);
             }
         }
 
-        /// Fills dst (zeroed by caller) with up to `bytes`; missing data stays silent.
-        public void Read(byte[] dst, int bytes)
+        /// The caller supplies a zeroed block; missing or silent devices stay silent.
+        public void Read(byte[] dst, long start)
         {
             lock (lk)
             {
-                if (!primed) { if (count < Prime) return; primed = true; }
-                int n = Math.Min(bytes, count);
-                int first = Math.Min(n, ring.Length - read);
-                Buffer.BlockCopy(ring, read, dst, 0, first);
-                if (n > first) Buffer.BlockCopy(ring, 0, dst, first, n - first);
-                read = (read + n) % ring.Length;
-                count -= n;
-                if (n < bytes) primed = false; // underrun: re-prime
+                long from = Math.Max(start, oldest), to = Math.Min(start + dst.Length / Bpf, end);
+                if (to <= from) return;
+                int bytes = (int)(to - from) * Bpf, offset = (int)(from % Capacity) * Bpf;
+                int dstOffset = (int)(from - start) * Bpf, first = Math.Min(bytes, ring.Length - offset);
+                Buffer.BlockCopy(ring, offset, dst, dstOffset, first);
+                if (bytes > first) Buffer.BlockCopy(ring, 0, dst, dstOffset + first, bytes - first);
             }
         }
 
-        public void Clear() { lock (lk) { read = 0; count = 0; primed = false; } }
+        public void Clear() { lock (lk) { oldest = end = 0; } }
     }
-
     enum SourceKind { SystemLoopback, Process, Microphone }
 
     class CaptureSource
@@ -183,7 +209,7 @@ namespace GankCam
         }
 
         /// The current default device's id, so a switch (headset plugged in, speakers chosen) is followed.
-        static string DefaultId(int dataFlow)
+        internal static string DefaultId(int dataFlow)
         {
             try
             {
@@ -276,7 +302,7 @@ namespace GankCam
                                 int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
                                 if (hr < 0) Marshal.ThrowExceptionForHR(hr);
                                 if (hr != 0 || got == 0) break;
-                                Buffer.Write(data, got * 4, (bf & 2) != 0);
+                                Buffer.Write(data, got, bf, d2);
                                 cc.ReleaseBuffer(got);
                             }
                             if (Environment.TickCount - nextCheck > 0)
@@ -351,9 +377,9 @@ namespace GankCam
 
         public void Push(byte[] b)
         {
-            if (!connected) return; // data before ffmpeg connects is dropped: track starts at connect time
             lock (q)
             {
+                if (closed) return;
                 // ffmpeg stops reading audio while the game is minimized (no video to keep it in step with).
                 // Hold up to 90 s so nothing is lost and A/V stay in sync; beyond that, drop the oldest.
                 if (q.Count > 9000) q.Dequeue();
@@ -382,6 +408,7 @@ namespace GankCam
         public static readonly string[] TrackNames = { "Mix (all + mic)", "Albion", "Discord", "TeamSpeak", "Mic" };
         readonly CaptureSource sys, game, discord, ts, mic;
         readonly bool micInMix, vad;
+        readonly int systemAdvanceFrames, gameAdvanceFrames;
         // comms timing (optional): who was talking when; levels only, never words
         public class Talk { public DateTime Start, End; public string Who; }
         readonly List<Talk> talk = new List<Talk>();
@@ -390,11 +417,16 @@ namespace GankCam
         static readonly string[] Talkers = { "Discord", "TeamSpeak", "You" };
         public readonly PipeOut[] Pipes = new PipeOut[Tracks];
         Thread pump;
+        long originFrame;
         volatile bool stop;
 
         public AudioEngine(Config cfg)
         {
             micInMix = cfg.MicInMix;
+            int systemMs, gameMs;
+            AudioSync.Get(cfg, out systemMs, out gameMs);
+            systemAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, systemMs));
+            gameAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, gameMs));
             vad = cfg.FeatComms;
             sys = new CaptureSource("system", SourceKind.SystemLoopback, null);
             game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
@@ -405,12 +437,15 @@ namespace GankCam
             for (int i = 0; i < Tracks; i++) Pipes[i] = new PipeOut(tag + "_" + (i + 1));
         }
 
-        public void Start()
+        public DateTime Start()
         {
             sys.Start(); game.Start(); discord.Start(); ts.Start(); mic.Start();
             stop = false;
+            DateTime origin = DateTime.UtcNow;
+            originFrame = PcmBuffer.NowFrame();
             pump = new Thread(Pump) { IsBackground = true, Name = "audio-pump", Priority = ThreadPriority.AboveNormal };
             pump.Start();
+            return origin;
         }
 
         public string Describe()
@@ -420,19 +455,21 @@ namespace GankCam
 
         void Pump()
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            long written = 0;
+            long written = originFrame;
             while (!stop)
             {
                 Thread.Sleep(10);
-                long due = (long)(sw.Elapsed.TotalSeconds * 48000) - written;
+                // Allow 120 ms for device packets to arrive. Their sample timestamps remain unchanged.
+                long due = PcmBuffer.NowFrame() - 5760 - Math.Max(0, Math.Max(systemAdvanceFrames, gameAdvanceFrames)) - written;
                 if (due <= 0) continue;
                 if (due > 48000) { written += due - 4800; due = 4800; } // after a long stall, don't flood
                 int bytes = (int)due * 4;
                 var bSys = new byte[bytes]; var bGame = new byte[bytes]; var bDis = new byte[bytes];
                 var bTs = new byte[bytes]; var bMic = new byte[bytes];
-                sys.Buffer.Read(bSys, bytes); game.Buffer.Read(bGame, bytes); discord.Buffer.Read(bDis, bytes);
-                ts.Buffer.Read(bTs, bytes); mic.Buffer.Read(bMic, bytes);
+                sys.Buffer.Read(bSys, written + systemAdvanceFrames);
+                game.Buffer.Read(bGame, written + gameAdvanceFrames);
+                discord.Buffer.Read(bDis, written);
+                ts.Buffer.Read(bTs, written); mic.Buffer.Read(bMic, written);
                 if (micInMix)
                 {
                     for (int i = 0; i < bytes; i += 2)

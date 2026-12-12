@@ -141,7 +141,8 @@ namespace GankCam
             var right = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Right };
             var ok = new FlatBtn(welcome ? "Start" : "Save", true) { DialogResult = DialogResult.OK, Margin = new Padding(S(8), 0, 0, 0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
             var cancel = new FlatBtn(welcome ? "Later" : "Cancel", false) { DialogResult = DialogResult.Cancel, Margin = new Padding(0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
-            ok.Click += (s, e) => Apply();
+            ok.Click += (s, e) => { Apply(); Close(); };
+            cancel.Click += (s, e) => Close();
             right.Controls.Add(ok); right.Controls.Add(cancel);
             foot.Controls.Add(left, 0, 0);
             foot.Controls.Add(right, 1, 0);
@@ -158,7 +159,7 @@ namespace GankCam
             var t = Column();
             Section(t, "Recording", true);
             quality = Combo(t, "Quality", new[] { "Balanced - smaller files", "High", "Ultra - large files" }, Array.IndexOf(Qualities, cfg.Quality), 1);
-            fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 1);
+            fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 0);
             clipLen = Combo(t, "Clip length", new[] { "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes" }, Array.IndexOf(Lengths, cfg.BufferSeconds), 2);
             codec = Combo(t, "Format", new[] { "Automatic", "Compatible (H.264)", "Efficient (HEVC)", "Smallest (AV1, newer GPUs)" }, Array.IndexOf(Codecs, (cfg.Codec ?? "auto").ToLowerInvariant()), 0);
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
@@ -409,24 +410,30 @@ namespace GankCam
         void UpdateFf()
         {
             bool found = Ff.Ffmpeg != null || Ff.Locate(cfg);
+            if (welcome) ((Control)AcceptButton).Enabled = found;
             ffStatus.Text = found ? "FFmpeg ready" : "FFmpeg is needed to record.";
             ffStatus.ForeColor = found ? Theme.SubText : Theme.Rec;
             ffInstall.Visible = ffLocate.Visible = !found;
         }
 
-        void InstallFfmpeg()
+        async void InstallFfmpeg()
         {
             try
             {
                 ffInstall.Enabled = false;
                 ffStatus.Text = "Installing FFmpeg...";
                 ffStatus.ForeColor = Theme.SubText;
-                var p = Process.Start(new ProcessStartInfo("winget", "install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements") { UseShellExecute = true });
-                p.EnableRaisingEvents = true;
-                p.Exited += (s, e) => BeginInvoke(new Action(() => { ffInstall.Enabled = true; Ff.Ffmpeg = null; UpdateFf(); }));
+                using (var p = Process.Start(new ProcessStartInfo("winget.exe", "install -e --id Gyan.FFmpeg --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity") { UseShellExecute = false, CreateNoWindow = true }))
+                    await System.Threading.Tasks.Task.Run((Action)p.WaitForExit);
+                Ff.Locate(cfg);
+                if (IsDisposed) return;
+                ffInstall.Enabled = true;
+                UpdateFf();
+                if (Ff.Ffmpeg == null) ffStatus.Text = "FFmpeg wasn't found. Retry or use Locate.";
             }
             catch (Exception ex)
             {
+                if (IsDisposed) return;
                 ffInstall.Enabled = true;
                 UpdateFf();
                 MessageBox.Show(this, "winget couldn't start: " + ex.Message + "\n\nDownload FFmpeg from gyan.dev and put ffmpeg.exe and ffprobe.exe next to GankCam.exe.", "GankCam");

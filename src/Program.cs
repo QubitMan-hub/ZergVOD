@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -9,13 +9,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
 
 namespace GankCam
 {
     static class Program
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
@@ -412,10 +412,25 @@ namespace GankCam
             }
             else
             {
-                if (!rec.Armed) { manualArm = true; busy = true; Background(() => { try { if (rec.Arm()) rec.StartSession(); } finally { busy = false; } }); }
-                else rec.StartSession();
-                if (cfg.ClipSound) SystemSounds.Beep.Play();
-                Toast("Session recording started", false);
+                if (busy) return;
+                busy = true;
+                Background(() =>
+                {
+                    try
+                    {
+                        if (!rec.Armed)
+                        {
+                            if (!rec.Arm()) { ui.Post(_ => Toast(rec.LastError, true), null); return; }
+                            manualArm = true;
+                        }
+                        if (rec.StartSession()) ui.Post(_ =>
+                        {
+                            if (cfg.ClipSound) SystemSounds.Beep.Play();
+                            Toast("Session recording started", false);
+                        }, null);
+                    }
+                    finally { busy = false; }
+                });
             }
         }
 
@@ -448,7 +463,7 @@ namespace GankCam
         {
             cfg.Activity = key;
             cfg.Save(Program.ConfigPath);
-            if (Activities.StartsSession(cfg) && rec.Armed && !rec.InSession) { rec.StartSession(); Toast(Activities.Name(key) + ": recording the session", false); }
+            if (Activities.StartsSession(cfg) && rec.Armed && !rec.InSession) { if (rec.StartSession()) Toast(Activities.Name(key) + ": recording the session", false); }
             else Toast(Activities.Name(key) + ": clips are " + Activities.ClipSeconds(cfg) + " s", false);
         }
 

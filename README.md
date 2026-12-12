@@ -34,7 +34,7 @@ A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts 
    ```
 
    The exe is created at `bin\GankCam.exe`. Put it in any folder you like, such as `C:\Games\GankCam\`.
-3. **Run it.** The first time, it asks three things: your **character name**, your **server** and how much disk it may use (a suggestion is filled in). Click **Save** and that's it. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
+3. **Run it.** The first time, it asks three things: your **character name**, your **server** and how much disk it may use (a suggestion is filled in). Click **Start** to finish setup. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
 
 Windows may say **"Windows protected your PC"** the first time. That's SmartScreen: it warns about any exe that isn't code-signed and hasn't been downloaded by many people yet. Signing costs money every year, which a free hobby tool doesn't have. Click **More info**, then **Run anyway**. If you'd rather check first, compare `Get-FileHash GankCam.exe` with the SHA-256 on the [release page](https://github.com/QubitMan-hub/GankCam/releases), or build it yourself from this source.
 
@@ -48,7 +48,7 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 | **Alt+F9** | Start/stop recording the whole session |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
-- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for GankCam. In exclusive **Fullscreen** it switches to recording the screen by itself and blacks out the picture whenever Albion isn't in front; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
+- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for GankCam. In exclusive **Fullscreen** it switches to recording the screen by itself and masks the picture after it detects that Albion lost focus; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
 - **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\GankCam\Clips` and `Videos\GankCam\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
@@ -204,7 +204,7 @@ Everything is set in the app: right-click the tray icon and choose **Settings**.
 
 | Page | Settings |
 |---|---|
-| Recording | Quality (Balanced, **High**, Ultra), frame rate (30 or **60 fps**), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264) |
+| Recording | Quality (Balanced, **High**, Ultra), frame rate (**30 fps** or 60 fps), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264) |
 | Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
 | Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
 | Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |
@@ -230,14 +230,15 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 - **Per-app audio** uses `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` and the whole process tree included. FFmpeg can't do this itself, so GankCam captures it and streams PCM to ffmpeg through named pipes. A clock-driven pump inserts silence while an app is quiet or closed, so all five tracks stay aligned with the video. When Discord or TeamSpeak restarts, the track reconnects on its own.
 - **The clip buffer** is ffmpeg's `segment` muxer with `-segment_wrap`, writing MPEG-TS that can be read while it's being written, plus a CSV index. Segments keep one running clock, so saving a clip just joins the last few files byte for byte and copies them into an MP4. Nothing is re-encoded.
 - **Session recording** moves each finished segment out of the ring into a parts folder. When the session ends, the parts are streamed into one fragmented MP4 (readable even if it's cut off) and each part is deleted once it's in. There's no second encode.
-- **Marker times** come from ffmpeg's own clock (its first frame), not from when GankCam started it, so chapters land on the right frame.
+- **Automatic audio sync.** The first time the buffer starts with a new Windows output device or recording frame rate, GankCam briefly shows a small marker and plays a soft tone. It measures the mix and process-audio delays before recording and saves them locally. Later starts reuse the measurements. If the reference is unavailable, recording proceeds using capture timestamps. Existing explicit timing settings take precedence.
+- **Audio, video and markers** share a recording start time. Audio starts with sample zero on all five tracks. After the first second of graphics startup, the first live frame is placed on that timeline, and later frames keep their original intervals.
 - **Play however you like.** GankCam adapts instead of asking you to change anything:
   - **Any display mode:** Windowed, Fullscreen Window or exclusive Fullscreen (see below).
   - **Resizing:** a smaller window is scaled into the recording with nothing lost. A clearly bigger one restarts the recorder at the new size, but never during a session, since a restart empties the clip buffer.
   - **Very wide or large screens** (5120×1440 and up): recorded scaled to fit 4096 pixels, because hardware H.264 stops there. Everything up to 4K is recorded at full size.
   - **Switching headset, speakers or mic mid-game:** the Mix and Mic tracks follow the new default device within 2 seconds. The Albion, Discord and TeamSpeak tracks follow the app, whatever device it plays on.
   - **Alt-tab and minimize:** audio is held in memory for up to 90 s, so the tracks stay in step with the video when Albion comes back.
-- **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black while Albion fills its monitor, it switches to recording that monitor, and blacks out the picture whenever Albion isn't the window in front (checked 5 times a second), so alt-tabbed windows like Discord or a browser never end up in a clip. If Albion goes back to windowed, so does GankCam. Other recorders such as Medal and OBS's Game Capture load code into the game to grab its frames; Albion's rules rule that out, so GankCam records the screen instead. Windows turns on Do not disturb by itself during fullscreen games, which keeps notification pop-ups out.
+- **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black while Albion fills its monitor, it switches to recording that monitor, and checks the foreground window five times a second. A few frames of another window can appear before the black mask takes effect. For window-only capture, turn off the screen fallback in Settings > Recording > Advanced. If Albion goes back to windowed, so does GankCam. Other recorders such as Medal and OBS's Game Capture load code into the game to grab its frames; Albion's rules rule that out, so GankCam records the screen instead. Monitor capture can also include notifications drawn over the game.
 - **The recorder never restarts in a loop:** restarts back off (5, 10, 20 s) and stop after 3 in 10 minutes, with one notification.
 - ffmpeg runs inside a Windows job object, so it never outlives GankCam.
 
