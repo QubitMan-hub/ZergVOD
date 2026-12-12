@@ -12,18 +12,26 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
-namespace GankCam
+namespace ZergVOD
 {
     static class AudioSync
     {
         const int Rate = 48000, MaxMs = 200;
         static string lastDevice;
         static int lastSystem, lastGame;
-        static string failedProfile;
-        static DateTime retryAfter;
         static readonly object gate = new object();
 
-        public static void Get(Config cfg, out int systemMs, out int gameMs)
+        static string FileFor(string device, int fps)
+        {
+            string key;
+            using (var sha = SHA256.Create())
+                key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(device))).Replace("-", "");
+            return Path.Combine(Program.DataDir, "audio-sync-v2-" + key + "-" + fps + ".txt");
+        }
+
+        /// Silent and instant: uses explicit settings, else a saved fine-tune for this output device, else the
+        /// capture timestamps (already in step to within a frame or two). Nothing is shown or played while you play.
+        public static void Get(Config cfg, int fps, out int systemMs, out int gameMs)
         {
             systemMs = cfg.SystemAudioAdvanceMs;
             gameMs = cfg.GameAudioAdvanceMs;
@@ -34,43 +42,41 @@ namespace GankCam
                 {
                     string device = CaptureSource.DefaultId(0);
                     if (string.IsNullOrEmpty(device)) return;
-                    string profile = device + "|" + cfg.Fps;
+                    string profile = device + "|" + fps;
                     if (profile == lastDevice) { systemMs = lastSystem; gameMs = lastGame; return; }
-                    string key;
-                    using (var sha = SHA256.Create())
-                        key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(device))).Replace("-", "");
-                    string file = Path.Combine(Program.DataDir, "audio-sync-v2-" + key + "-" + cfg.Fps + ".txt");
+                    string file = FileFor(device, fps);
                     int mix = 0, game = 0;
-                    bool found = false;
                     if (File.Exists(file))
                     {
                         var lines = File.ReadAllLines(file);
-                        found = lines.Length == 2 && int.TryParse(lines[0], out mix) && int.TryParse(lines[1], out game)
-                            && mix >= -MaxMs && mix <= MaxMs && game >= -MaxMs && game <= MaxMs;
-                    }
-                    if (!found)
-                    {
-                        if (failedProfile == profile && DateTime.UtcNow < retryAfter) return;
-                        bool measured = false;
-                        var worker = new Thread(() => { try { measured = Measure(device, cfg.Fps, out mix, out game); } catch (Exception e) { Log.Info("audio sync probe: " + e.Message); } });
-                        worker.IsBackground = true;
-                        worker.SetApartmentState(ApartmentState.STA);
-                        worker.Start();
-                        worker.Join();
-                        if (!measured)
-                        {
-                            failedProfile = profile;
-                            retryAfter = DateTime.UtcNow.AddMinutes(10);
-                            Log.Info("audio sync reference unavailable; using capture timestamps");
-                            return;
-                        }
-                        Log.Info("automatic audio sync: system " + mix + " ms, game " + game + " ms");
+                        if (!(lines.Length == 2 && int.TryParse(lines[0], out mix) && int.TryParse(lines[1], out game)
+                            && mix >= -MaxMs && mix <= MaxMs && game >= -MaxMs && game <= MaxMs)) mix = game = 0;
                     }
                     lastDevice = profile; systemMs = lastSystem = mix; gameMs = lastGame = game;
-                    if (!found) File.WriteAllLines(file, new[] { mix.ToString(CultureInfo.InvariantCulture), game.ToString(CultureInfo.InvariantCulture) });
                 }
-                catch (Exception e) { Log.Info("automatic audio sync: " + e.Message); }
+                catch (Exception e) { Log.Info("audio sync: " + e.Message); }
             }
+        }
+
+        /// Optional fine-tune from Settings (never automatic): flashes a small square and plays a short soft tone,
+        /// then saves the measured delays for this output device. Returns a message for the user.
+        public static string Calibrate(Config cfg)
+        {
+            if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return "FFmpeg is needed first.";
+            string device = CaptureSource.DefaultId(0);
+            if (string.IsNullOrEmpty(device)) return "No sound output device found.";
+            int fps = cfg.Fps > 0 ? cfg.Fps : 60;
+            int mix = 0, game = 0; bool measured = false;
+            var worker = new Thread(() => { try { measured = Measure(device, fps, out mix, out game); } catch (Exception e) { Log.Info("audio sync probe: " + e.Message); } });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+            worker.Join();
+            if (!measured) return "Couldn't hear the test tone. Check that your speakers or headset are on, then try again.";
+            foreach (int f in new[] { 30, 60 }) File.WriteAllLines(FileFor(device, f), new[] { mix.ToString(CultureInfo.InvariantCulture), game.ToString(CultureInfo.InvariantCulture) });
+            lock (gate) lastDevice = null;
+            Log.Info("audio sync fine-tuned: system " + mix + " ms, game " + game + " ms");
+            return "Audio sync fine-tuned (" + mix + " ms). It applies from the next recording.";
         }
 
         static bool Measure(string device, int fps, out int mixMs, out int gameMs)
@@ -172,7 +178,7 @@ namespace GankCam
             }
             public SyncMarker()
             {
-                Text = "GankCamSync" + Guid.NewGuid().ToString("N");
+                Text = "ZergVODSync" + Guid.NewGuid().ToString("N");
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = true;
                 StartPosition = FormStartPosition.Manual;

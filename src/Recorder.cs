@@ -8,7 +8,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 
-namespace GankCam
+namespace ZergVOD
 {
     class Pipeline
     {
@@ -89,7 +89,7 @@ namespace GankCam
 
         public static string F(double d) { return d.ToString("0.###", Inv); }
 
-        /// The encoder quality value for a codec at a GankCam quality level (16 Ultra, 20 High, 25 Balanced).
+        /// The encoder quality value for a codec at a ZergVOD quality level (16 Ultra, 20 High, 25 Balanced).
         /// HEVC reaches the same picture at a higher QP than H.264 (see README, "Quality and storage").
         public static int QualityFor(string codec, int q)
         {
@@ -137,10 +137,10 @@ namespace GankCam
         static string CachePath { get { return Path.Combine(Program.DataDir, "encoder.txt"); } }
 
         /// Whether Windows can play HEVC: the HEVC Video Extensions (either package name, including the
-        /// device-manufacturer edition) are installed for this user or for all users. GANKCAM_HEVC_PLAYABLE=1/0 overrides (tests).
+        /// device-manufacturer edition) are installed for this user or for all users. ZERGVOD_HEVC_PLAYABLE=1/0 overrides (tests).
         public static bool HevcPlayable()
         {
-            string o = Environment.GetEnvironmentVariable("GANKCAM_HEVC_PLAYABLE");
+            string o = Environment.GetEnvironmentVariable("ZERGVOD_HEVC_PLAYABLE");
             if (o == "1") return true;
             if (o == "0") return false;
             foreach (var path in new[] {
@@ -322,8 +322,8 @@ namespace GankCam
         public readonly List<KeyValuePair<DateTime, string>> Markers = new List<KeyValuePair<DateTime, string>>();
         public Action<string, bool> Notify = delegate { };
         /// Tests: treat the window picture as black / ask for a restart on every tick.
-        public static bool FakeBlack = Environment.GetEnvironmentVariable("GANKCAM_FAKE_BLACK") == "1";
-        public static bool StressRestart = Environment.GetEnvironmentVariable("GANKCAM_STRESS_RESTART") == "1";
+        public static bool FakeBlack = Environment.GetEnvironmentVariable("ZERGVOD_FAKE_BLACK") == "1";
+        public static bool StressRestart = Environment.GetEnvironmentVariable("ZERGVOD_STRESS_RESTART") == "1";
         public void ClearRestart() { RestartWanted = false; ResumeSession = false; }
 
         public string LastError = "";
@@ -337,10 +337,10 @@ namespace GankCam
         public bool RestartWanted { get; private set; }
         /// Set when a restart should carry on the session that was running (switching to screen capture).
         public bool ResumeSession;
-        /// Recording the monitor instead of the window (exclusive fullscreen). Lasts until GankCam exits
+        /// Recording the monitor instead of the window (exclusive fullscreen). Lasts until ZergVOD exits
         /// or Albion stops covering the screen.
         static bool toldScreen; // say it once per run, quietly
-        public static bool ScreenMode = Environment.GetEnvironmentVariable("GANKCAM_SCREEN") == "1";
+        public static bool ScreenMode = Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") == "1";
         Timer maskTimer;
         volatile bool masked;
         int notFullscreenTicks;
@@ -426,6 +426,15 @@ namespace GankCam
         public double StreamTime(DateTime utc) { return (utc - armedUtc).TotalSeconds; }
         public DateTime UtcAt(double stream) { return armedUtc.AddSeconds(stream); }
 
+        /// Frame rate in use. Automatic (0) is 60 fps on a graphics-card encoder, where it costs the game nothing,
+        /// and 30 fps when only a CPU encoder works, so the game keeps its CPU.
+        public int Fps { get; private set; }
+        public static int EffectiveFps(Config cfg, Pipeline p)
+        {
+            if (cfg.Fps > 0) return cfg.Fps;
+            return p != null && (p.Name.EndsWith("-x264") || p.Name.EndsWith("-mf")) ? 30 : 60;
+        }
+
         internal static string VideoClock(DateTime origin)
         {
             string epoch = Ff.F((origin - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
@@ -439,6 +448,7 @@ namespace GankCam
                 if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) { LastError = "FFmpeg not found"; return false; }
                 if (pipeline == null) pipeline = Ff.PickEncoder(cfg, false);
                 if (pipeline == null) { LastError = "No working video encoder"; return false; }
+                Fps = EffectiveFps(cfg, pipeline);
 
                 bufDir = cfg.ResolvedBufferDir;
                 Directory.CreateDirectory(bufDir);
@@ -457,15 +467,15 @@ namespace GankCam
                 if (ScreenMode)
                 {
                     // exclusive fullscreen hands window capture a black picture: record the monitor Albion is on instead,
-                    // with a black cover (drawbox@mask) GankCam switches on whenever Albion is not in front
-                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
+                    // with a black cover (drawbox@mask) ZergVOD switches on whenever Albion is not in front
+                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
                         + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12");
                 }
                 else
-                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
+                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
                         + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "");
 
-                audio = new AudioEngine(cfg);
+                audio = new AudioEngine(cfg, Fps);
                 DateTime audioOrigin = audio.Start();
                 video += VideoClock(audioOrigin) + "[v]";
                 var a = new StringBuilder();
@@ -475,7 +485,7 @@ namespace GankCam
                 foreach (var p in audio.Pipes) a.Append(" -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
                 a.Append(" -map [v]");
                 for (int i = 0; i < AudioEngine.Tracks; i++) a.Append(" -map " + i + ":a");
-                a.Append(" " + pipeline.Encoder + " -g " + (cfg.Fps * 2) + " -force_key_frames \"expr:gte(t,n_forced*2)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
+                a.Append(" " + pipeline.Encoder + " -g " + (Fps * 2) + " -force_key_frames \"expr:gte(t,n_forced*2)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
                 // mix and game in stereo; voice tracks (Discord, TeamSpeak, mic) in mono at speech bitrates
                 a.Append(" -c:a aac -aac_coder fast -b:a:0 " + cfg.AudioBitrateKbps + "k -b:a:1 128k -ac:a:2 1 -b:a:2 80k -ac:a:3 1 -b:a:3 80k -ac:a:4 1 -b:a:4 80k");
                 a.Append(" -max_interleave_delta 500000 -f segment -segment_time " + seg + " -segment_wrap " + wrap + " -segment_format mpegts");
@@ -493,7 +503,6 @@ namespace GankCam
                 try { ff = Process.Start(psi); }
                 catch { audio.Stop(); audio = null; throw; }
                 Job.Assign(ff);
-                try { ff.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                 lock (tail) tail.Clear();
                 ff.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
@@ -566,7 +575,7 @@ namespace GankCam
                         ScreenMode = true;
                         ResumeSession = InSession;
                         RestartWanted = true;
-                        if (!toldScreen) { toldScreen = true; Notify("Albion is in exclusive fullscreen, so GankCam is recording the screen. Other windows are blacked out when you alt-tab.", false); }
+                        if (!toldScreen) { toldScreen = true; Notify("Albion is in exclusive fullscreen, so ZergVOD is recording the screen. Other windows are blacked out when you alt-tab.", false); }
                     }
                     else if (!toldScreen) { toldScreen = true; Notify("Albion's picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen.", true); }
                 }
@@ -602,8 +611,8 @@ namespace GankCam
                 if (sizeChangedTicks >= 3 && !InSession) { Log.Info("window resized to " + sz + ", restarting capture"); RestartWanted = true; }
                 if (StressRestart) RestartWanted = true;
                 // screen recording switched off in Settings: back to the window (never mid-session)
-                if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("GANKCAM_SCREEN") != "1" && !InSession) { ScreenMode = false; RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
-                if (ScreenMode && Environment.GetEnvironmentVariable("GANKCAM_SCREEN") != "1")
+                if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1" && !InSession) { ScreenMode = false; RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
+                if (ScreenMode && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1")
                 {
                     if (!GameFillsScreen(sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
                     if (notFullscreenTicks >= 3 && !InSession) { Log.Info("game is windowed again, back to window capture"); ScreenMode = false; RestartWanted = true; }

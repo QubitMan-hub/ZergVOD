@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
-namespace GankCam
+namespace ZergVOD
 {
     static class Log
     {
@@ -30,7 +30,7 @@ namespace GankCam
         }
     }
 
-    /// Settings live in GankCam.json next to the exe. Unknown/missing keys fall back to defaults.
+    /// Settings live in ZergVOD.json next to the exe. Unknown/missing keys fall back to defaults.
     class Config
     {
         public string FfmpegPath { get; set; }
@@ -93,7 +93,7 @@ namespace GankCam
             BufferDir = "";
             BufferSeconds = 120;
             SegmentSeconds = 10;
-            Fps = 30;
+            Fps = 0; // automatic
             Encoder = "auto";
             Quality = 20;
             AudioBitrateKbps = 160;
@@ -122,19 +122,19 @@ namespace GankCam
             WebhookDeaths = true;
             ScreenFallback = true; // exclusive fullscreen just works, like other recorders
             Activity = "open";
-            FeatReview = true;   // essential: the review is what GankCam is for; only reads the public killboard
+            FeatReview = true;   // essential: the review is what ZergVOD is for; only reads the public killboard
             FeatDraw = true;     // essential and free: drawing is plain UI with no background work
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 4;
+        public const int CurrentVersion = 5;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
         public int RingSeconds { get { return FeatAutoClips ? Math.Max(BufferSeconds, 600) : BufferSeconds; } }
 
         [ScriptIgnore]
-        public string UserAgent { get { return "GankCam/" + Program.Version + " (+https://github.com/QubitMan-hub/GankCam)"; } }
+        public string UserAgent { get { return "ZergVOD/" + Program.Version + " (+https://github.com/QubitMan-hub/ZergVOD)"; } }
 
         [ScriptIgnore]
         public string ResolvedOutputDir
@@ -142,7 +142,7 @@ namespace GankCam
             get
             {
                 if (!string.IsNullOrEmpty(OutputDir)) return Environment.ExpandEnvironmentVariables(OutputDir);
-                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "GankCam");
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ZergVOD");
             }
         }
 
@@ -152,7 +152,7 @@ namespace GankCam
             get
             {
                 if (!string.IsNullOrEmpty(BufferDir)) return Environment.ExpandEnvironmentVariables(BufferDir);
-                return Path.Combine(Path.GetTempPath(), "GankCam-buffer");
+                return Path.Combine(Path.GetTempPath(), "ZergVOD-buffer");
             }
         }
 
@@ -183,6 +183,12 @@ namespace GankCam
             if (c.ConfigVersion < 4)
             {
                 c.ScreenFallback = true; // new in 1.2: on unless the player turns it off
+                c.ConfigVersion = 4;
+            }
+            if (c.ConfigVersion < 5)
+            {
+                // 1.2.1 and 1.2.2 defaulted to 30 fps; automatic now picks 60 on a graphics-card encoder
+                if (c.Fps == 30) c.Fps = 0;
                 c.ConfigVersion = CurrentVersion;
             }
             c.Save(path); // writes new keys back so friends can see every option
@@ -328,7 +334,7 @@ namespace GankCam
         }
     }
 
-    /// Kill ffmpeg automatically if GankCam dies.
+    /// Kill ffmpeg automatically if ZergVOD dies.
     static class Job
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string name);

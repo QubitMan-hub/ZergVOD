@@ -1,4 +1,4 @@
-# Builds GankCam.exe on a clean Windows runner whenever a version tag (v1.2.3) is pushed,
+# Builds ZergVOD.exe on a clean Windows runner whenever a version tag (v1.2.3) is pushed,
 # and publishes it as a GitHub Release with its SHA-256, so friends can check the file they got.
 name: release
 
@@ -24,18 +24,18 @@ jobs:
         id: sum
         shell: pwsh
         run: |
-          $h = (Get-FileHash bin\GankCam.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$h  GankCam.exe" | Set-Content -Encoding ascii bin\GankCam.exe.sha256
+          $h = (Get-FileHash bin\ZergVOD.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  ZergVOD.exe" | Set-Content -Encoding ascii bin\ZergVOD.exe.sha256
           "sha=$h" >> $env:GITHUB_OUTPUT
-          $kb = [math]::Round((Get-Item bin\GankCam.exe).Length / 1KB)
+          $kb = [math]::Round((Get-Item bin\ZergVOD.exe).Length / 1KB)
           "size=$kb" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GankCam
+          name: ZergVOD
           path: |
-            bin/GankCam.exe
-            bin/GankCam.exe.sha256
+            bin/ZergVOD.exe
+            bin/ZergVOD.exe.sha256
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -46,13 +46,13 @@ jobs:
         shell: pwsh
         run: |
           $notes = @"
-          GankCam.exe ($env:SIZE KB). Needs FFmpeg: ``winget install Gyan.FFmpeg``.
+          ZergVOD.exe ($env:SIZE KB). Needs FFmpeg: ``winget install Gyan.FFmpeg``.
 
           SHA-256: ``$env:SHA``
 
-          Check your copy in PowerShell: ``Get-FileHash GankCam.exe``
+          Check your copy in PowerShell: ``Get-FileHash ZergVOD.exe``
 
           Windows may show "Windows protected your PC" the first time, because the exe isn't code-signed.
           Click **More info**, then **Run anyway**. See the README for why.
           "@
-          gh release create $env:GITHUB_REF_NAME bin/GankCam.exe bin/GankCam.exe.sha256 --title "GankCam $env:GITHUB_REF_NAME" --notes $notes
+          gh release create $env:GITHUB_REF_NAME bin/ZergVOD.exe bin/ZergVOD.exe.sha256 --title "ZergVOD $env:GITHUB_REF_NAME" --notes $notes

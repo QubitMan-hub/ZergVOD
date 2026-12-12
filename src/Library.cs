@@ -15,7 +15,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace GankCam
+namespace ZergVOD
 {
     class Library
     {
@@ -58,7 +58,7 @@ namespace GankCam
             }
             catch { }
             // Same port and secret across restarts (kept in the user's own LocalAppData), so an open
-            // Recordings window simply reconnects when GankCam restarts.
+            // Recordings window simply reconnects when ZergVOD restarts.
             string keyFile = Path.Combine(Program.DataDir, "viewer.key");
             int want = 0;
             try { var k = File.ReadAllText(keyFile).Split('|'); want = int.Parse(k[0]); token = k[1]; } catch { }
@@ -105,7 +105,7 @@ namespace GankCam
                 if (!IsWindowVisible(h)) return true;
                 var t = new StringBuilder(256); GetWindowText(h, t, 256);
                 var c = new StringBuilder(64); GetClassName(h, c, 64);
-                if (t.ToString() == "GankCam" && c.ToString().StartsWith("Chrome_WidgetWin")) { found = h; return false; }
+                if (t.ToString() == "ZergVOD" && c.ToString().StartsWith("Chrome_WidgetWin")) { found = h; return false; }
                 return true;
             }, IntPtr.Zero);
             return found;
@@ -531,7 +531,7 @@ namespace GankCam
         static byte[] Page()
         {
             if (page != null) return page;
-            using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("GankCam.library.html"))
+            using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("ZergVOD.library.html"))
             using (var ms = new MemoryStream()) { st.CopyTo(ms); page = ms.ToArray(); }
             return page;
         }

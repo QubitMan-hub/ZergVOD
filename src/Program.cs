@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -8,25 +8,66 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyTitle("ZergVOD")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
 
-namespace GankCam
+namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.2.2";
-        // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
-        public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
-        public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
+        public const string Version = "1.3.0";
+        // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
+        public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
+        public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
         public static string ConfigPath { get { return Path.Combine(ConfigDir, "settings.json"); } }
+
+        const string OldName = "GankCam"; // this app's name before 1.3
+
+        /// Moves settings, data, the default recordings folder and the startup entry over from the old name, once.
+        static void MigrateOldName(Config cfg)
+        {
+            if (string.IsNullOrEmpty(cfg.OutputDir))
+            {
+                string videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+                string old = Path.Combine(videos, OldName), now = Path.Combine(videos, "ZergVOD");
+                if (Directory.Exists(old) && !Directory.Exists(now))
+                {
+                    try { Directory.Move(old, now); Log.Info("moved recordings to " + now); }
+                    catch (Exception e) { cfg.OutputDir = old; cfg.Save(ConfigPath); Log.Info("kept recordings in " + old + ": " + e.Message); }
+                }
+            }
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                    if (k != null && k.GetValue(OldName) != null)
+                    {
+                        k.DeleteValue(OldName);
+                        k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\"");
+                    }
+            }
+            catch { }
+        }
+
+        static void MoveDir(string old, string now)
+        {
+            if (!Directory.Exists(old) || Directory.Exists(now)) return;
+            try { Directory.Move(old, now); } catch { }
+        }
 
         [STAThread]
         static int Main(string[] args)
         {
+            Mutex older;
+            bool oldRunning = Mutex.TryOpenExisting(OldName + ".SingleInstance", out older);
+            if (older != null) older.Dispose();
+            if (!oldRunning) // its files are in use while it runs
+            {
+                MoveDir(Path.Combine(Path.GetDirectoryName(ConfigDir), OldName), ConfigDir);
+                MoveDir(Path.Combine(Path.GetDirectoryName(DataDir), OldName), DataDir);
+            }
             Directory.CreateDirectory(ConfigDir); Directory.CreateDirectory(DataDir);
-            Log.FilePath = Path.Combine(DataDir, "GankCam.log");
-            string legacy = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.json"); // v1 kept it next to the exe
+            Log.FilePath = Path.Combine(DataDir, "ZergVOD.log");
+            string legacy = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, OldName + ".json"); // v1 kept it next to the exe
             if (File.Exists(legacy) && !File.Exists(ConfigPath)) { try { File.Move(legacy, ConfigPath); } catch { } }
             bool firstRun = !File.Exists(ConfigPath);
             var cfg = Config.Load(ConfigPath);
@@ -41,9 +82,15 @@ namespace GankCam
             if (args.Length >= 1 && args[0] == "--test-replay") return SelfTest.RunReplay(cfg, args);
 
             bool created;
-            using (var mutex = new Mutex(true, "GankCam.SingleInstance", out created))
+            using (var mutex = new Mutex(true, "ZergVOD.SingleInstance", out created))
             {
-                if (!created) { MessageBox.Show("GankCam is already running (see the tray).", "GankCam"); return 0; }
+                if (!created) { MessageBox.Show("ZergVOD is already running (see the tray).", "ZergVOD"); return 0; }
+                if (oldRunning)
+                {
+                    MessageBox.Show(OldName + " (this app's old name) is still running. Right-click its tray icon, choose Quit, then start ZergVOD again.", "ZergVOD");
+                    return 0;
+                }
+                MigrateOldName(cfg);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 int si = Array.IndexOf(args, "--settings");
@@ -134,7 +181,7 @@ namespace GankCam
 
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
             menu.HandleCreated += (s, e) => Theme.ApplyFrame(menu.Handle, true);
-            miStatus = new ToolStripMenuItem("GankCam") { Tag = Theme.SubText, Padding = new Padding(0, 4, 0, 4) };
+            miStatus = new ToolStripMenuItem("ZergVOD") { Tag = Theme.SubText, Padding = new Padding(0, 4, 0, 4) };
             miClip = new ToolStripMenuItem("Save clip", null, (s, e) => SaveClip());
             miSession = new ToolStripMenuItem("Record session", null, (s, e) => ToggleSession());
             miMarker = new ToolStripMenuItem("Add marker", null, (s, e) => Marker());
@@ -156,7 +203,7 @@ namespace GankCam
             menu.Opening += (s, e) => RefreshMenu();
             foreach (ToolStripItem it in menu.Items) if (it is ToolStripMenuItem && it != miStatus) it.Padding = new Padding(4, 3, 4, 3);
 
-            tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true, Text = "GankCam" };
+            tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true, Text = "ZergVOD" };
             tray.DoubleClick += (s, e) => OpenRecordings(null);
             tray.BalloonTipClicked += (s, e) => { if (toastOpens != null) OpenRecordings(toastOpens); };
             tray.BalloonTipClosed += (s, e) => toastOpens = null;
@@ -207,7 +254,7 @@ namespace GankCam
         void Toast(string msg, bool error)
         {
             toastOpens = null;
-            tray.BalloonTipTitle = "GankCam";
+            tray.BalloonTipTitle = "ZergVOD";
             tray.BalloonTipText = msg;
             tray.BalloonTipIcon = error ? ToolTipIcon.Warning : ToolTipIcon.None;
             tray.ShowBalloonTip(3000);
@@ -220,7 +267,7 @@ namespace GankCam
             var old = tray.Icon;
             tray.Icon = MakeIcon(state, SystemInformation.SmallIconSize.Width);
             if (old != null) old.Dispose();
-            tray.Text = state == 2 ? "GankCam - recording session" : state == 1 ? "GankCam - buffer on" : "GankCam - waiting for Albion";
+            tray.Text = state == 2 ? "ZergVOD - recording session" : state == 1 ? "ZergVOD - buffer on" : "ZergVOD - waiting for Albion";
         }
 
         /// Lens mark drawn at the native tray size: a ring in the taskbar's text colour, the dot carries state.
@@ -334,7 +381,7 @@ namespace GankCam
                     {
                         guardWarned = true;
                         Log.Info("restart limit reached (" + guard.Max + " in 10 min): not restarting again until Albion restarts");
-                        Toast("The recorder had to restart too often, so GankCam stopped restarting it and keeps recording as it is.", true);
+                        Toast("The recorder had to restart too often, so ZergVOD stopped restarting it and keeps recording as it is.", true);
                     }
                 }
             }
@@ -499,7 +546,7 @@ namespace GankCam
                     finally { busy = false; }
                 });
                 }
-                Toast(welcome ? "All set. GankCam starts recording when Albion opens." : "Settings saved", false);
+                Toast(welcome ? "All set. ZergVOD starts recording when Albion opens." : "Settings saved", false);
             };
             open.Show();
         }

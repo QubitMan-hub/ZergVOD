@@ -1,7 +1,7 @@
 // Caps how often the recorder restarts itself, so a problem can never turn into a restart loop.
 using System;
 
-namespace GankCam
+namespace ZergVOD
 {
     /// Caps how often the recorder restarts itself: backoff between restarts and at most Max in WindowMs.
     /// After that it stops restarting (and says so once) until Albion is started again.

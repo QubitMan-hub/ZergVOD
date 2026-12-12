@@ -1,4 +1,4 @@
-// Follows the Windows light/dark setting and accent colour so GankCam looks native on every PC.
+// Follows the Windows light/dark setting and accent colour so ZergVOD looks native on every PC.
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace GankCam
+namespace ZergVOD
 {
     static class Theme
     {
