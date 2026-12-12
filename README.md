@@ -48,7 +48,7 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 | **Alt+F9** | Start/stop recording the whole session |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
-- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for GankCam. In exclusive **Fullscreen** it records the screen instead and blacks out anything that isn't Albion; that costs more CPU (see [Measured cost](#measured-cost)).
+- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for GankCam. In exclusive **Fullscreen** it switches to recording the screen by itself and blacks out the picture whenever Albion isn't in front; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
 - **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\GankCam\Clips` and `Videos\GankCam\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
@@ -168,7 +168,7 @@ GankCam cleans up after itself, the way Medal and Steam do:
 
 ## Quality and file sizes
 
-Recordings use constant quality: the encoder spends bits where the picture needs them, so a quiet scene costs less than a big fight. **Format** in Settings picks the codec. **Automatic** uses AV1 when the graphics card can record it (NVIDIA RTX 40 and newer, AMD RX 7000 and newer, Intel Arc), otherwise H.264, because both play everywhere. HEVC is an option for smaller files, but Windows needs the paid HEVC Video Extensions to play it, so it's not the default.
+Recordings use constant quality: the encoder spends bits where the picture needs them, so a quiet scene costs less than a big fight. **Format** in Settings picks the codec. **Automatic** uses AV1 when the graphics card can record it (NVIDIA RTX 40 and newer, AMD RX 7000 and newer, Intel Arc). Otherwise it uses HEVC if Windows can play it (the HEVC Video Extensions are installed), and H.264 if not. Per hour at High that's about 4.4 GB for H.264 and 2.7 GB for HEVC, audio included. **Share** always makes H.264, so clips play in Discord everywhere.
 
 Measured with VMAF (Netflix's quality score: 95 and up looks the same as the original to most people) on a 20 s, 60 fps, 1568×848 game-like test clip with a panning, detailed background, moving objects and a HUD, encoded with the same Quick Sync settings GankCam uses:
 
@@ -189,11 +189,11 @@ Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 15
 
 | State | GankCam.exe | ffmpeg.exe |
 |---|---|---|
-| Waiting for Albion (idle) | 0.3% CPU, 46 MB | not running |
+| Waiting for Albion (idle) | 0.01% CPU, 4 MB working set (27 MB private) | not running |
 | Recording, default settings | 1.2–1.5% CPU, 42 MB | 6.2–6.7% CPU, ~190 MB |
 | Recording, every feature on | 1.2% CPU, 42 MB | 6.4% CPU, ~191 MB |
 | Saving a 2-minute clip | | under 1 s of stream copy, no re-encode |
-| Recording, Albion in exclusive fullscreen | 1.8% CPU, 46 MB | 22% CPU, ~215 MB (the picture has to pass through the CPU to be blacked out on alt-tab) |
+| Recording, Albion in exclusive fullscreen | 1.8% CPU, 46 MB | about 6% CPU on a mostly still screen, up to 20% with constant motion, ~215 MB. The picture has to pass through the CPU to be blacked out on alt-tab; the GPU filters in FFmpeg reject these frames |
 | Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
 
 The previous version, measured the same way on the same day, used 6.2–6.5% CPU and 202–211 MB for ffmpeg, so the new features cost nothing measurable. The first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. The clip buffer is stored in `%TEMP%\GankCam-buffer` and is a few hundred MB at most (about 0.75 GB with automatic clips on).
@@ -237,7 +237,8 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
   - **Very wide or large screens** (5120×1440 and up): recorded scaled to fit 4096 pixels, because hardware H.264 stops there. Everything up to 4K is recorded at full size.
   - **Switching headset, speakers or mic mid-game:** the Mix and Mic tracks follow the new default device within 2 seconds. The Albion, Discord and TeamSpeak tracks follow the app, whatever device it plays on.
   - **Alt-tab and minimize:** audio is held in memory for up to 90 s, so the tracks stay in step with the video when Albion comes back.
-- **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black, it switches to recording the monitor Albion is on, and blacks out the picture whenever Albion isn't the window in front (checked 5 times a second), so alt-tabbed windows like Discord or a browser never end up in a clip. If Albion goes back to windowed, so does GankCam.
+- **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black while Albion fills its monitor, it switches to recording that monitor, and blacks out the picture whenever Albion isn't the window in front (checked 5 times a second), so alt-tabbed windows like Discord or a browser never end up in a clip. If Albion goes back to windowed, so does GankCam. Other recorders such as Medal and OBS's Game Capture load code into the game to grab its frames; Albion's rules rule that out, so GankCam records the screen instead. Windows turns on Do not disturb by itself during fullscreen games, which keeps notification pop-ups out.
+- **The recorder never restarts in a loop:** restarts back off (5, 10, 20 s) and stop after 3 in 10 minutes, with one notification.
 - ffmpeg runs inside a Windows job object, so it never outlives GankCam.
 
 ## Building and testing
@@ -250,7 +251,7 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 bin\GankCam.exe --test 60 "(?i)SomeWindow.exe" SomeWindow.exe
 ```
 
-The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\GankCam\test.txt`, and logs to `%LOCALAPPDATA%\GankCam\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`. `--settings [page]` opens the settings window on launch (0 Recording, 1 Hotkeys, 2 Albion features, 3 Storage).
+The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\GankCam\test.txt`, and logs to `%LOCALAPPDATA%\GankCam\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`. Two more checks: `--test-fallback <seconds> <window exe> <game exe> <outDir>` runs the restart handling with a simulated black picture (`GANKCAM_FAKE_BLACK=1`) or a forced restart loop (`GANKCAM_STRESS_RESTART=1`). `--test-replay <window exe> <outDir> [player] [server]` replays real recent killboard events from the public API through automatic clips, silver pricing and battle linking. `--settings [page]` opens the settings window on launch (0 Recording, 1 Hotkeys, 2 Albion features, 3 Storage).
 
 **Releases** are built by GitHub Actions ([release.yml](.github/workflows/release.yml)) on a clean Windows machine whenever a `v*` tag is pushed, and published with the exe's SHA-256.
 

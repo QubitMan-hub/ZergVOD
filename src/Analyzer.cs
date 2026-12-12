@@ -33,15 +33,17 @@ namespace GankCam
             lock (idCache) if (idCache.ContainsKey(key)) return idCache[key];
             var res = Get(cfg, "search?q=" + Uri.EscapeDataString(cfg.PlayerName));
             var players = Json.Get(res, "players") as IEnumerable;
+            // names can repeat (deleted or renamed characters): take the exact match with the most fame, the active one
+            string best = null; double bestFame = -1;
             if (players != null)
                 foreach (var p in players)
                     if (string.Equals(Json.Str(p, "Name"), cfg.PlayerName, StringComparison.OrdinalIgnoreCase))
                     {
-                        string id = Json.Str(p, "Id");
-                        lock (idCache) idCache[key] = id;
-                        return id;
+                        double fame = Json.Num(p, "KillFame") + Json.Num(p, "DeathFame");
+                        if (fame > bestFame) { bestFame = fame; best = Json.Str(p, "Id"); }
                     }
-            return null;
+            if (best != null) lock (idCache) idCache[key] = best;
+            return best;
         }
 
         public static DateTime Time(object ev)

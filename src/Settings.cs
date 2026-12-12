@@ -18,7 +18,7 @@ namespace GankCam
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, limit, keepDays, minFree;
-        Toggle micMix, sound, startup, shrink;
+        Toggle micMix, sound, startup, shrink, screenFb;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
@@ -161,13 +161,14 @@ namespace GankCam
             fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 1);
             clipLen = Combo(t, "Clip length", new[] { "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes" }, Array.IndexOf(Lengths, cfg.BufferSeconds), 2);
             codec = Combo(t, "Format", new[] { "Automatic", "Compatible (H.264)", "Efficient (HEVC)", "Smallest (AV1, newer GPUs)" }, Array.IndexOf(Codecs, (cfg.Codec ?? "auto").ToLowerInvariant()), 0);
-            Hint(t, "Automatic: AV1 if your graphics card records it, else H.264.");
+            Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
             startup = ToggleRow(t, "Start with Windows", IsStartup());
 
             var adv = Fold(t);
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
-            HintIn(adv, "HEVC files are about 40% smaller than H.264 at the same quality, but Windows needs the HEVC Video Extensions to play them.");
+            screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
+            HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out when you alt-tab. Uses more CPU than Windowed Fullscreen.");
             return t;
         }
 
@@ -315,6 +316,7 @@ namespace GankCam
             cfg.SessionKeepDays = KeepDays[Math.Max(0, keepDays.SelectedIndex)];
             cfg.MinFreeGB = MinFree[Math.Max(0, minFree.SelectedIndex)];
             cfg.ShrinkOldSessions = shrink.Checked;
+            cfg.ScreenFallback = screenFb.Checked;
             string def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "GankCam");
             cfg.OutputDir = string.Equals(outDir.Text.Trim(), def, StringComparison.OrdinalIgnoreCase) ? "" : outDir.Text.Trim();
             SetStartup(startup.Checked);
