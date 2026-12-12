@@ -9,13 +9,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
 
 namespace GankCam
 {
     static class Program
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.1.1";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
@@ -298,8 +298,17 @@ namespace GankCam
             kb.Tick();
             if (rec.RestartWanted && !busy)
             {
-                busy = true; // the game window changed size: restart capture at the new size (never during a session)
-                Background(() => { try { rec.Disarm(); rec.Arm(); } finally { busy = false; } });
+                busy = true; // window resized, windowed again, or fullscreen detected: restart capture
+                Background(() =>
+                {
+                    try
+                    {
+                        bool resume = rec.ResumeSession; rec.ResumeSession = false;
+                        rec.Disarm();
+                        if (rec.Arm() && resume) rec.StartSession();
+                    }
+                    finally { busy = false; }
+                });
             }
             if (Environment.TickCount - nextHousekeeping >= 0)
             {
@@ -417,7 +426,16 @@ namespace GankCam
                 if (restart && rec.Armed && !rec.InSession)
                 {
                     busy = true;
-                    Background(() => { try { rec.Disarm(); rec.Arm(); } finally { busy = false; } });
+                    Background(() =>
+                {
+                    try
+                    {
+                        bool resume = rec.ResumeSession; rec.ResumeSession = false;
+                        rec.Disarm();
+                        if (rec.Arm() && resume) rec.StartSession();
+                    }
+                    finally { busy = false; }
+                });
                 }
                 Toast(welcome ? "All set. GankCam starts recording when Albion opens." : "Settings saved", false);
             };

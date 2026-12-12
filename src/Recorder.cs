@@ -241,6 +241,48 @@ namespace GankCam
         int sizeChangedTicks, ticks, minimizedTicks;
         bool blackChecked;
         public bool RestartWanted { get; private set; }
+        /// Set when a restart should carry on the session that was running (switching to screen capture).
+        public bool ResumeSession;
+        /// Recording the monitor instead of the window (exclusive fullscreen). Lasts until GankCam exits
+        /// or Albion stops covering the screen.
+        public static bool ScreenMode = Environment.GetEnvironmentVariable("GANKCAM_SCREEN") == "1";
+        Timer maskTimer;
+        volatile bool masked;
+        int notFullscreenTicks;
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+
+        /// Screen mode only: cover the picture whenever Albion is not the window in front, so alt-tabbed
+        /// windows (Discord, browser) never end up in a clip. Checked 5 times a second; costs nothing measurable.
+        void UpdateMask()
+        {
+            try
+            {
+                var p = ff;
+                if (p == null || !ScreenMode) return;
+                int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+                bool front = false;
+                if (pid > 0)
+                {
+                    try { using (var fp = Process.GetProcessById(pid)) front = string.Equals(fp.ProcessName, Path.GetFileNameWithoutExtension(cfg.GameExe), StringComparison.OrdinalIgnoreCase); }
+                    catch { }
+                }
+                bool want = !front;
+                if (want == masked) return;
+                masked = want;
+                lock (lk) { if (ff == p && !p.HasExited) { p.StandardInput.Write("cdrawbox@mask -1 enable " + (want ? "1" : "0") + "\n"); p.StandardInput.Flush(); } }
+            }
+            catch { }
+        }
+
+        /// True when the game window fills its whole monitor (fullscreen of either kind).
+        bool GameFillsScreen(System.Drawing.Size client)
+        {
+            if (client.IsEmpty) return true; // minimized: no evidence either way
+            foreach (var sc in System.Windows.Forms.Screen.AllScreens)
+                if (sc.Bounds.Width == client.Width && sc.Bounds.Height == client.Height) return true;
+            return false;
+        }
 
         // session state
         public bool InSession { get; private set; }
@@ -282,8 +324,17 @@ namespace GankCam
                 string exe = string.IsNullOrEmpty(cfg.CaptureWindowExe)
                     ? "(?i)" + cfg.GameExe : cfg.CaptureWindowExe; // regex; '.' matching any char is harmless here
                 // scale_aspect: if the window is resized mid-recording the stream keeps its size (letterboxed) instead of breaking
-                string video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + ":width=-16:height=-16:resize_mode=scale_aspect"
-                    + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "") + "[v]";
+                string video;
+                if (ScreenMode)
+                {
+                    // exclusive fullscreen hands window capture a black picture: record the monitor Albion is on instead,
+                    // with a black cover (drawbox@mask) GankCam switches on whenever Albion is not in front
+                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + cfg.Fps + ":width=-16:height=-16"
+                        + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12") + "[v]";
+                }
+                else
+                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + ":width=-16:height=-16:resize_mode=scale_aspect"
+                        + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "") + "[v]";
 
                 audio = new AudioEngine(cfg);
                 var a = new StringBuilder();
@@ -333,7 +384,9 @@ namespace GankCam
                 lock (Markers) Markers.Clear();
                 nextEntry = 0;
                 armedSize = GameWindowSize();
-                sizeChangedTicks = 0; ticks = 0; blackChecked = false; RestartWanted = false;
+                sizeChangedTicks = 0; ticks = 0; blackChecked = ScreenMode; blackStage = 0; RestartWanted = false; notFullscreenTicks = 0; // in screen mode the cover is black on purpose
+                masked = true;
+                if (ScreenMode) { if (maskTimer == null) maskTimer = new Timer(_ => UpdateMask(), null, 0, 200); }
                 return true;
             }
         }
@@ -367,18 +420,29 @@ namespace GankCam
         }
 
         /// Exclusive fullscreen can give black frames: look at one finished segment and say so plainly.
-        void CheckBlack(string seg)
+        // black can come out at level 16 tagged full range (GPU colour conversion), hence pix_th 0.10 rather than 0.06
+        int blackStage;
+        void CheckBlack(string seg, bool final)
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string o;
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.06\" -f null -", out o, 30000);
+                Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -", out o, 30000);
                 var m = System.Text.RegularExpressions.Regex.Matches(o, @"black_duration:([\d\.]+)");
                 double black = 0; foreach (System.Text.RegularExpressions.Match x in m) black += double.Parse(x.Groups[1].Value, CultureInfo.InvariantCulture);
-                if (black >= 7)
+                if (black >= 9 && !final) { blackStage = 2; return; }
+                if (black < 9) { blackChecked = true; return; }
                 {
-                    Log.Info("capture looks black (" + black + " s of " + seg + ")");
-                    Notify("Albion's picture is coming through black. In Albion set Display Mode to Fullscreen Window or Windowed.", true);
+                    Log.Info("capture looks black (" + black + " s of " + seg + ")" + (ScreenMode ? " in screen mode" : ", switching to screen capture"));
+                    if (ScreenMode)
+                        Notify("Albion's picture is still coming through black. In Albion set Display Mode to Fullscreen Window or Windowed.", true);
+                    else
+                    {
+                        ScreenMode = true;
+                        ResumeSession = InSession;
+                        RestartWanted = true;
+                        Notify("Albion is in exclusive fullscreen, so GankCam records the screen instead (other windows are blacked out). This uses more CPU: Fullscreen Window in Albion is lighter.", false);
+                    }
                 }
             });
         }
@@ -393,8 +457,10 @@ namespace GankCam
                 if (InSession) CopyNewParts();
                 if (!blackChecked)
                 {
+                    // two separate 10 s stretches must both be black, so a long loading screen is not mistaken for it
                     var l = ReadList();
-                    if (l.Count >= 2) { blackChecked = true; CheckBlack(l[1].File); }
+                    if (blackStage == 0 && l.Count >= 2) { blackStage = 1; CheckBlack(l[1].File, false); }
+                    else if (blackStage == 2 && l.Count >= 4) { blackStage = 3; blackChecked = true; CheckBlack(l[3].File, true); }
                 }
                 // window size changed: keep going letterboxed; restart for the new size once no session is running
                 // minimized longer than the audio buffer holds: restart capture once it is back (never mid-session)
@@ -406,6 +472,11 @@ namespace GankCam
                 else sizeChangedTicks = 0;
                 if (armedSize.IsEmpty && !sz.IsEmpty) armedSize = sz;
                 if (sizeChangedTicks >= 3 && !InSession) { Log.Info("window resized to " + sz + ", restarting capture"); RestartWanted = true; }
+                if (ScreenMode && Environment.GetEnvironmentVariable("GANKCAM_SCREEN") != "1")
+                {
+                    if (!GameFillsScreen(sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
+                    if (notFullscreenTicks >= 3 && !InSession) { Log.Info("game is windowed again, back to window capture"); ScreenMode = false; RestartWanted = true; }
+                }
                 // disk guard: never fill the drive
                 if (InSession && ticks % 5 == 0)
                 {
@@ -428,6 +499,7 @@ namespace GankCam
         void Cleanup()
         {
             if (InSession) { CopyNewParts(); FinishSession(); }
+            if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
             if (ff != null) { ff.Dispose(); ff = null; }
         }
