@@ -1,0 +1,432 @@
+// WASAPI capture: system loopback, per-process loopback (Win10 2004+), microphone.
+// Everything is converted by Windows to 48 kHz / stereo / s16 (AUTOCONVERTPCM) and pushed
+// to ffmpeg through named pipes at a wall-clock pace (silence is inserted when an app is quiet),
+// so every track stays in sync with the video regardless of what the apps are doing.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace GankCam
+{
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        void EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        IMMDevice GetDefaultAudioEndpoint(int dataFlow, int role);
+    }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    class MMDeviceEnumeratorCo { }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object Activate(ref Guid iid, int clsCtx, IntPtr activationParams);
+    }
+
+    [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioClient
+    {
+        void Initialize(int shareMode, int streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
+        uint GetBufferSize();
+        long GetStreamLatency();
+        uint GetCurrentPadding();
+        [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closest);
+        IntPtr GetMixFormat();
+        void GetDevicePeriod(out long def, out long min);
+        void Start();
+        void Stop();
+        void Reset();
+        void SetEventHandle(IntPtr handle);
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object GetService(ref Guid iid);
+    }
+
+    [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioCaptureClient
+    {
+        [PreserveSig] int GetBuffer(out IntPtr data, out int frames, out int flags, out long devPos, out long qpcPos);
+        [PreserveSig] int ReleaseBuffer(int frames);
+        [PreserveSig] int GetNextPacketSize(out int frames);
+    }
+
+    [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IActivateAudioInterfaceAsyncOperation
+    {
+        void GetActivateResult(out int hr, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+    }
+
+    [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IActivateAudioInterfaceCompletionHandler
+    {
+        void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op);
+    }
+
+    [ComImport, Guid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAgileObject { }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    class ActivationHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
+    {
+        public readonly ManualResetEvent Done = new ManualResetEvent(false);
+        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) { Done.Set(); }
+    }
+
+    /// Jitter buffer for one capture stream. Capture thread writes, pump thread reads.
+    class PcmBuffer
+    {
+        const int Bpf = 4;                         // bytes per frame (s16 stereo)
+        const int Prime = 48000 * Bpf * 40 / 1000; // 40 ms before playback starts
+        const int MaxLatency = 48000 * Bpf * 300 / 1000;
+        readonly byte[] ring = new byte[48000 * Bpf * 2];
+        int read, count;
+        bool primed;
+        readonly object lk = new object();
+
+        public void Write(IntPtr src, int bytes, bool silent)
+        {
+            lock (lk)
+            {
+                for (int done = 0; done < bytes; )
+                {
+                    int w = (read + count) % ring.Length;
+                    int n = Math.Min(bytes - done, ring.Length - w);
+                    if (silent) Array.Clear(ring, w, n); else Marshal.Copy(new IntPtr(src.ToInt64() + done), ring, w, n);
+                    done += n;
+                    count += n;
+                    if (count > ring.Length) { int over = count - ring.Length; read = (read + over) % ring.Length; count = ring.Length; }
+                }
+                if (count > MaxLatency) { int drop = count - Prime; drop -= drop % Bpf; read = (read + drop) % ring.Length; count -= drop; }
+            }
+        }
+
+        /// Fills dst (zeroed by caller) with up to `bytes`; missing data stays silent.
+        public void Read(byte[] dst, int bytes)
+        {
+            lock (lk)
+            {
+                if (!primed) { if (count < Prime) return; primed = true; }
+                int n = Math.Min(bytes, count);
+                int first = Math.Min(n, ring.Length - read);
+                Buffer.BlockCopy(ring, read, dst, 0, first);
+                if (n > first) Buffer.BlockCopy(ring, 0, dst, first, n - first);
+                read = (read + n) % ring.Length;
+                count -= n;
+                if (n < bytes) primed = false; // underrun: re-prime
+            }
+        }
+
+        public void Clear() { lock (lk) { read = 0; count = 0; primed = false; } }
+    }
+
+    enum SourceKind { SystemLoopback, Process, Microphone }
+
+    class CaptureSource
+    {
+        public readonly string Name;
+        public readonly PcmBuffer Buffer = new PcmBuffer();
+        readonly SourceKind kind;
+        readonly Func<int> findPid;
+        Thread thread;
+        volatile bool stop;
+        public volatile string Status = "idle";
+
+        static Guid IID_IAudioClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
+        static Guid IID_IAudioCaptureClient = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
+
+        const int AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
+        const int AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000;
+        const int AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = unchecked((int)0x80000000);
+        const int AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000;
+
+        [DllImport("Mmdevapi.dll", ExactSpelling = true, PreserveSig = false)]
+        static extern void ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path,
+            [MarshalAs(UnmanagedType.LPStruct)] Guid riid, IntPtr activationParams,
+            IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
+
+        public CaptureSource(string name, SourceKind kind, Func<int> findPid)
+        {
+            Name = name; this.kind = kind; this.findPid = findPid;
+        }
+
+        public void Start()
+        {
+            stop = false;
+            thread = new Thread(Run) { IsBackground = true, Name = "cap-" + Name, Priority = ThreadPriority.AboveNormal };
+            thread.SetApartmentState(ApartmentState.MTA);
+            thread.Start();
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            if (thread != null) thread.Join(2000);
+        }
+
+        static IntPtr MakeFormat()
+        {
+            IntPtr p = Marshal.AllocCoTaskMem(18);
+            Marshal.WriteInt16(p, 0, 1);       // WAVE_FORMAT_PCM
+            Marshal.WriteInt16(p, 2, 2);       // channels
+            Marshal.WriteInt32(p, 4, 48000);   // rate
+            Marshal.WriteInt32(p, 8, 192000);  // bytes/s
+            Marshal.WriteInt16(p, 12, 4);      // block align
+            Marshal.WriteInt16(p, 14, 16);     // bits
+            Marshal.WriteInt16(p, 16, 0);
+            return p;
+        }
+
+        static IAudioClient ActivateDevice(int dataFlow)
+        {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+            IMMDevice dev = en.GetDefaultAudioEndpoint(dataFlow, 0);
+            Guid iid = IID_IAudioClient;
+            object o = dev.Activate(ref iid, 23, IntPtr.Zero);
+            Marshal.ReleaseComObject(dev);
+            Marshal.ReleaseComObject(en);
+            return (IAudioClient)o;
+        }
+
+        static IAudioClient ActivateProcess(int pid)
+        {
+            // AUDIOCLIENT_ACTIVATION_PARAMS { type = PROCESS_LOOPBACK, pid, mode = INCLUDE_TARGET_PROCESS_TREE }
+            IntPtr prm = Marshal.AllocHGlobal(12);
+            Marshal.WriteInt32(prm, 0, 1);
+            Marshal.WriteInt32(prm, 4, pid);
+            Marshal.WriteInt32(prm, 8, 0);
+            // PROPVARIANT { vt = VT_BLOB, blob = { cbSize, pBlobData } }
+            int pv = IntPtr.Size == 8 ? 24 : 16;
+            IntPtr prop = Marshal.AllocHGlobal(pv);
+            for (int i = 0; i < pv; i++) Marshal.WriteByte(prop, i, 0);
+            Marshal.WriteInt16(prop, 0, 65);
+            Marshal.WriteInt32(prop, 8, 12);
+            Marshal.WriteIntPtr(prop, IntPtr.Size == 8 ? 16 : 12, prm);
+            try
+            {
+                var h = new ActivationHandler();
+                IActivateAudioInterfaceAsyncOperation op;
+                ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient, prop, h, out op);
+                if (!h.Done.WaitOne(5000)) throw new TimeoutException("process loopback activation timed out");
+                int hr; object o;
+                op.GetActivateResult(out hr, out o);
+                Marshal.ReleaseComObject(op);
+                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                return (IAudioClient)o;
+            }
+            finally { Marshal.FreeHGlobal(prop); Marshal.FreeHGlobal(prm); }
+        }
+
+        void Run()
+        {
+            while (!stop)
+            {
+                int pid = 0;
+                IAudioClient ac = null; IAudioCaptureClient cc = null; IntPtr fmt = IntPtr.Zero;
+                try
+                {
+                    int flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    if (kind == SourceKind.Process)
+                    {
+                        pid = findPid();
+                        if (pid == 0) { Status = "not running"; Buffer.Clear(); Sleep(2000); continue; }
+                        ac = ActivateProcess(pid);
+                        flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+                    }
+                    else if (kind == SourceKind.SystemLoopback) { ac = ActivateDevice(0); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK; }
+                    else ac = ActivateDevice(1);
+
+                    fmt = MakeFormat();
+                    ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
+                    using (var ev = new AutoResetEvent(false))
+                    {
+                        ac.SetEventHandle(ev.SafeWaitHandle.DangerousGetHandle());
+                        Guid iid = IID_IAudioCaptureClient;
+                        cc = (IAudioCaptureClient)ac.GetService(ref iid);
+                        ac.Start();
+                        Status = pid != 0 ? "capturing pid " + pid : "capturing";
+                        Log.Info("audio " + Name + ": " + Status);
+                        int nextCheck = Environment.TickCount + 2000;
+                        while (!stop)
+                        {
+                            ev.WaitOne(20);
+                            int frames;
+                            while (cc.GetNextPacketSize(out frames) == 0 && frames > 0)
+                            {
+                                IntPtr data; int got, bf; long d1, d2;
+                                int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
+                                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                                if (hr != 0 || got == 0) break;
+                                Buffer.Write(data, got * 4, (bf & 2) != 0);
+                                cc.ReleaseBuffer(got);
+                            }
+                            if (kind == SourceKind.Process && Environment.TickCount - nextCheck > 0)
+                            {
+                                nextCheck = Environment.TickCount + 2000;
+                                if (findPid() != pid) break; // app restarted or closed
+                            }
+                        }
+                        ac.Stop();
+                    }
+                }
+                catch (Exception e)
+                {
+                    Status = "error";
+                    Log.Info("audio " + Name + " error: " + e.Message);
+                    Sleep(2000);
+                }
+                finally
+                {
+                    if (cc != null) Marshal.ReleaseComObject(cc);
+                    if (ac != null) Marshal.ReleaseComObject(ac);
+                    if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
+                }
+            }
+        }
+
+        void Sleep(int ms) { for (int i = 0; i < ms / 100 && !stop; i++) Thread.Sleep(100); }
+    }
+
+    /// One ffmpeg input. A thread waits for ffmpeg to connect, then drains a small queue.
+    class PipeOut
+    {
+        public readonly string Path;
+        readonly string name;
+        readonly NamedPipeServerStream pipe;
+        readonly Queue<byte[]> q = new Queue<byte[]>();
+        readonly Thread thread;
+        volatile bool connected, closed;
+
+        public PipeOut(string name)
+        {
+            this.name = name;
+            Path = "\\\\.\\pipe\\" + name;
+            pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.None, 0, 1 << 16);
+            thread = new Thread(Run) { IsBackground = true, Name = "pipe-" + name };
+            thread.Start();
+        }
+
+        void Run()
+        {
+            try
+            {
+                pipe.WaitForConnection();
+                if (closed) return;
+                connected = true;
+                while (true)
+                {
+                    byte[] b;
+                    lock (q)
+                    {
+                        while (q.Count == 0 && !closed) Monitor.Wait(q);
+                        if (closed) return;
+                        b = q.Dequeue();
+                    }
+                    pipe.Write(b, 0, b.Length);
+                }
+            }
+            catch (Exception) { /* ffmpeg went away */ }
+            finally { connected = false; }
+        }
+
+        public void Push(byte[] b)
+        {
+            if (!connected) return; // data before ffmpeg connects is dropped: track starts at connect time
+            lock (q)
+            {
+                if (q.Count > 300) q.Dequeue(); // ffmpeg stalled: never grow unbounded
+                q.Enqueue(b);
+                Monitor.Pulse(q);
+            }
+        }
+
+        public void Close()
+        {
+            closed = true;
+            lock (q) Monitor.Pulse(q);
+            if (!connected)
+            {
+                try { using (var c = new NamedPipeClientStream(".", name, PipeDirection.In)) c.Connect(200); } catch { }
+            }
+            try { pipe.Dispose(); } catch { }
+            thread.Join(1000);
+        }
+    }
+
+    /// Owns the five capture sources and paces them into the five ffmpeg pipes.
+    class AudioEngine
+    {
+        public const int Tracks = 5;
+        public static readonly string[] TrackNames = { "Mix (all + mic)", "Albion", "Discord", "TeamSpeak", "Mic" };
+        readonly CaptureSource sys, game, discord, ts, mic;
+        readonly bool micInMix;
+        public readonly PipeOut[] Pipes = new PipeOut[Tracks];
+        Thread pump;
+        volatile bool stop;
+
+        public AudioEngine(Config cfg)
+        {
+            micInMix = cfg.MicInMix;
+            sys = new CaptureSource("system", SourceKind.SystemLoopback, null);
+            game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
+            discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
+            ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
+            mic = new CaptureSource("mic", SourceKind.Microphone, null);
+            string tag = "gankcam_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
+            for (int i = 0; i < Tracks; i++) Pipes[i] = new PipeOut(tag + "_" + (i + 1));
+        }
+
+        public void Start()
+        {
+            sys.Start(); game.Start(); discord.Start(); ts.Start(); mic.Start();
+            stop = false;
+            pump = new Thread(Pump) { IsBackground = true, Name = "audio-pump", Priority = ThreadPriority.AboveNormal };
+            pump.Start();
+        }
+
+        public string Describe()
+        {
+            return "albion " + game.Status + ", discord " + discord.Status + ", ts " + ts.Status + ", mic " + mic.Status;
+        }
+
+        void Pump()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long written = 0;
+            while (!stop)
+            {
+                Thread.Sleep(10);
+                long due = (long)(sw.Elapsed.TotalSeconds * 48000) - written;
+                if (due <= 0) continue;
+                if (due > 48000) { written += due - 4800; due = 4800; } // after a long stall, don't flood
+                int bytes = (int)due * 4;
+                var bSys = new byte[bytes]; var bGame = new byte[bytes]; var bDis = new byte[bytes];
+                var bTs = new byte[bytes]; var bMic = new byte[bytes];
+                sys.Buffer.Read(bSys, bytes); game.Buffer.Read(bGame, bytes); discord.Buffer.Read(bDis, bytes);
+                ts.Buffer.Read(bTs, bytes); mic.Buffer.Read(bMic, bytes);
+                if (micInMix)
+                {
+                    for (int i = 0; i < bytes; i += 2)
+                    {
+                        int s = (short)(bSys[i] | bSys[i + 1] << 8) + (short)(bMic[i] | bMic[i + 1] << 8);
+                        if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+                        bSys[i] = (byte)s; bSys[i + 1] = (byte)(s >> 8);
+                    }
+                }
+                Pipes[0].Push(bSys); Pipes[1].Push(bGame); Pipes[2].Push(bDis); Pipes[3].Push(bTs); Pipes[4].Push(bMic);
+                written += due;
+            }
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            if (pump != null) pump.Join(1000);
+            sys.Stop(); game.Stop(); discord.Stop(); ts.Stop(); mic.Stop();
+            foreach (var p in Pipes) p.Close();
+        }
+    }
+}
