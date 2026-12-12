@@ -59,6 +59,7 @@ namespace GankCam
         public int HighlightPostSeconds { get; set; }
 
         // ---- recording format ----
+        public bool ScreenFallback { get; set; }      // exclusive fullscreen: record the screen instead (on by default)
         public string Codec { get; set; }            // auto (AV1 if the GPU has it, else H.264) | h264 | hevc | av1
         // ---- storage ----
         public int StorageLimitGB { get; set; }      // 0 = not set yet (first run picks max(20, 10% of free space))
@@ -117,13 +118,14 @@ namespace GankCam
             WebhookUrl = "";
             WebhookKills = true;
             WebhookDeaths = true;
+            ScreenFallback = true; // exclusive fullscreen just works, like other recorders
             Activity = "open";
             FeatReview = true;   // essential: the review is what GankCam is for; only reads the public killboard
             FeatDraw = true;     // essential and free: drawing is plain UI with no background work
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 3;
+        public const int CurrentVersion = 4;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -174,6 +176,11 @@ namespace GankCam
             {
                 // 1.1 previews defaulted to HEVC; it needs the HEVC Video Extensions to play, so go back to Automatic
                 if (c.Codec == "hevc") c.Codec = "auto";
+                c.ConfigVersion = 3;
+            }
+            if (c.ConfigVersion < 4)
+            {
+                c.ScreenFallback = true; // new in 1.2: on unless the player turns it off
                 c.ConfigVersion = CurrentVersion;
             }
             c.Save(path); // writes new keys back so friends can see every option

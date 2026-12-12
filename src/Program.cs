@@ -9,13 +9,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 
 namespace GankCam
 {
     static class Program
     {
-        public const string Version = "1.1.2";
+        public const string Version = "1.2.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
@@ -37,6 +37,8 @@ namespace GankCam
                 return Analyzer.Run(cfg, args[1]) != null ? 0 : 1;
             }
             if (args.Length >= 1 && args[0] == "--test") return SelfTest.Run(cfg, args);
+            if (args.Length >= 1 && args[0] == "--test-fallback") return SelfTest.RunFallback(cfg, args);
+            if (args.Length >= 1 && args[0] == "--test-replay") return SelfTest.RunReplay(cfg, args);
 
             bool created;
             using (var mutex = new Mutex(true, "GankCam.SingleInstance", out created))
@@ -164,7 +166,7 @@ namespace GankCam
             keys.Pressed = id => { if (id == 1) SaveClip(); else if (id == 2) ToggleSession(); else if (id == 3) Marker(); };
             RegisterKeys();
 
-            timer = new System.Windows.Forms.Timer { Interval = 2000 };
+            timer = new System.Windows.Forms.Timer { Interval = 5000 };
             timer.Tick += (s, e) => Tick();
             timer.Start();
 
@@ -282,10 +284,36 @@ namespace GankCam
             });
         }
 
+        readonly RestartGuard guard = new RestartGuard();
+        bool guardWarned;
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
+        int nextFullScan, startedAt = Environment.TickCount;
+        bool trimmedAtStart;
+
+        /// Is Albion running? While recording: an exact process check every tick (2 s), to notice it closing.
+        /// While waiting: Albion is a Unity game, so first a cheap window-class lookup every 5 s, and a full
+        /// process scan only when a Unity window exists or every 30 s (covers a renamed or non-Unity game exe).
+        bool GameRunning()
+        {
+            if (rec.Armed) return ProcessScan.FindRoot(cfg.GameExe) != 0;
+            bool unity = FindWindow("UnityWndClass", null) != IntPtr.Zero;
+            if (!unity && Environment.TickCount - nextFullScan < 0) return false;
+            nextFullScan = Environment.TickCount + 30000;
+            return ProcessScan.FindRoot(cfg.GameExe) != 0;
+        }
+
+        /// Idle: give back memory the UI and startup used (Windows pages it back in if it is needed again).
+        static void TrimMemory()
+        {
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            try { SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1)); } catch { }
+        }
+
         void Tick()
         {
             if (busy) return;
-            bool running = ProcessScan.FindRoot(cfg.GameExe) != 0;
+            bool running = GameRunning();
             if (!rec.Tick() && (running || manualArm))
             {
                 retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
@@ -293,10 +321,24 @@ namespace GankCam
             if (cfg.AutoArm && Ff.Ffmpeg != null)
             {
                 if (running && !rec.Armed && Environment.TickCount - retryAt >= 0) { gameSeen = true; Arm(); }
-                else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); }
+                else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); guard.Reset(); guardWarned = false; }
             }
             kb.Tick();
-            if (rec.RestartWanted && !busy)
+            if (rec.RestartWanted && !busy && !guard.Allow(Environment.TickCount))
+            {
+                // backing off: try again on a later tick. Once over the limit: stop restarting, say so once
+                if (guard.Tripped)
+                {
+                    rec.ClearRestart();
+                    if (!guardWarned)
+                    {
+                        guardWarned = true;
+                        Log.Info("restart limit reached (" + guard.Max + " in 10 min): not restarting again until Albion restarts");
+                        Toast("The recorder had to restart too often, so GankCam stopped restarting it and keeps recording as it is.", true);
+                    }
+                }
+            }
+            else if (rec.RestartWanted && !busy)
             {
                 busy = true; // window resized, windowed again, or fullscreen detected: restart capture
                 Background(() =>
@@ -315,8 +357,13 @@ namespace GankCam
                 nextHousekeeping = Environment.TickCount + 10 * 60000;
                 Background(() => Storage.Enforce(cfg, null));
                 Storage.MaybeShrink(cfg, rec.Armed);
+                if (!rec.Armed && Application.OpenForms.Count == 0) TrimMemory();
             }
             SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
+            // waiting for Albion: tick every 5 s and keep memory trimmed; recording: every 2 s
+            int want = rec.Armed || busy ? 2000 : 5000;
+            if (!trimmedAtStart && !rec.Armed && Environment.TickCount - startedAt > 15000 && Application.OpenForms.Count == 0) { trimmedAtStart = true; TrimMemory(); }
+            if (timer.Interval != want) { timer.Interval = want; if (want == 5000) TrimMemory(); }
         }
 
         void Arm()

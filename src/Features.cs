@@ -283,7 +283,8 @@ namespace GankCam
             });
         }
 
-        void Process()
+        /// Acts on cached killboard events that are now recorded (public for the replay test).
+        public void Process()
         {
             List<KeyValuePair<string, KeyValuePair<bool, object>>> evs;
             lock (Albion.Cache) evs = Albion.Cache.Select(kv => new KeyValuePair<string, KeyValuePair<bool, object>>(kv.Key, kv.Value)).ToList();
@@ -300,6 +301,8 @@ namespace GankCam
                 var victim = Json.Get(ev, "Victim"); var killer = Json.Get(ev, "Killer");
                 double silver = cfg.FeatSilver ? Prices.GearValue(cfg, victim) : 0;
                 string activity = cfg.FeatActivities ? cfg.Activity : null;
+                Log.Info("killboard event " + e.Key + ": " + (kill ? "kill of " + Json.Str(victim, "Name") : "death to " + Json.Str(killer, "Name")) + " at " + at.ToString("HH:mm:ss") + "Z"
+                    + (cfg.FeatSilver ? ", gear " + Silver.Short(silver) + " silver" : "") + (cfg.FeatAutoClips ? ", clip" : "") + (cfg.FeatStats ? ", stats" : "") + (cfg.FeatWebhook ? ", webhook" : ""));
                 if (cfg.FeatStats) Stats.Add(cfg, ev, kill, activity, silver);
                 string clip = null;
                 if (cfg.FeatAutoClips)

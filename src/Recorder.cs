@@ -126,15 +126,49 @@ namespace GankCam
                     list.Add(new Pipeline("h264-x264", "hwdownload,format=bgra,format=yuv420p", "-c:v libx264 -preset veryfast -crf " + (cfg.Quality + 2)));
                 }
             };
-            // auto: AV1 where the GPU encodes it (plays everywhere, smallest), else H.264. HEVC only when chosen:
-            // Windows needs the HEVC Video Extensions to play it, and many PCs (and the Recordings window) lack them.
+            // auto: AV1 where the GPU encodes it (plays everywhere, smallest), then HEVC if this PC can play it
+            // (HEVC Video Extensions installed), then H.264. Share always makes H.264 for Discord.
             if (codec == "av1" || codec == "auto") add("av1");
-            if (codec == "hevc") add("hevc");
+            if (codec == "hevc" || (codec == "auto" && HevcPlayable())) add("hevc");
             add("h264"); // always the last resort
             return list;
         }
 
         static string CachePath { get { return Path.Combine(Program.DataDir, "encoder.txt"); } }
+
+        /// Whether Windows can play HEVC: the HEVC Video Extensions (either package name, including the
+        /// device-manufacturer edition) are installed for this user or for all users. GANKCAM_HEVC_PLAYABLE=1/0 overrides (tests).
+        public static bool HevcPlayable()
+        {
+            string o = Environment.GetEnvironmentVariable("GANKCAM_HEVC_PLAYABLE");
+            if (o == "1") return true;
+            if (o == "0") return false;
+            foreach (var path in new[] {
+                @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages" })
+            {
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(path))
+                        if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) return true;
+                }
+                catch { }
+            }
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"))
+                    if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// Cache key: the format setting, plus whether HEVC was playable (installing the extension re-picks).
+        static string CacheKey(Config cfg, string want)
+        {
+            string c = (cfg.Codec ?? "auto").ToLowerInvariant();
+            if (c == "auto" && HevcPlayable()) c = "auto+hevc";
+            return c + "/" + want;
+        }
 
         /// Picks the first pipeline that really encodes on this PC (tested against a short desktop capture).
         public static Pipeline PickEncoder(Config cfg, bool forceProbe)
@@ -149,7 +183,7 @@ namespace GankCam
                 foreach (var line in cached)
                 {
                     var kv = line.Split('|');
-                    if (kv.Length == 2 && kv[0] == (cfg.Codec ?? "auto") + "/" + want)
+                    if (kv.Length == 2 && kv[0] == CacheKey(cfg, want))
                     {
                         var hit = all.FirstOrDefault(p => p.Name == kv[1]);
                         if (hit != null) return hit;
@@ -166,7 +200,7 @@ namespace GankCam
                 {
                     try
                     {
-                        string key = (cfg.Codec ?? "auto") + "/" + want;
+                        string key = CacheKey(cfg, want);
                         var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
                         keep.Add(key + "|" + p.Name);
                         File.WriteAllLines(CachePath, keep);
@@ -232,6 +266,11 @@ namespace GankCam
         readonly LinkedList<string> tail = new LinkedList<string>();
         public readonly List<KeyValuePair<DateTime, string>> Markers = new List<KeyValuePair<DateTime, string>>();
         public Action<string, bool> Notify = delegate { };
+        /// Tests: treat the window picture as black / ask for a restart on every tick.
+        public static bool FakeBlack = Environment.GetEnvironmentVariable("GANKCAM_FAKE_BLACK") == "1";
+        public static bool StressRestart = Environment.GetEnvironmentVariable("GANKCAM_STRESS_RESTART") == "1";
+        public void ClearRestart() { RestartWanted = false; ResumeSession = false; }
+
         public string LastError = "";
         public volatile string LastSaved; // newest clip/session, for "click the toast to watch it"
         readonly object lk = new object();
@@ -245,6 +284,7 @@ namespace GankCam
         public bool ResumeSession;
         /// Recording the monitor instead of the window (exclusive fullscreen). Lasts until GankCam exits
         /// or Albion stops covering the screen.
+        static bool toldScreen; // say it once per run, quietly
         public static bool ScreenMode = Environment.GetEnvironmentVariable("GANKCAM_SCREEN") == "1";
         Timer maskTimer;
         volatile bool masked;
@@ -455,19 +495,23 @@ namespace GankCam
                 Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -", out o, 30000);
                 var m = System.Text.RegularExpressions.Regex.Matches(o, @"black_duration:([\d\.]+)");
                 double black = 0; foreach (System.Text.RegularExpressions.Match x in m) black += double.Parse(x.Groups[1].Value, CultureInfo.InvariantCulture);
+                if (FakeBlack && !ScreenMode) black = 10;
                 if (black >= 9 && !final) { blackStage = 2; return; }
                 if (black < 9) { blackChecked = true; return; }
                 {
-                    Log.Info("capture looks black (" + black + " s of " + seg + ")" + (ScreenMode ? " in screen mode" : ", switching to screen capture"));
+                    Log.Info("capture looks black (" + black + " s of " + seg + ")" + (ScreenMode ? " in screen mode" : cfg.ScreenFallback ? ", switching to screen capture" : ", screen recording is off"));
                     if (ScreenMode)
-                        Notify("Albion's picture is still coming through black. In Albion set Display Mode to Fullscreen Window or Windowed.", true);
-                    else
+                        Notify("Albion's picture is still coming through black. In Albion set Display Mode to Windowed Fullscreen.", true);
+                    else if (!GameFillsScreen(GameWindowSize()))
+                        Log.Info("black, but Albion is not fullscreen (loading or covered?): leaving capture as it is");
+                    else if (cfg.ScreenFallback)
                     {
                         ScreenMode = true;
                         ResumeSession = InSession;
                         RestartWanted = true;
-                        Notify("Albion is in exclusive fullscreen, so GankCam records the screen instead (other windows are blacked out). This uses more CPU: Fullscreen Window in Albion is lighter.", false);
+                        if (!toldScreen) { toldScreen = true; Notify("Albion is in exclusive fullscreen, so GankCam is recording the screen. Other windows are blacked out when you alt-tab.", false); }
                     }
+                    else if (!toldScreen) { toldScreen = true; Notify("Albion's picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen.", true); }
                 }
             });
         }
@@ -499,6 +543,9 @@ namespace GankCam
                 else sizeChangedTicks = 0;
                 if (armedSize.IsEmpty && !sz.IsEmpty) armedSize = sz;
                 if (sizeChangedTicks >= 3 && !InSession) { Log.Info("window resized to " + sz + ", restarting capture"); RestartWanted = true; }
+                if (StressRestart) RestartWanted = true;
+                // screen recording switched off in Settings: back to the window (never mid-session)
+                if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("GANKCAM_SCREEN") != "1" && !InSession) { ScreenMode = false; RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
                 if (ScreenMode && Environment.GetEnvironmentVariable("GANKCAM_SCREEN") != "1")
                 {
                     if (!GameFillsScreen(sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
@@ -609,12 +656,15 @@ namespace GankCam
         {
             double now;
             lock (lk) { if (ff == null) { LastError = "Not recording"; return null; } now = double.MaxValue; }
-            return SaveRange(-seconds, now, null, null);
+            return SaveRange(double.NaN, now, null, null, seconds);
         }
 
-        /// Saves [from, to] of the ring (stream seconds) as a clip. A negative `from` means "this many seconds before the end".
+        /// Saves [from, to] of the ring (stream seconds) as a clip; `from` before the buffer starts is clamped.
+        /// With `from` = NaN it takes the last `lastSeconds` instead (the clip hotkey).
         /// Returns the file, or null. `name` and `label` are optional (used by automatic kill/death clips).
-        public string SaveRange(double from, double to, string name, string label)
+        public string SaveRange(double from, double to, string name, string label) { return SaveRange(from, to, name, label, 0); }
+
+        string SaveRange(double from, double to, string name, string label, int lastSeconds)
         {
             List<SegEntry> chosen; SegEntry cur;
             lock (lk)
@@ -627,7 +677,7 @@ namespace GankCam
                 if (cur.End > cur.Start) all.Add(cur);
                 if (all.Count == 0) { LastError = "Buffer is still empty"; return null; }
                 double end = Math.Min(to, all[all.Count - 1].End);
-                double start = from < 0 ? end + from : from;
+                double start = double.IsNaN(from) ? end - lastSeconds : from;
                 start = Math.Max(start, all[0].Start);
                 if (end - start < 1) { LastError = "That moment is no longer in the buffer"; return null; }
                 chosen = all.Where(s => s.End > start && s.Start < end).ToList();
