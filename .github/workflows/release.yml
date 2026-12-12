@@ -45,7 +45,8 @@ jobs:
           if (-not $env:ZERGVOD_SIGNING_KEY) { Write-Error "the ZERGVOD_SIGNING_KEY secret is missing: not releasing"; exit 1 }
           $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
           $rsa.PersistKeyInCsp = $false
-          $rsa.FromXmlString($env:ZERGVOD_SIGNING_KEY)
+          # a secret set from Windows PowerShell can start with a byte-order mark: drop it and stray whitespace
+          $rsa.FromXmlString($env:ZERGVOD_SIGNING_KEY.Trim([char]0xFEFF, [char]0x20, [char]0x0D, [char]0x0A, [char]0x09))
           $sig = $rsa.SignData([IO.File]::ReadAllBytes("$pwd\bin\ZergVOD.exe"), 'SHA256')
           [IO.File]::WriteAllText("$pwd\bin\ZergVOD.exe.sig", [Convert]::ToBase64String($sig))
           $rsa.Dispose()
