@@ -275,6 +275,28 @@ namespace GankCam
             catch { }
         }
 
+        const int MaxSide = 4096;
+        /// gfxcapture size options: native size rounded to 16, or scaled to fit MaxSide.
+        static string FitSize(System.Drawing.Size s)
+        {
+            if (s.IsEmpty || (s.Width <= MaxSide && s.Height <= MaxSide)) return ":width=-16:height=-16";
+            double k = Math.Min(MaxSide / (double)s.Width, MaxSide / (double)s.Height);
+            int w = (int)(s.Width * k) / 16 * 16, h = (int)(s.Height * k) / 16 * 16;
+            Log.Info("capture " + s.Width + "x" + s.Height + " is larger than " + MaxSide + ", recording at " + w + "x" + h);
+            return ":width=" + w + ":height=" + h;
+        }
+
+        System.Drawing.Size ScreenSizeOfGame()
+        {
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(cfg.GameExe)))
+                    if (p.MainWindowHandle != IntPtr.Zero) return System.Windows.Forms.Screen.FromHandle(p.MainWindowHandle).Bounds.Size;
+            }
+            catch { }
+            return System.Drawing.Size.Empty;
+        }
+
         /// True when the game window fills its whole monitor (fullscreen of either kind).
         bool GameFillsScreen(System.Drawing.Size client)
         {
@@ -324,16 +346,19 @@ namespace GankCam
                 string exe = string.IsNullOrEmpty(cfg.CaptureWindowExe)
                     ? "(?i)" + cfg.GameExe : cfg.CaptureWindowExe; // regex; '.' matching any char is harmless here
                 // scale_aspect: if the window is resized mid-recording the stream keeps its size (letterboxed) instead of breaking
+                // very wide or very large screens: hardware H.264 stops at 4096 pixels, so record those scaled to fit
+                // (5120x1440 becomes 4096x1152) instead of failing; everything up to 4K is recorded at full size
+                string fit = FitSize(ScreenMode ? ScreenSizeOfGame() : GameWindowSize());
                 string video;
                 if (ScreenMode)
                 {
                     // exclusive fullscreen hands window capture a black picture: record the monitor Albion is on instead,
                     // with a black cover (drawbox@mask) GankCam switches on whenever Albion is not in front
-                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + cfg.Fps + ":width=-16:height=-16"
+                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
                         + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12") + "[v]";
                 }
                 else
-                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + ":width=-16:height=-16:resize_mode=scale_aspect"
+                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
                         + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "") + "[v]";
 
                 audio = new AudioEngine(cfg);
@@ -468,7 +493,9 @@ namespace GankCam
                 var sz = GameWindow(out iconic);
                 if (iconic) minimizedTicks++;
                 else { if (minimizedTicks >= 40 && !InSession) { Log.Info("game was minimized for a long time, restarting capture"); RestartWanted = true; } minimizedTicks = 0; }
-                if (!sz.IsEmpty && !armedSize.IsEmpty && (Math.Abs(sz.Width - armedSize.Width) > 16 || Math.Abs(sz.Height - armedSize.Height) > 16)) sizeChangedTicks++;
+                // only restart when the window got clearly bigger: a restart empties the clip buffer, while a smaller
+                // window is simply recorded scaled to the old size with nothing lost (screen mode records the monitor, so skip)
+                if (!ScreenMode && !sz.IsEmpty && !armedSize.IsEmpty && (sz.Width > armedSize.Width * 1.1 || sz.Height > armedSize.Height * 1.1)) sizeChangedTicks++;
                 else sizeChangedTicks = 0;
                 if (armedSize.IsEmpty && !sz.IsEmpty) armedSize = sz;
                 if (sizeChangedTicks >= 3 && !InSession) { Log.Info("window resized to " + sz + ", restarting capture"); RestartWanted = true; }
