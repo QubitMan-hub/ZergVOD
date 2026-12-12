@@ -340,6 +340,8 @@ namespace GankCam
         readonly string name;
         readonly NamedPipeServerStream pipe;
         readonly Queue<byte[]> q = new Queue<byte[]>();
+        readonly Stack<byte[]> spare = new Stack<byte[]>(4);
+        public const int BlockFrames = 480; // 10 ms at 48 kHz
         readonly Thread thread;
         volatile bool connected, closed;
 
@@ -369,10 +371,23 @@ namespace GankCam
                         b = q.Dequeue();
                     }
                     pipe.Write(b, 0, b.Length);
+                    lock (q) { if (spare.Count < 4) spare.Push(b); }
                 }
             }
             catch (Exception) { /* ffmpeg went away */ }
             finally { connected = false; }
+        }
+
+        public byte[] RentBlock()
+        {
+            byte[] block;
+            lock (q)
+            {
+                if (spare.Count == 0) return new byte[BlockFrames * 4];
+                block = spare.Pop();
+            }
+            Array.Clear(block, 0, block.Length); // a missing source must still produce silence
+            return block;
         }
 
         public void Push(byte[] b)
@@ -382,7 +397,7 @@ namespace GankCam
                 if (closed) return;
                 // ffmpeg stops reading audio while the game is minimized (no video to keep it in step with).
                 // Hold up to 90 s so nothing is lost and A/V stay in sync; beyond that, drop the oldest.
-                if (q.Count > 9000) q.Dequeue();
+                if (q.Count >= 9000) q.Dequeue();
                 q.Enqueue(b);
                 Monitor.Pulse(q);
             }
@@ -458,14 +473,16 @@ namespace GankCam
             long written = originFrame;
             while (!stop)
             {
-                Thread.Sleep(10);
                 // Allow 120 ms for device packets to arrive. Their sample timestamps remain unchanged.
                 long due = PcmBuffer.NowFrame() - 5760 - Math.Max(0, Math.Max(systemAdvanceFrames, gameAdvanceFrames)) - written;
-                if (due <= 0) continue;
-                if (due > 48000) { written += due - 4800; due = 4800; } // after a long stall, don't flood
-                int bytes = (int)due * 4;
-                var bSys = new byte[bytes]; var bGame = new byte[bytes]; var bDis = new byte[bytes];
-                var bTs = new byte[bytes]; var bMic = new byte[bytes];
+                if (due < PipeOut.BlockFrames) { Thread.Sleep(10); continue; }
+                // Catch up in timestamp order after a scheduler stall. The two-second sample
+                // history supplies recent audio; any older missing samples are emitted as silence.
+                // Beyond the pipe queue's 90-second capacity, resume at the live position.
+                if (due > 90L * 48000) written += due - PipeOut.BlockFrames;
+                const int bytes = PipeOut.BlockFrames * 4;
+                var bSys = Pipes[0].RentBlock(); var bGame = Pipes[1].RentBlock();
+                var bDis = Pipes[2].RentBlock(); var bTs = Pipes[3].RentBlock(); var bMic = Pipes[4].RentBlock();
                 sys.Buffer.Read(bSys, written + systemAdvanceFrames);
                 game.Buffer.Read(bGame, written + gameAdvanceFrames);
                 discord.Buffer.Read(bDis, written);
@@ -481,7 +498,7 @@ namespace GankCam
                 }
                 if (vad) { Detect(0, bDis, bytes); Detect(1, bTs, bytes); Detect(2, bMic, bytes); }
                 Pipes[0].Push(bSys); Pipes[1].Push(bGame); Pipes[2].Push(bDis); Pipes[3].Push(bTs); Pipes[4].Push(bMic);
-                written += due;
+                written += PipeOut.BlockFrames;
             }
         }
 

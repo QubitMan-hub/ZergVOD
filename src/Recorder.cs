@@ -170,6 +170,46 @@ namespace GankCam
             return c + "/" + want;
         }
 
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct DisplayDevice
+        {
+            public int Size;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+            public int Flags;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceId;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool EnumDisplayDevices(string device, uint index, ref DisplayDevice info, uint flags);
+
+        static HashSet<string> DisplayEncoders()
+        {
+            var encoders = new HashSet<string>();
+            var adapter = new DisplayDevice { Size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(DisplayDevice)) };
+            for (uint i = 0; EnumDisplayDevices(null, i, ref adapter, 0); i++)
+            {
+                string id = (adapter.DeviceId ?? "").ToUpperInvariant();
+                if (id.Contains("VEN_8086")) encoders.Add("qsv");
+                if (id.Contains("VEN_10DE")) encoders.Add("nvenc");
+                if (id.Contains("VEN_1002")) encoders.Add("amf");
+            }
+            return encoders;
+        }
+
+        static List<Pipeline> ProbeOrder(List<Pipeline> all, HashSet<string> detected)
+        {
+            if (detected.Count == 0) return all;
+            // Stable ordering preserves codec and zero-copy preferences inside each group.
+            // Hybrid laptops can have encoders that do not drive a display. Still try them.
+            return all.OrderBy(p =>
+            {
+                string encoder = p.Name.Split('-')[1];
+                if (detected.Contains(encoder)) return 0;
+                return encoder == "mf" || encoder == "x264" ? 2 : 1;
+            }).ToList();
+        }
         /// Picks the first pipeline that really encodes on this PC (tested against a short desktop capture).
         public static Pipeline PickEncoder(Config cfg, bool forceProbe)
         {
@@ -190,11 +230,12 @@ namespace GankCam
                     }
                 }
             }
+            if (want == "auto" || want.Length == 0) all = ProbeOrder(all, DisplayEncoders());
             foreach (var p in all)
             {
                 string chain = "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2" + (p.Chain.Length > 0 ? "," + p.Chain : "");
                 string o;
-                int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 20 " + p.Encoder + " -f null -", out o, 20000);
+                int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 3 " + p.Encoder + " -f null -", out o, 20000);
                 Log.Info("encoder probe " + p.Name + ": " + (rc == 0 ? "ok" : "fail " + o.Trim().Replace(Environment.NewLine, " | ")));
                 if (rc == 0)
                 {
@@ -275,6 +316,8 @@ namespace GankCam
         DateTime armedUtc;
         string bufDir, listPath;
         int wrap;
+        readonly List<SegEntry> segmentIndex = new List<SegEntry>();
+        long indexOffset;
         readonly LinkedList<string> tail = new LinkedList<string>();
         public readonly List<KeyValuePair<DateTime, string>> Markers = new List<KeyValuePair<DateTime, string>>();
         public Action<string, bool> Notify = delegate { };
@@ -461,6 +504,7 @@ namespace GankCam
                 ff.BeginErrorReadLine();
                 lock (Markers) Markers.Clear();
                 nextEntry = 0;
+                segmentIndex.Clear(); indexOffset = 0;
                 armedSize = GameWindowSize();
                 sizeChangedTicks = 0; ticks = 0; blackChecked = ScreenMode; blackStage = 0; RestartWanted = false; notFullscreenTicks = 0; // in screen mode the cover is black on purpose
                 masked = true;
@@ -536,7 +580,7 @@ namespace GankCam
             {
                 if (ff == null) return true;
                 ticks++;
-                if (InSession) CopyNewParts();
+                if (InSession) CopyNewParts(ReadList());
                 if (!blackChecked)
                 {
                     // two separate 10 s stretches must both be black, so a long loading screen is not mistaken for it
@@ -585,7 +629,7 @@ namespace GankCam
 
         void Cleanup()
         {
-            if (InSession) { if (CopyNewParts()) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
+            if (InSession) { if (CopyNewParts(ReadList())) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
             if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
             if (ff != null) { ff.Dispose(); ff = null; }
@@ -610,27 +654,38 @@ namespace GankCam
 
         List<SegEntry> ReadList()
         {
-            var list = new List<SegEntry>();
+            // FFmpeg appends completed rows for our unlimited CSV list. Keep partial writes
+            // for the next read and reset the index whenever this recorder is re-armed.
             try
             {
-                string text;
                 using (var fs = new FileStream(listPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs)) text = sr.ReadToEnd();
-                foreach (var line in text.Split('\n'))
                 {
-                    var c = line.Trim().Split(',');
-                    if (c.Length < 3) continue;
-                    double s, e;
-                    if (!double.TryParse(c[c.Length - 2], NumberStyles.Float, CultureInfo.InvariantCulture, out s)) continue;
-                    if (!double.TryParse(c[c.Length - 1], NumberStyles.Float, CultureInfo.InvariantCulture, out e)) continue;
-                    list.Add(new SegEntry { File = Path.Combine(bufDir, string.Join(",", c, 0, c.Length - 2).Trim('"')), Start = s, End = e });
+                    if (fs.Length < indexOffset) { segmentIndex.Clear(); indexOffset = 0; }
+                    if (fs.Length == indexOffset) return segmentIndex;
+                    fs.Position = indexOffset;
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, false))
+                    {
+                        string tail = sr.ReadToEnd();
+                        int last = tail.LastIndexOf('\n');
+                        if (last < 0) return segmentIndex;
+                        string rows = tail.Substring(0, last + 1);
+                        foreach (string line in rows.Split('\n'))
+                        {
+                            var c = line.Trim().Split(',');
+                            double start, end;
+                            if (c.Length < 3 || !double.TryParse(c[c.Length - 2], NumberStyles.Float, CultureInfo.InvariantCulture, out start)
+                                || !double.TryParse(c[c.Length - 1], NumberStyles.Float, CultureInfo.InvariantCulture, out end)) continue;
+                            string file = string.Join(",", c, 0, c.Length - 2).Trim('"');
+                            segmentIndex.Add(new SegEntry { File = Path.Combine(bufDir, file), Start = start, End = end });
+                        }
+                        indexOffset += Encoding.UTF8.GetByteCount(rows);
+                    }
                 }
             }
             catch (FileNotFoundException) { }
             catch (Exception e) { Log.Info("segment list: " + e.Message); }
-            return list;
+            return segmentIndex;
         }
-
         SegEntry InProgress(List<SegEntry> done)
         {
             int idx = 0;
@@ -761,9 +816,8 @@ namespace GankCam
             }
         }
 
-        bool CopyNewParts()
+        bool CopyNewParts(List<SegEntry> list)
         {
-            var list = ReadList();
             while (nextEntry < list.Count)
             {
                 if (nextEntry <= list.Count - wrap)
@@ -813,10 +867,11 @@ namespace GankCam
         void StopSessionLocked()
         {
             if (!InSession) return;
-            if (!CopyNewParts()) { KeepInterruptedSession("Could not save the final segments."); return; }
+            var completed = ReadList();
+            if (!CopyNewParts(completed)) { KeepInterruptedSession("Could not save the final segments."); return; }
             if (ff != null)
             {
-                var cur = InProgress(ReadList());
+                var cur = InProgress(completed);
                 if (cur.End > cur.Start && File.Exists(cur.File))
                 {
                     string dst = Path.Combine(partsDir, "part_999999.ts");
