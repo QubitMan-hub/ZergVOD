@@ -26,6 +26,8 @@ namespace GankCam
     {
         [return: MarshalAs(UnmanagedType.IUnknown)]
         object Activate(ref Guid iid, int clsCtx, IntPtr activationParams);
+        void OpenPropertyStore(int access, out IntPtr store);
+        void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -180,6 +182,20 @@ namespace GankCam
             return p;
         }
 
+        /// The current default device's id, so a switch (headset plugged in, speakers chosen) is followed.
+        static string DefaultId(int dataFlow)
+        {
+            try
+            {
+                var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                IMMDevice dev = en.GetDefaultAudioEndpoint(dataFlow, 0);
+                string id; dev.GetId(out id);
+                Marshal.ReleaseComObject(dev); Marshal.ReleaseComObject(en);
+                return id;
+            }
+            catch { return null; } // no device at all right now
+        }
+
         static IAudioClient ActivateDevice(int dataFlow)
         {
             var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
@@ -224,7 +240,7 @@ namespace GankCam
         {
             while (!stop)
             {
-                int pid = 0;
+                int pid = 0; string devId = null;
                 IAudioClient ac = null; IAudioCaptureClient cc = null; IntPtr fmt = IntPtr.Zero;
                 try
                 {
@@ -236,8 +252,8 @@ namespace GankCam
                         ac = ActivateProcess(pid);
                         flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
                     }
-                    else if (kind == SourceKind.SystemLoopback) { ac = ActivateDevice(0); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK; }
-                    else ac = ActivateDevice(1);
+                    else if (kind == SourceKind.SystemLoopback) { devId = DefaultId(0); ac = ActivateDevice(0); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK; }
+                    else { devId = DefaultId(1); ac = ActivateDevice(1); }
 
                     fmt = MakeFormat();
                     ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
@@ -263,10 +279,11 @@ namespace GankCam
                                 Buffer.Write(data, got * 4, (bf & 2) != 0);
                                 cc.ReleaseBuffer(got);
                             }
-                            if (kind == SourceKind.Process && Environment.TickCount - nextCheck > 0)
+                            if (Environment.TickCount - nextCheck > 0)
                             {
                                 nextCheck = Environment.TickCount + 2000;
-                                if (findPid() != pid) break; // app restarted or closed
+                                if (kind == SourceKind.Process) { if (findPid() != pid) break; } // app restarted or closed
+                                else if (DefaultId(kind == SourceKind.SystemLoopback ? 0 : 1) != devId) { Log.Info("audio " + Name + ": default device changed, switching"); break; }
                             }
                         }
                         ac.Stop();

@@ -231,7 +231,12 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 - **The clip buffer** is ffmpeg's `segment` muxer with `-segment_wrap`, writing MPEG-TS that can be read while it's being written, plus a CSV index. Segments keep one running clock, so saving a clip just joins the last few files byte for byte and copies them into an MP4. Nothing is re-encoded.
 - **Session recording** moves each finished segment out of the ring into a parts folder. When the session ends, the parts are streamed into one fragmented MP4 (readable even if it's cut off) and each part is deleted once it's in. There's no second encode.
 - **Marker times** come from ffmpeg's own clock (its first frame), not from when GankCam started it, so chapters land on the right frame.
-- **When the game window changes size**, the recorder restarts on the new size (never during a session). When it's minimized, audio is held in memory for up to 90 s so the tracks stay in step with the video when it comes back.
+- **Play however you like.** GankCam adapts instead of asking you to change anything:
+  - **Any display mode:** Windowed, Fullscreen Window or exclusive Fullscreen (see below).
+  - **Resizing:** a smaller window is scaled into the recording with nothing lost. A clearly bigger one restarts the recorder at the new size, but never during a session, since a restart empties the clip buffer.
+  - **Very wide or large screens** (5120×1440 and up): recorded scaled to fit 4096 pixels, because hardware H.264 stops there. Everything up to 4K is recorded at full size.
+  - **Switching headset, speakers or mic mid-game:** the Mix and Mic tracks follow the new default device within 2 seconds. The Albion, Discord and TeamSpeak tracks follow the app, whatever device it plays on.
+  - **Alt-tab and minimize:** audio is held in memory for up to 90 s, so the tracks stay in step with the video when Albion comes back.
 - **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black, it switches to recording the monitor Albion is on, and blacks out the picture whenever Albion isn't the window in front (checked 5 times a second), so alt-tabbed windows like Discord or a browser never end up in a clip. If Albion goes back to windowed, so does GankCam.
 - ffmpeg runs inside a Windows job object, so it never outlives GankCam.
 
