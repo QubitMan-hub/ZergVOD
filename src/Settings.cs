@@ -344,7 +344,7 @@ namespace ZergVOD
         {
             using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
-                if (on) k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\"");
+                if (on) k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\" --background");
                 else if (k.GetValue("ZergVOD") != null) k.DeleteValue("ZergVOD");
             }
         }
