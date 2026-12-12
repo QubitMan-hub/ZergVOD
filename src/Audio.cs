@@ -337,7 +337,9 @@ namespace GankCam
             if (!connected) return; // data before ffmpeg connects is dropped: track starts at connect time
             lock (q)
             {
-                if (q.Count > 300) q.Dequeue(); // ffmpeg stalled: never grow unbounded
+                // ffmpeg stops reading audio while the game is minimized (no video to keep it in step with).
+                // Hold up to 90 s so nothing is lost and A/V stay in sync; beyond that, drop the oldest.
+                if (q.Count > 9000) q.Dequeue();
                 q.Enqueue(b);
                 Monitor.Pulse(q);
             }
@@ -362,7 +364,13 @@ namespace GankCam
         public const int Tracks = 5;
         public static readonly string[] TrackNames = { "Mix (all + mic)", "Albion", "Discord", "TeamSpeak", "Mic" };
         readonly CaptureSource sys, game, discord, ts, mic;
-        readonly bool micInMix;
+        readonly bool micInMix, vad;
+        // comms timing (optional): who was talking when; levels only, never words
+        public class Talk { public DateTime Start, End; public string Who; }
+        readonly List<Talk> talk = new List<Talk>();
+        readonly Talk[] open = new Talk[3];
+        readonly long[] lastLoud = new long[3];
+        static readonly string[] Talkers = { "Discord", "TeamSpeak", "You" };
         public readonly PipeOut[] Pipes = new PipeOut[Tracks];
         Thread pump;
         volatile bool stop;
@@ -370,6 +378,7 @@ namespace GankCam
         public AudioEngine(Config cfg)
         {
             micInMix = cfg.MicInMix;
+            vad = cfg.FeatComms;
             sys = new CaptureSource("system", SourceKind.SystemLoopback, null);
             game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
             discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
@@ -416,8 +425,48 @@ namespace GankCam
                         bSys[i] = (byte)s; bSys[i + 1] = (byte)(s >> 8);
                     }
                 }
+                if (vad) { Detect(0, bDis, bytes); Detect(1, bTs, bytes); Detect(2, bMic, bytes); }
                 Pipes[0].Push(bSys); Pipes[1].Push(bGame); Pipes[2].Push(bDis); Pipes[3].Push(bTs); Pipes[4].Push(bMic);
                 written += due;
+            }
+        }
+
+        /// Level-based voice activity: RMS over 10 ms frames above about -42 dBFS, held for 400 ms.
+        void Detect(int k, byte[] b, int bytes)
+        {
+            long now = Environment.TickCount;
+            bool loud = false;
+            for (int off = 0; off + 1920 <= bytes && !loud; off += 1920)
+            {
+                double sum = 0;
+                for (int i = off; i < off + 1920; i += 4) { int v = (short)(b[i] | b[i + 1] << 8); sum += (double)v * v; }
+                if (sum / 480 > 260 * 260) loud = true;
+            }
+            lock (talk)
+            {
+                if (loud)
+                {
+                    lastLoud[k] = now;
+                    if (open[k] == null) { open[k] = new Talk { Start = DateTime.UtcNow, Who = Talkers[k] }; }
+                }
+                else if (open[k] != null && now - lastLoud[k] > 400)
+                {
+                    open[k].End = DateTime.UtcNow.AddMilliseconds(-400);
+                    if ((open[k].End - open[k].Start).TotalMilliseconds >= 250) talk.Add(open[k]);
+                    open[k] = null;
+                }
+            }
+        }
+
+        public void ResetTalk() { lock (talk) { talk.Clear(); for (int i = 0; i < 3; i++) open[i] = null; } }
+
+        public List<Talk> TalkSpans()
+        {
+            lock (talk)
+            {
+                var r = new List<Talk>(talk);
+                foreach (var o in open) if (o != null) r.Add(new Talk { Start = o.Start, End = DateTime.UtcNow, Who = o.Who });
+                return r;
             }
         }
 

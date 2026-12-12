@@ -112,6 +112,30 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,8px);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;display:flex;gap:12px;align-items:center;z-index:9}
 .toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}
 .toast button{color:var(--bg);font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.store{padding:10px 18px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
+.store .bar{height:4px;border-radius:2px;background:var(--tag);margin-top:6px;overflow:hidden}
+.store .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
+.store.full .bar i{background:var(--death)}
+.head-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 12px}.head-row h1{margin:0}
+.linkbtn{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}.linkbtn:hover{background:var(--hover);color:var(--fg)}.linkbtn[aria-pressed=true]{color:var(--fg);background:var(--sel)}
+.star{color:var(--accent)}
+.btn[aria-pressed=true]{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
+.talk{position:relative;margin:4px 0 0;border-radius:6px;background:var(--side);border:1px solid var(--line);padding:6px 0}
+.talk .row{position:relative;height:16px;margin:3px 0 3px 92px}
+.talk .row span.n{position:absolute;left:-84px;top:-2px;font-size:12px;color:var(--muted);width:78px;text-align:right}
+.talk .row i{position:absolute;top:3px;height:10px;border-radius:3px;background:var(--accent);opacity:.75;min-width:2px;cursor:pointer}
+.talk .row.you i{background:var(--kill)}
+.talk .ph{position:absolute;top:0;bottom:0;width:1px;background:var(--fg);opacity:.6;pointer-events:none}
+.talk .fm{position:absolute;top:0;bottom:0;width:2px;background:var(--death);opacity:.35;pointer-events:none}
+.talk .fm.k{background:var(--kill)}
+.tbl{border-collapse:collapse;width:100%;max-width:760px;font-size:13.5px}
+.tbl th{text-align:left;color:var(--muted);font-weight:600;font-size:12.5px;padding:4px 10px;border-bottom:1px solid var(--line)}
+.tbl td{padding:5px 10px;border-bottom:1px solid var(--line)}
+.tbl td.n{text-align:right;width:70px}.tbl th.n{text-align:right}
+.tbl .k{color:var(--kill)}.tbl .d{color:var(--death)}
+.mine{font-weight:600}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:4px 36px}
+.battle{border-top:1px solid var(--line);padding:12px 0}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
 @media (max-width:900px){body{grid-template-columns:260px 1fr}.item{grid-template-columns:1fr}.item img,.item .ph{width:100%;height:auto;aspect-ratio:16/9}.fight{grid-template-columns:48px 1fr}.fight img.shot{display:none}}
 </style>
@@ -119,13 +143,14 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 <body>
 <aside>
   <div class="side-head">
-    <h1>Recordings</h1>
+    <div class="head-row"><h1>Recordings</h1><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button></div>
     <div class="seg" role="group" aria-label="Filter">
       <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button>
     </div>
   </div>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Connecting...</span></div>
   <ul id="list" role="listbox" aria-label="Recordings" tabindex="0"></ul>
+  <div class="store" id="store" hidden></div>
 </aside>
 <main id="main"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -158,10 +183,10 @@ function renderList() {
     const kd = i.kills != null ? ` &middot; <span class="kd"><span class="k">${i.kills}K</span> <span class="d">${i.deaths}D</span></span>` : i.job === "running" ? " &middot; reviewing..." : "";
     html += `<li><button class="item" role="option" data-id="${i.id}" aria-selected="${cur && cur.id === i.id}">
       <img src="${url('/thumb', {id: i.id})}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">
-      <span><b>${i.kind === 'session' ? 'Session' : 'Clip'}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
+      <span><b>${i.kind === 'session' ? 'Session' : 'Clip'}${i.star ? ' <span class="star" title="Kept: never auto-deleted">&#9733;</span>' : ''}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
   }
   ul.innerHTML = html;
-  ul.querySelectorAll('.item').forEach(b => b.onclick = () => select(b.dataset.id));
+  ul.querySelectorAll('.item').forEach(b => b.onclick = () => { statsOff(); select(b.dataset.id); });
 }
 
 $('#list').addEventListener('keydown', e => {
@@ -194,6 +219,7 @@ async function select(id, keepTime) {
     Ink.attach();
     if (openPanel) { const p = openPanel; openPanel = null; $('#v').addEventListener('loadeddata', () => p === 'share' ? Shr.open() : p === 'draw' ? Ink.toggle() : 0, {once: true}); }
     $('#v').addEventListener('timeupdate', follow);
+    $('#v').addEventListener('error', () => { const m = document.querySelector('.titlebar .meta'); if (m && !offline && !m.querySelector('.bad')) m.insertAdjacentHTML('beforeend', ' <span class="bad" style="color:var(--death)">&middot; Can&rsquo;t play here. If it was recorded as HEVC, install HEVC Video Extensions from the Microsoft Store, or use Show in folder.</span>'); });
     actions();
   }
   analysis();
@@ -203,10 +229,10 @@ function actions(confirming) {
   const a = $('#acts'); if (!a) return;
   a.innerHTML = confirming
     ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
-    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button><button class="btn" id="draw" title="Draw on the video (D)">Draw</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
+    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
   if (confirming) { $('#yes').onclick = async () => { const id = cur.id; $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); $('#draw').onclick = () => Ink.toggle(); $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { cur.star = !cur.star; await api('/api/star?id=' + cur.id + '&on=' + (cur.star ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === cur.id); if (it) it.star = cur.star; renderList(); actions(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
 
 function tracks() {
@@ -224,8 +250,64 @@ function tracks() {
 }
 function seek(t) { const v = $('#v'); if (!v) return; v.currentTime = Math.max(0, t - 3); v.play(); v.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
 
+function feat(k) { return !!(state.features || {})[k]; }
+function dur() { const v = $('#v'); return (v && isFinite(v.duration) && v.duration) || cur.dur || 1; }
+
+// who was talking when (Discord, TeamSpeak, you), from voice levels only; fights marked on top
+function comms() {
+  const t = cur.talk; if (!feat('comms') || !t || !t.length) return '';
+  const D = dur(), who = ['Discord', 'TeamSpeak', 'You'].filter(w => t.some(x => x[2] === w));
+  const fights = ((cur.review || {}).fights || []).map(f => `<span class="fm ${f.kill ? 'k' : ''}" style="left:calc(92px + (100% - 92px) * ${f.t / D})"></span>`).join('');
+  const total = w => Math.round(t.filter(x => x[2] === w).reduce((a, x) => a + x[1] - x[0], 0));
+  return `<h3>Comms <span class="sub">&middot; when people were talking; click to jump</span></h3><div class="talk" id="talk">${fights}` +
+    who.map(w => `<div class="row ${w === 'You' ? 'you' : ''}"><span class="n">${w} ${mins(total(w))}</span>${t.filter(x => x[2] === w).map(x => `<i style="left:${x[0] / D * 100}%;width:${(x[1] - x[0]) / D * 100}%"></i>`).join('')}</div>`).join('') +
+    '<span class="ph" id="talkph"></span></div>';
+}
+
+function battles() {
+  const bs = cur.battles; if (!feat('battles') || !bs || !bs.length) return '';
+  let h = '<h3>ZvZ battles <span class="sub">&middot; from the official battle reports</span></h3>';
+  for (const b of bs) {
+    h += `<div class="battle"><ul class="chapters"><li><button data-t="${Math.max(0, b.t) + 3}"><span class="t">${clock(Math.max(0, b.t))}</span><b>Battle</b>&nbsp;&middot; ${b.players} players &middot; ${b.kills} kills &middot; ${Math.round(b.fame).toLocaleString()} fame</button></li></ul>
+      <p class="sub" style="margin:2px 10px 8px"><a href="https://albiononline.com/killboard/battles/${encodeURIComponent(b.id)}" target="_blank" rel="noopener">Battle report</a></p><div class="cols">`;
+    h += `<table class="tbl"><tr><th>Guild</th><th class="n">Kills</th><th class="n">Deaths</th></tr>${b.guilds.map(g => `<tr class="${g.mine ? 'mine' : ''}"><td>${esc(g.name)}${g.alliance ? ` <span class="sub">[${esc(g.alliance)}]</span>` : ''}</td><td class="n k">${g.kills}</td><td class="n d">${g.deaths}</td></tr>`).join('')}</table>`;
+    h += b.deaths.length ? `<div><p class="sub" style="margin:4px 10px">Guildmates who died</p><ul class="chapters">${b.deaths.map(d => `<li><button data-t="${Math.max(0, d.t)}"><span class="t">${clock(Math.max(0, d.t))}</span>${esc(d.name)} <span class="sub">by ${esc(d.by)}${d.byGuild ? ' [' + esc(d.byGuild) + ']' : ''}</span></button></li>`).join('')}</ul></div>` : '<p class="note">No guildmate deaths.</p>';
+    h += '</div></div>';
+  }
+  return h;
+}
+
+// ---------- stats page ----------
+let statsShown = false;
+function statsOff() { statsShown = false; $('#statsBtn').setAttribute('aria-pressed', false); }
+$('#statsBtn').onclick = async () => {
+  if (statsShown) { statsOff(); cur = null; refresh(); return; }
+  if (Ink.on) Ink.exit(); Shr.reset();
+  statsShown = true; $('#statsBtn').setAttribute('aria-pressed', true);
+  document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', false));
+  cur = null;
+  $('#main').innerHTML = '<div class="wrap"><p class="note"><span class="spin"></span>Loading...</p></div>';
+  const st = await api('/api/stats').catch(() => null);
+  if (!statsShown) return;
+  const tbl = (rows, first) => rows && rows.length ? `<table class="tbl"><tr><th>${first}</th><th class="n">Kills</th><th class="n">Deaths</th></tr>${rows.map(r => `<tr><td>${esc(r.label)}</td><td class="n k">${r.kills}</td><td class="n d">${r.deaths}</td></tr>`).join('')}</table>` : '<p class="note">Not enough fights yet.</p>';
+  let h = '<div class="wrap"><h2>Stats</h2>';
+  if (!st || !st.total) h += '<p class="meta">Kills and deaths collect here while GankCam records (from your public killboard). Play a while and check back.</p>';
+  else {
+    h += `<p class="meta">${st.total} fights since ${new Date(st.since).toLocaleDateString()}</p><p class="score"><b class="k" style="color:var(--kill)">${st.kills}</b> kills &nbsp;&middot;&nbsp; <b style="color:var(--death)">${st.deaths}</b> deaths${st.silver ? ` &nbsp;&middot;&nbsp; ${(st.silver.lost / 1e6).toFixed(1)}M silver lost, ${(st.silver.destroyed / 1e6).toFixed(1)}M destroyed` : ''}</p>`;
+    h += '<div class="cols"><div><h3>Against these weapons</h3>' + tbl(st.byFoeWeapon, 'Enemy weapon') + '</div>';
+    h += '<div><h3>Your builds</h3>' + tbl(st.byBuild, 'Your weapon') + '</div>';
+    h += '<div><h3>Item power</h3>' + tbl(st.byGear, 'Gear gap') + '</div>';
+    h += '<div><h3>Fight size</h3>' + tbl(st.bySize, 'Fight') + '</div>';
+    h += '<div><h3>Players who keep killing you</h3>' + (st.repeatKillers.length ? `<table class="tbl"><tr><th>Player</th><th>Last seen on</th><th class="n">Deaths</th></tr>${st.repeatKillers.map(r => `<tr><td>${esc(r.label)}</td><td class="sub">${esc(r.weapon)}</td><td class="n d">${r.deaths}</td></tr>`).join('')}</table>` : '<p class="note">Nobody has killed you twice yet.</p>') + '</div>';
+    if (st.byActivity && st.byActivity.length) h += '<div><h3>By activity</h3>' + tbl(st.byActivity, 'Activity') + '</div>';
+    h += '</div>';
+  }
+  $('#main').innerHTML = h + '</div>';
+};
+
 function follow() {
   const t = $('#v').currentTime; let now = null;
+  const ph = $('#talkph'); if (ph) ph.style.left = `calc(92px + (100% - 92px) * ${t / dur()})`;
   document.querySelectorAll('.fight').forEach(f => { if (+f.dataset.t - 20 <= t && t <= +f.dataset.t + 8) now = f; f.classList.toggle('now', f === now); });
 }
 
@@ -235,7 +317,10 @@ function analysis() {
   const box = $('#analysis'); if (!box || !cur) return;
   const r = cur.review, job = cur.job || '';
   let h = '';
-  if (cur.kind === 'session') {
+  if (cur.kind === 'session' && !feat('review')) {
+    const ch = (cur.chapters || []).filter(c => c.title !== 'Start');
+    if (ch.length) h += `<h3>Markers</h3><ul class="chapters">${ch.map(c => `<li><button data-t="${c.t + 3}"><span class="t">${clock(c.t)}</span>${esc(c.title)}</button></li>`).join('')}</ul>`;
+  } else if (cur.kind === 'session') {
     if (job === 'running') h += `<h3>Review</h3><p class="note"><span class="spin"></span>Building the review: pulling your kills and deaths from the Albion killboard and cutting highlight clips...</p>`;
     else if (!r) {
       const why = job && job !== 'done' ? esc(job.replace(/^partial: /, '')) : state.player ? 'Fights from the killboard become chapters, highlight clips and a breakdown here.' : 'Set your character name in Settings (tray menu) to get a review of every fight.';
@@ -264,7 +349,9 @@ function analysis() {
     h += ch.length ? `<h3>Markers</h3><ul class="chapters">${ch.map(c => `<li><button data-t="${c.t + 3}"><span class="t">${clock(c.t)}</span>${esc(c.title)}</button></li>`).join('')}</ul>`
       : `<p class="note" style="margin-top:18px">Tip: press <kbd>${esc((state.hotkeys || {}).marker || 'Alt+F8')}</kbd> while recording to drop a marker you can jump to here.</p>`;
   }
+  h = comms() + h + battles();
   box.innerHTML = h;
+  const tk = $('#talk'); if (tk) tk.onclick = e => { const r = tk.querySelector('.row').getBoundingClientRect(); if (e.clientX >= r.left) seek((e.clientX - r.left) / r.width * dur() + 3); };
   box.querySelectorAll('.fight').forEach(f => { f.onclick = () => seek(+f.dataset.t); f.onkeydown = e => { if (e.key === 'Enter') seek(+f.dataset.t); }; });
   box.querySelectorAll('.chapters button').forEach(b => b.onclick = () => seek(+b.dataset.t));
   const b = $('#build'); if (b) b.onclick = async () => { await api('/api/analyze?id=' + cur.id, {method: 'POST'}); cur.job = 'running'; analysis(); };
@@ -644,7 +731,7 @@ const Ink = (() => {
     if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
     const k = e.key.toLowerCase();
     if (Shr.on) return;
-    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey) { enter(); e.preventDefault(); } else if (k === 's' && !e.ctrlKey && !e.altKey) { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); } return; }
+    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey && feat('draw')) { enter(); e.preventDefault(); } else if (k === 's' && !e.ctrlKey && !e.altKey) { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); } return; }
     if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'y') { doRedo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
@@ -798,6 +885,7 @@ async function refresh(force) {
   items = await api('/api/list'); renderList();
   if (cur && !items.some(i => i.id === cur.id)) cur = null;
   if (!items.length) { cur = null; emptyState(); return; }
+  if (statsShown) return;
   if (!cur) select((location.hash.slice(1) && items.some(i => i.id === location.hash.slice(1))) ? location.hash.slice(1) : items[0].id);
   else if (force) select(cur.id);
 }
@@ -808,6 +896,9 @@ async function poll() {
     if (offline) { offline = false; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
     document.documentElement.style.setProperty('--accent', state.accent);
     $('#status').textContent = state.status;
+    $('#statsBtn').hidden = !feat('stats');
+    const sg = state.storage; if (sg) { const p = Math.min(100, sg.used / sg.limit * 100); const st = $('#store'); st.hidden = false; st.className = 'store' + (p > 95 ? ' full' : '');
+      st.innerHTML = `${size(sg.used)} of ${size(sg.limit)} used<div class="bar" role="meter" aria-label="Storage used" aria-valuenow="${Math.round(p)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`; }
     $('#dot').className = 'dot' + (/Recording/.test(state.status) ? ' rec' : /Keeping/.test(state.status) ? ' live' : '');
     if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
     else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
