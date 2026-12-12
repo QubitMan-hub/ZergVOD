@@ -44,13 +44,42 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 | **Alt+F9** | Start/stop recording the whole session |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
-- **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it to open your recordings.
+- **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\GankCam\Clips` and `Videos\GankCam\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
 
+### Recordings window
+
+All your clips and sessions in one place, newest first, grouped by day. Pick one to play it, with its analysis right underneath:
+
+- **Audio tracks:** switch between Mix, Albion, Discord, TeamSpeak and Mic while watching. The first switch copies that track out once (about a second, no re-encode), and the copy is cached.
+- **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
+- **Markers** from Alt+F8 are listed and clickable.
+- **Show in folder** and **Delete**. Delete moves the video, its review and its drawings to the Recycle Bin.
+
+The window opens in Microsoft Edge's app mode, which ships with Windows, so GankCam itself stays a 100 KB exe with no browser engine bundled. It is served by a tiny server inside GankCam that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
+
+### Drawing on the video (for callers)
+
+Press **Draw** (or **D**) to pause and draw on the frame, so you can explain a fight to your guild:
+
+| Tool (key) | What it is for |
+|---|---|
+| Pen (1) | Freehand: circle a player, underline a mistake |
+| Arrow (2) | **Move**, **Engage** (thick, double head) or **Kite** (dashed) |
+| Route (3) | The path a player or the group should take |
+| Zone (4) | **Danger** (enemy AoE), **Bomb** (where to drop burst), **Stack**, **Hold** |
+| Role (5) | Tank, Healer, DPS, Support, Caller, Focus target. A white ring marks your side, a red ring theirs |
+| Call (6) | Engage, Bomb, Focus, Swap, Peel, Dive, Kite, Reset, Disengage, Stack, Spread, Purge, Cleanse, Hold CDs, Gank, Mount, or your own text |
+| Eraser (7) | Click or drag across a drawing to remove it |
+
+Colours are Ally (blue), Enemy (red), Call (yellow) and White. Every role and call shows its Albion meaning as you pick it, which helps newer players learn the terms. Undo is Ctrl+Z, redo Ctrl+Y, and Esc or D finishes.
+
+Drawings are saved with the video at that moment (`<video>.draw.json`). They show up in a **Callouts** list, and playback stops on each one, like a coach pausing the tape. **Copy** puts the frame with your drawing on the clipboard, ready to paste into Discord. **Save** writes a full-resolution PNG to `Videos\GankCam\Callouts`.
+
 ### VOD review
 
-After you stop a session, GankCam builds a review automatically if your character name is set. You can also run **Review last session** from the tray at any time. The killboard sometimes lags a few minutes, so running it again later can pick up fights it missed.
+After you stop a session, GankCam builds a review automatically if your character name is set. You can also press **Build review** under any session in Recordings. The killboard sometimes lags a few minutes, so running it again later can pick up fights it missed.
 
 The review is written to `Sessions\<session>_review\` and contains:
 
@@ -76,7 +105,7 @@ ffmpeg -i Albion_2026-12-12_20-07-21.mp4 -map 0:a:2 -ac 1 -ar 16000 discord.wav
 whisper-cli -m ggml-base.en.bin -f discord.wav -osrt -of Albion_2026-12-12_20-07-21
 ```
 
-Use `0:a:2` for Discord, `0:a:3` for TeamSpeak or `0:a:4` for your mic. Save the `.srt` next to the session MP4 with the same name, then click **Review last session** again. The review will show what was said in the 20 seconds before each fight.
+Use `0:a:2` for Discord, `0:a:3` for TeamSpeak or `0:a:4` for your mic. Save the `.srt` next to the session MP4 with the same name, then press **Rebuild review** under that session in Recordings. The review will show what was said in the 20 seconds before each fight.
 
 ## Measured cost
 
@@ -87,6 +116,7 @@ Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 15
 | Waiting for Albion (idle) | 0.3% CPU, 46 MB | not running |
 | Buffering / recording | 1.5% CPU, 48 MB | 5.6% CPU, 183 MB avg (188 MB peak) |
 | Saving a 2-minute clip | | 1–3 s of stream copy, no re-encode |
+| Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
 
 For comparison, the first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. Switching the AAC encoder to `-aac_coder fast` saved another ~3% CPU at the same bitrate. Disk use for the 2-minute ring is a few hundred MB at most, stored in `%TEMP%\GankCam-buffer`.
 
@@ -106,7 +136,7 @@ Everything is set in the app: right-click the tray icon and choose **Settings**.
 | General | Where recordings are saved; start with Windows |
 | FFmpeg | Shows whether it was found, with **Install FFmpeg** and **Locate...** if it wasn't |
 
-The exe folder holds nothing but `GankCam.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\GankCam`, and the log and encoder cache in `%LOCALAPPDATA%\GankCam`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
+The exe folder holds nothing but `GankCam.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\GankCam`, and the log, encoder cache, thumbnails and the Recordings window's browser profile in `%LOCALAPPDATA%\GankCam`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
 ### Starting it from another script
 
 GankCam can be started by anything that launches an exe. A Rainmeter or PowerShell "gaming mode" script can start it with `Start-Process 'C:\path\to\GankCam.exe'`, and only one copy ever runs. **Start GankCam with Windows** in Settings does the same at sign-in.

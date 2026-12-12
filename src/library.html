@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GankCam</title>
+<link rel="icon" id="fav">
+<style>
+:root{color-scheme:dark light;--bg:#161616;--side:#1d1d1d;--fg:#ececec;--muted:#a6a6a6;--line:#2c2c2c;--hover:#262626;--sel:#2d2d2d;--kill:#57cd80;--death:#ff7070;--accent:#4cc2ff;--tag:#262626}
+@media (prefers-color-scheme:light){:root{--bg:#fafafa;--side:#f2f2f2;--fg:#1b1b1b;--muted:#5e5e5e;--line:#e2e2e2;--hover:#e9e9e9;--sel:#e1e1e1;--kill:#0f7a3f;--death:#c42b2b;--accent:#005fb8;--tag:#e9e9e9}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template-columns:340px 1fr;background:var(--bg);color:var(--fg);font:14px/1.55 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow:hidden}
+::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+*{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+a{color:var(--accent);text-decoration:none;text-underline-offset:3px}a:hover{text-decoration:underline}
+aside{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.side-head{padding:20px 18px 12px}
+h1{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;margin:0 0 12px}
+.seg{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--tag)}
+.seg button{padding:4px 12px;border-radius:6px;color:var(--muted);transition:background .15s,color .15s}
+.seg button[aria-pressed=true]{background:var(--bg);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.status{display:flex;align-items:center;gap:8px;padding:0 18px 12px;color:var(--muted);font-size:13px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.live{background:var(--kill)}.dot.rec{background:var(--death)}
+#list{list-style:none;margin:0;padding:4px 10px 16px;overflow:auto;flex:1}
+.item{display:grid;grid-template-columns:112px 1fr;gap:12px;width:100%;text-align:left;padding:8px;border-radius:8px;transition:background .12s}
+.item:hover{background:var(--hover)}.item[aria-selected=true]{background:var(--sel)}
+.item img,.item .ph{width:112px;height:63px;border-radius:5px;object-fit:cover;background:var(--tag);display:block}
+.item b{display:block;font-weight:600;line-height:1.4}
+.item small{display:block;color:var(--muted);font-size:12.5px;line-height:1.5}
+.kd{font-size:12px;font-weight:600}.kd .k{color:var(--kill)}.kd .d{color:var(--death)}
+.group{color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.02em;margin:14px 8px 4px}
+main{overflow:auto;min-width:0}
+.wrap{max-width:1100px;margin:0 auto;padding:24px 32px 64px}
+.player{background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;max-height:62vh;margin:0 auto}
+video{width:100%;height:100%;display:block;background:#000}
+.titlebar{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin:18px 0 10px}
+h2{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;margin:0}
+.meta{color:var(--muted);margin:2px 0 0}
+.actions{display:flex;gap:6px;flex:none}
+.btn{padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--side);transition:background .12s}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{color:var(--death)}
+.btn[disabled]{opacity:.5;cursor:default}
+.tracks{display:flex;align-items:center;gap:10px;margin:4px 0 6px;color:var(--muted);font-size:13px}
+h3{font-size:15px;font-weight:600;margin:28px 0 10px}
+.score{font-size:17px;line-height:1.5;margin:6px 0 4px}.score .k{color:var(--kill)}.score .d{color:var(--death)}
+ul.take{margin:0;padding-left:20px;max-width:75ch}ul.take li{margin:3px 0}
+.fights{list-style:none;margin:0;padding:0}
+.fight{display:grid;grid-template-columns:56px 168px 1fr;gap:16px;padding:14px 10px;border-top:1px solid var(--line);border-radius:8px;cursor:pointer;transition:background .12s}
+.fight:hover{background:var(--hover)}.fight.now{background:var(--sel)}
+.fight>*{min-width:0}
+.fight .time{color:var(--muted);padding-top:1px}
+.fight img.shot{width:168px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:var(--tag);display:block}
+.fight h4{margin:0;font-size:15px;font-weight:600;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;line-height:1.5}
+.tag{font-size:11.5px;font-weight:600;padding:0 8px;border-radius:999px;background:var(--tag);line-height:1.7}
+.tag.k{color:var(--kill)}.tag.d{color:var(--death)}
+.sub{color:var(--muted);font-weight:400;font-size:13px}
+.verdict{margin:4px 0 6px}
+.notes{margin:0;padding:0;list-style:none;color:var(--muted);font-size:13px}
+.gear{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:6px;color:var(--muted);font-size:13px}
+.gear img{width:26px;height:26px;flex:none}
+.quote{margin:6px 0 0;font-size:13px;color:var(--muted);font-style:italic}
+.chapters{list-style:none;margin:0;padding:0}
+.chapters button{display:flex;gap:14px;width:100%;text-align:left;padding:6px 10px;border-radius:6px}
+.chapters button:hover{background:var(--hover)}
+.chapters .t{color:var(--muted);min-width:56px}
+.note{color:var(--muted);max-width:70ch}
+.empty{display:grid;place-items:center;height:100%;text-align:center;color:var(--muted);padding:40px}
+.empty h2{color:var(--fg);margin-bottom:6px}
+kbd{font:inherit;font-weight:600;color:var(--fg);padding:1px 6px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:r .8s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes r{to{transform:rotate(1turn)}}
+/* drawing */
+.player{position:relative;transition:box-shadow .15s}
+.player.drawing{box-shadow:0 0 0 2px var(--accent)}
+#ink{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;touch-action:none}
+.player.drawing #ink{pointer-events:auto;cursor:crosshair}
+.player.drawing.erase #ink{cursor:cell}
+.drawbar{margin:12px 0 0;padding:8px 10px 10px;border:1px solid var(--line);border-radius:10px;background:var(--side)}
+.drow{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.drow+.drow{margin-top:8px}
+.tool{height:34px;min-width:34px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:7px;padding:0 7px;transition:background .12s,color .12s}
+.tool:hover{background:var(--hover)}
+.tool[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent)}
+.tool[disabled]{opacity:.4;cursor:default;background:none}
+svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.sep{width:1px;height:22px;background:var(--line);margin:0 6px}
+.sw{width:26px;height:26px;border-radius:50%;border:2px solid transparent;display:grid;place-items:center}
+.sw i{width:14px;height:14px;border-radius:50%;display:block;box-shadow:inset 0 0 0 1px rgba(0,0,0,.25)}
+.sw[aria-pressed=true]{border-color:var(--fg)}
+.chip{padding:3px 11px;border-radius:999px;background:var(--tag);font-size:13px;display:inline-flex;align-items:center;gap:6px;line-height:1.6;transition:background .12s}
+.chip:hover{background:var(--hover)}
+.chip[aria-pressed=true]{background:var(--accent);color:#fff}
+.chip .g{width:16px;height:16px;flex:none}
+.custom{font:inherit;font-size:13px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px 11px;width:150px;line-height:1.6}
+.custom:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+.hint{margin:8px 2px 0;color:var(--muted);font-size:13px;line-height:1.5;max-width:90ch}
+.hint b{color:var(--fg);font-weight:600}
+.callouts li{display:flex;align-items:center;gap:2px}
+.callouts li>button:first-child{flex:1;min-width:0}
+.callouts .chapters button.tool{width:34px;height:34px;flex:none;padding:0;justify-content:center;color:var(--muted)}
+.callouts .chapters button.tool:hover{color:var(--fg)}
+.callouts .tool svg.i{width:18px;height:18px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,8px);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;display:flex;gap:12px;align-items:center;z-index:9}
+.toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+.toast button{color:var(--bg);font-weight:600;text-decoration:underline;text-underline-offset:3px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
+@media (max-width:900px){body{grid-template-columns:260px 1fr}.item{grid-template-columns:1fr}.item img,.item .ph{width:100%;height:auto;aspect-ratio:16/9}.fight{grid-template-columns:48px 1fr}.fight img.shot{display:none}}
+</style>
+</head>
+<body>
+<aside>
+  <div class="side-head">
+    <h1>Recordings</h1>
+    <div class="seg" role="group" aria-label="Filter">
+      <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button>
+    </div>
+  </div>
+  <div class="status"><span class="dot" id="dot"></span><span id="status">Connecting...</span></div>
+  <ul id="list" role="listbox" aria-label="Recordings" tabindex="0"></ul>
+</aside>
+<main id="main"></main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+const T = new URLSearchParams(location.search).get('t');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const api = (p, o = {}) => fetch(p + (p.includes('?') ? '&' : '?') + 't=' + T, {...o, headers: {'X-Token': T}}).then(r => r.ok ? r.json() : Promise.reject(r.status));
+const url = (p, q) => p + '?' + new URLSearchParams({...q, t: T});
+const clock = s => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
+const mins = s => s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + Math.round(s / 60 % 60) + ' min';
+const size = b => b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
+const when = (name, iso) => { const m = /(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)/.exec(name); const d = m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : new Date(iso);
+  return d.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric', month: 'short'}) + ' \u00b7 ' + d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'}); };
+
+let items = [], filter = 'all', cur = null, state = {}, ver = null, curJob = null;
+$('#fav').href = url('/favicon.png', {});
+
+document.querySelectorAll('.seg [data-f]').forEach(b => b.onclick = () => {
+  filter = b.dataset.f; document.querySelectorAll('.seg [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); renderList(); });
+
+function renderList() {
+  const shown = items.filter(i => filter === 'all' || i.kind === filter);
+  const ul = $('#list');
+  if (!shown.length) { ul.innerHTML = `<li class="note" style="padding:12px 8px">${filter === 'clip' ? 'No clips yet.' : filter === 'session' ? 'No sessions yet.' : ''}</li>`; return; }
+  let html = '', last = '';
+  for (const i of shown) {
+    const day = when(i.name, i.when).split(' \u00b7 ')[0];
+    if (day !== last) { html += `<li class="group">${esc(day)}</li>`; last = day; }
+    const kd = i.kills != null ? ` &middot; <span class="kd"><span class="k">${i.kills}K</span> <span class="d">${i.deaths}D</span></span>` : i.job === "running" ? " &middot; reviewing..." : "";
+    html += `<li><button class="item" role="option" data-id="${i.id}" aria-selected="${cur && cur.id === i.id}">
+      <img src="${url('/thumb', {id: i.id})}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">
+      <span><b>${i.kind === 'session' ? 'Session' : 'Clip'}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
+  }
+  ul.innerHTML = html;
+  ul.querySelectorAll('.item').forEach(b => b.onclick = () => select(b.dataset.id));
+}
+
+$('#list').addEventListener('keydown', e => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const btns = [...document.querySelectorAll('.item')]; let i = btns.findIndex(b => b.getAttribute('aria-selected') === 'true');
+  i = Math.max(0, Math.min(btns.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))); btns[i].focus(); select(btns[i].dataset.id); e.preventDefault();
+});
+
+function emptyState() {
+  const hk = state.hotkeys || {};
+  $('#main').innerHTML = `<div class="empty"><div><h2>No recordings yet</h2>
+    <p>Start Albion and press <kbd>${esc(hk.clip || 'Alt+F10')}</kbd> after a fight to keep the last couple of minutes,<br>or <kbd>${esc(hk.session || 'Alt+F9')}</kbd> to record a whole session with a review.</p></div></div>`;
+}
+
+async function select(id, keepTime) {
+  const meta = items.find(i => i.id === id); if (!meta) return;
+  history.replaceState(null, '', location.search + '#' + id);
+  document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', b.dataset.id === id));
+  const it = await api('/api/item?id=' + id);
+  const same = cur && cur.id === id; cur = {...meta, ...it}; curJob = it.job;
+  if (!same) {
+    if (Ink.on) Ink.exit();
+    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div>
+      <div class="titlebar"><div><h2>${meta.kind === 'session' ? 'Session' : 'Clip'} &middot; ${esc(when(meta.name, meta.when))}</h2>
+      <p class="meta">${mins(meta.dur)} &middot; ${size(meta.size)} &middot; ${esc(meta.name)}.mp4</p></div>
+      <div class="actions" id="acts"></div></div><div class="tracks" id="tracks"></div><div class="drawbar" id="drawbar" hidden></div>
+      <div id="callouts" class="callouts"></div><div id="analysis"></div></div>`;
+    tracks();
+    Ink.attach();
+    $('#v').addEventListener('timeupdate', follow);
+    actions();
+  }
+  analysis();
+}
+
+function actions(confirming) {
+  const a = $('#acts'); if (!a) return;
+  a.innerHTML = confirming
+    ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
+    : `<button class="btn" id="draw" title="Draw on the video (D)">Draw</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
+  if (confirming) { $('#yes').onclick = async () => { const id = cur.id; $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
+    $('#no').onclick = () => actions(false); $('#yes').focus(); }
+  else { $('#draw').onclick = () => Ink.toggle(); $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+}
+
+function tracks() {
+  const box = $('#tracks'), names = cur.tracks || [];
+  if (!box || names.length < 2) { if (box) box.innerHTML = ''; return; }
+  box.innerHTML = `<span>Audio</span><div class="seg" role="group" aria-label="Audio track">` +
+    names.map((n, i) => `<button data-t="${i}" aria-pressed="${i === 0}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('') + '</div><span id="tstat"></span>';
+  box.querySelectorAll('button').forEach(b => b.onclick = () => {
+    const v = $('#v'), t = v.currentTime, playing = !v.paused, n = +b.dataset.t;
+    box.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
+    $('#tstat').innerHTML = n ? '<span class="spin"></span>' : '';
+    v.src = n ? url('/media', {id: cur.id, a: n}) : url('/media', {id: cur.id});
+    v.addEventListener('loadedmetadata', () => { v.currentTime = t; if (playing) v.play(); $('#tstat').innerHTML = ''; }, {once: true});
+  });
+}
+function seek(t) { const v = $('#v'); if (!v) return; v.currentTime = Math.max(0, t - 3); v.play(); v.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
+
+function follow() {
+  const t = $('#v').currentTime; let now = null;
+  document.querySelectorAll('.fight').forEach(f => { if (+f.dataset.t - 20 <= t && t <= +f.dataset.t + 8) now = f; f.classList.toggle('now', f === now); });
+}
+
+function gear(p) { return p ? `${p.icon ? `<img src="https://render.albiononline.com/v1/item/${encodeURIComponent(p.icon)}.png?size=64" alt="" loading="lazy">` : ''}<span>${esc(p.name)}${p.weapon ? ', ' + esc(p.weapon) : ''}${p.ip ? ' \u00b7 ' + Math.round(p.ip) + ' IP' : ''}</span>` : ''; }
+
+function analysis() {
+  const box = $('#analysis'); if (!box || !cur) return;
+  const r = cur.review, job = cur.job || '';
+  let h = '';
+  if (cur.kind === 'session') {
+    if (job === 'running') h += `<h3>Review</h3><p class="note"><span class="spin"></span>Building the review: pulling your kills and deaths from the Albion killboard and cutting highlight clips...</p>`;
+    else if (!r) {
+      const why = job && job !== 'done' ? esc(job.replace(/^partial: /, '')) : state.player ? 'Fights from the killboard become chapters, highlight clips and a breakdown here.' : 'Set your character name in Settings (tray menu) to get a review of every fight.';
+      h += `<h3>Review</h3><p class="note">${why}</p>${cur.canReview ? `<p><button class="btn primary" id="build" ${state.player ? '' : 'disabled'}>Build review</button></p>` : ''}`;
+    }
+    if (r) {
+      h += `<p class="score"><b class="k">${r.kills}</b> ${r.kills === 1 ? 'kill' : 'kills'} &nbsp;&middot;&nbsp; <b class="d">${r.deaths}</b> ${r.deaths === 1 ? 'death' : 'deaths'} &nbsp;&middot;&nbsp; ${Math.round(r.fameWon).toLocaleString()} kill fame &nbsp;&middot;&nbsp; ${Math.round(r.fameLost).toLocaleString()} fame given</p>`;
+      if (job.startsWith('partial')) h += `<p class="note">${esc(job.replace(/^partial: /, ''))}</p>`;
+      h += `<h3>Takeaways</h3><ul class="take">${r.takeaways.map(t => `<li>${esc(t)}</li>`).join('')}</ul>`;
+      if (r.fights.length) {
+        h += `<h3>Fights <span class="sub">&middot; click one to jump to it</span></h3><ol class="fights">`;
+        for (const f of r.fights) h += `<li class="fight" data-t="${f.t}" tabindex="0">
+          <div class="time">${clock(f.t)}</div>
+          ${f.thumb && cur.reviewBase ? `<img class="shot" src="${url('/asset', {id: cur.reviewBase, f: f.thumb})}" alt="" loading="lazy">` : '<div></div>'}
+          <div><h4><span class="tag ${f.kill ? 'k' : 'd'}">${f.kill ? 'Kill' : 'Death'}</span>${esc(f.who)}<span class="sub">${esc(f.sub)}</span></h4>
+          <p class="verdict">${esc(f.verdict)}</p><ul class="notes">${f.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>
+          <div class="gear">${gear(f.me)}<span>vs</span>${gear(f.them)}</div>
+          ${(f.comms || []).map(c => `<p class="quote">&ldquo;${esc(c)}&rdquo;</p>`).join('')}</div></li>`;
+        h += '</ol>';
+      }
+      if (r.markers.length) h += `<h3>Markers</h3><ul class="chapters">${r.markers.map(m => `<li><button data-t="${m.t}"><span class="t">${clock(m.t)}</span>${esc(m.label)}</button></li>`).join('')}</ul>`;
+      h += `<p style="margin-top:22px"><button class="btn" id="report">Open shareable report</button> <button class="btn" id="build">Rebuild review</button></p>`;
+    }
+  } else {
+    const ch = (cur.chapters || []).filter(c => c.title !== 'Start');
+    h += ch.length ? `<h3>Markers</h3><ul class="chapters">${ch.map(c => `<li><button data-t="${c.t + 3}"><span class="t">${clock(c.t)}</span>${esc(c.title)}</button></li>`).join('')}</ul>`
+      : `<p class="note" style="margin-top:18px">Tip: press <kbd>${esc((state.hotkeys || {}).marker || 'Alt+F8')}</kbd> while recording to drop a marker you can jump to here.</p>`;
+  }
+  box.innerHTML = h;
+  box.querySelectorAll('.fight').forEach(f => { f.onclick = () => seek(+f.dataset.t); f.onkeydown = e => { if (e.key === 'Enter') seek(+f.dataset.t); }; });
+  box.querySelectorAll('.chapters button').forEach(b => b.onclick = () => seek(+b.dataset.t));
+  const b = $('#build'); if (b) b.onclick = async () => { await api('/api/analyze?id=' + cur.id, {method: 'POST'}); cur.job = 'running'; analysis(); };
+  const rp = $('#report'); if (rp) rp.onclick = () => api('/api/report?id=' + cur.id, {method: 'POST'});
+}
+
+// ---------- toast ----------
+let toastTimer;
+function toast(msg, action, fn) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${action ? `<button>${esc(action)}</button>` : ''}`;
+  if (action) t.querySelector('button').onclick = fn;
+  t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
+}
+
+// ---------- drawing: Albion callouts on the video ----------
+const Ink = (() => {
+  const INK = {ally: '#3fa9ff', enemy: '#ff4d4d', call: '#ffd34d', white: '#ffffff'};
+  const INK_NAME = {ally: 'Ally', enemy: 'Enemy', call: 'Call', white: 'White'};
+  const GLYPH = {
+    shield: 'M12 2.5 20 6v5.5c0 5-3.4 8.6-8 10.5-4.6-1.9-8-5.5-8-10.5V6z',
+    plus: 'M9.5 3h5v6.5H21v5h-6.5V21h-5v-6.5H3v-5h6.5z',
+    sword: 'M21 3v4.5L11.5 17l-1.7-1.7-2.3 2.3 1.4 1.4-1.6 1.6-1.4-1.4L3.6 21.5 2.5 20.4l2.3-2.3-1.4-1.4 1.6-1.6 1.4 1.4 2.3-2.3L7 12.5 16.5 3z',
+    star: 'M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5-4.8-4.6 6.6-.9z',
+    crown: 'M2.5 7.5l5 4L12 4l4.5 7.5 5-4-2 12h-15z',
+    target: 'M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 1 0 0-21zm0 4a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13zm0 4a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5z'
+  };
+  const ROLES = {
+    tank: {label: 'Tank', fill: '#3b7ddd', g: 'shield', def: 'Frontline. Opens the fight with crowd control (stuns, roots, knock-ups) and soaks damage so the group can follow up.'},
+    healer: {label: 'Healer', fill: '#22a55a', g: 'plus', def: 'Keeps the party alive. Divers go for them first, so peel and stay in their range.'},
+    dps: {label: 'DPS', fill: '#d9483b', g: 'sword', def: 'Damage. Follows the engage and bombs or focuses the called target.'},
+    support: {label: 'Support', fill: '#9b5de5', g: 'star', def: 'Utility: shields, purges, cleanses and buffs (Locus, Oathkeepers, Rootbound...). Times cooldowns with the engage.'},
+    caller: {label: 'Caller', fill: '#d4a514', g: 'crown', def: 'Shotcaller. Picks the engage, the targets and when to reset.'},
+    focus: {label: 'Focus', fill: '#c81e1e', g: 'target', def: 'Kill target. Everyone puts damage on this player.'}
+  };
+  const ZONES = {
+    danger: {label: 'Danger', c: '#ff4d4d', def: 'Enemy AoE or bomb landing here. Get out or don\'t walk in.'},
+    bomb: {label: 'Bomb', c: '#ff8a3d', def: 'Drop your burst AoE here, on the clumped enemy right after the engage lands.'},
+    stack: {label: 'Stack', c: '#4ade80', def: 'Clump up here, inside healer range and group shields.'},
+    hold: {label: 'Hold', c: '#3fa9ff', def: 'Hold this spot. Don\'t chase past it.'}
+  };
+  const ARROWS = {
+    move: {label: 'Move', w: .55, def: 'Rotate or reposition the group this way.'},
+    engage: {label: 'Engage', w: 1, def: 'Tanks go in with crowd control; everyone follows up on the lock.'},
+    kite: {label: 'Kite', w: .55, dash: [2.4, 1.6], def: 'Back off while dealing damage. Keep your distance from melee.'}
+  };
+  const CALLS = {
+    Engage: 'Tanks open with crowd control. Follow it immediately.',
+    Bomb: 'Everyone dumps burst AoE into the clumped group, usually on the tank lock.',
+    Focus: 'All damage on one called target.',
+    Swap: 'Switch focus to a new target.',
+    Peel: 'Protect your backline: CC or chase off divers on your healers and DPS.',
+    Dive: 'Go past their frontline onto the enemy backline.',
+    Kite: 'Back off while dealing damage; don\'t let melee catch you.',
+    Reset: 'Pull back, regroup and wait for cooldowns before going again.',
+    Disengage: 'Break off the fight and leave.',
+    Stack: 'Clump up for heals and shields.',
+    Spread: 'Spread out so one bomb can\'t hit everyone.',
+    Purge: 'Strip the enemy\'s buffs: shields, heals over time, resistances.',
+    Cleanse: 'Remove crowd control and debuffs from your own group.',
+    'Hold CDs': 'Don\'t use key cooldowns yet; wait for the call.',
+    Gank: 'Ambush: catch a player off guard, usually in the open world.',
+    Mount: 'Mount up and leave. The fight is over.'
+  };
+  const TOOLS = [
+    ['pen', 'Pen', 'M4 20l3.5-.8L19 7.7 16.3 5 4.8 16.5zM14.5 6.8l2.7 2.7'],
+    ['arrow', 'Arrow', 'M5 19 19 5M10 5h9v9'],
+    ['route', 'Route', 'M4 19c2.5-5 6-3 8-7.5S15 5 20 5M15.5 2.8 20 5l-2.2 4.4'],
+    ['zone', 'Zone', 'M12 3a9 9 0 1 0 .01 0M12 9.5a2.5 2.5 0 1 0 .01 0'],
+    ['role', 'Role', 'M12 3 19 6v5c0 4.4-3 7.8-7 9.6C8 18.8 5 15.4 5 11V6z'],
+    ['call', 'Call', 'M3.5 6.5h12l5 5.5-5 5.5h-12z'],
+    ['eraser', 'Eraser', 'M8.5 20H20M4.6 15.4l9.8-9.8 5 5L13 17l-3 3H8.6l-4-4z']
+  ];
+  const IC = {
+    undo: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
+    redo: 'M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13',
+    clear: 'M4 7h16M9.5 7V4h5v3M6 7l1 13h10l1-13',
+    copy: 'M8.5 8.5h11v11h-11zM5.5 15.5h-1v-11h11v1',
+    save: 'M12 4v11M7 10l5 5 5-5M5 20h14'
+  };
+  const icon = d => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+  const gIcon = (r, team) => `<svg class="g" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="${ROLES[r].fill}" stroke="${team === 'enemy' ? INK.enemy : '#fff'}" stroke-width="2"/><path d="${GLYPH[ROLES[r].g]}" fill="#fff" fill-rule="evenodd" transform="translate(5.5 5.5) scale(.54)"/></svg>`;
+  const paths = {};
+  const P2 = k => paths[k] || (paths[k] = new Path2D(GLYPH[k]));
+  const hint = {
+    pen: 'Freehand. Circle a player, underline a mistake.',
+    route: 'Drag the path a player or the group should take. It ends in an arrowhead.',
+    eraser: 'Click or drag across a drawing to remove it.'
+  };
+
+  let marks = [], edit = null, on = false, tool = 'arrow', ink = 'ally';
+  const pick = {arrow: 'engage', zone: 'bomb', role: 'tank', call: 'Bomb'};
+  let live = null, undo = [], redo = [], prevT = 0, armed = false, saveTimer = 0;
+  let v, pl, cv, g, W = 0, H = 0, R = {x: 0, y: 0, w: 1, h: 1}, ro;
+
+  function attach() {
+    v = $('#v'); pl = $('#pl'); cv = $('#ink'); g = cv.getContext('2d');
+    marks = (cur.drawings || []).map(m => ({t: m.t, shapes: m.shapes || []}));
+    on = false; edit = null; live = null;
+    if (ro) ro.disconnect(); ro = new ResizeObserver(fit); ro.observe(pl);
+    ['loadedmetadata', 'seeked', 'pause', 'play'].forEach(e => v.addEventListener(e, show));
+    v.addEventListener('loadedmetadata', fit);
+    v.addEventListener('seeking', () => prevT = v.currentTime);
+    v.addEventListener('play', () => { prevT = v.currentTime; arm(); });
+    cv.addEventListener('pointerdown', down);
+    cv.addEventListener('pointermove', move);
+    cv.addEventListener('pointerup', up);
+    cv.addEventListener('pointercancel', up);
+    list();
+  }
+
+  // stop playback on each callout, like a coach pausing the tape
+  function arm() { if (!armed && v.requestVideoFrameCallback) { armed = true; v.requestVideoFrameCallback(tick); } }
+  function tick(now, md) {
+    armed = false;
+    const t = md.mediaTime;
+    if (!on && !v.paused) {
+      const hit = marks.find(m => m.shapes.length && m.t > prevT + .01 && m.t <= t + .02);
+      if (hit) { v.pause(); v.currentTime = hit.t; prevT = hit.t; return; }
+      prevT = t;
+    }
+    if (!v.paused) arm();
+  }
+
+  function fit() {
+    const dpr = devicePixelRatio || 1;
+    W = pl.clientWidth; H = pl.clientHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    const vw = v.videoWidth || 16, vh = v.videoHeight || 9, s = Math.min(W / vw, H / vh);
+    R = {x: (W - vw * s) / 2, y: (H - vh * s) / 2, w: vw * s, h: vh * s};
+    show();
+  }
+
+  const near = () => marks.find(m => m.shapes.length && Math.abs(m.t - v.currentTime) < .3);
+  function show() {
+    if (!g) return;
+    const dpr = devicePixelRatio || 1;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    const m = on ? edit : v.paused ? near() : null;
+    if (m) paint(g, live ? m.shapes.concat([live]) : m.shapes, R);
+  }
+
+  // ---------- painting (shared by screen and exported image) ----------
+  function paint(c, shapes, r) {
+    const u = r.h / 100, P = p => [r.x + p[0] * r.w, r.y + p[1] * r.h];
+    c.save();
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    for (const s of shapes) {
+      c.save();
+      c.shadowColor = 'rgba(0,0,0,.55)'; c.shadowBlur = u * .8;
+      const col = INK[s.c] || INK.white;
+      if (s.k === 'pen' || s.k === 'route') {
+        const pts = s.pts.map(P);
+        c.strokeStyle = col; c.lineWidth = u * .6;
+        c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length - 1; i++) c.quadraticCurveTo(pts[i][0], pts[i][1], (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2);
+        const e = pts[pts.length - 1]; c.lineTo(e[0], e[1]);
+        if (s.k === 'route') {
+          c.setLineDash([u * 1.6, u * 1.3]); c.stroke(); c.setLineDash([]);
+          let j = pts.length - 1; while (j > 0 && Math.hypot(e[0] - pts[j][0], e[1] - pts[j][1]) < u * 2.5) j--;
+          head(c, pts[j], e, u * 2.6, col);
+        } else c.stroke();
+      } else if (s.k === 'arrow') {
+        const a = P(s.a), b = P(s.b), st = ARROWS[s.st] || ARROWS.move, lw = st.w * u, hs = Math.max(u * 2.6, lw * 3);
+        const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        c.strokeStyle = col; c.lineWidth = lw;
+        if (st.dash) c.setLineDash(st.dash.map(x => x * u));
+        c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0] - Math.cos(ang) * hs * .8, b[1] - Math.sin(ang) * hs * .8); c.stroke();
+        c.setLineDash([]);
+        head(c, a, b, hs, col);
+        if (s.st === 'engage') { // second chevron: "go in hard"
+          const m = [b[0] - Math.cos(ang) * hs * 1.1, b[1] - Math.sin(ang) * hs * 1.1];
+          head(c, a, m, hs * .85, col);
+        }
+      } else if (s.k === 'zone') {
+        const z = ZONES[s.z] || ZONES.danger, o = P(s.a), rad = s.r * r.h;
+        c.fillStyle = z.c + '33'; c.strokeStyle = z.c; c.lineWidth = u * .4;
+        if (s.z === 'danger') c.setLineDash([u * 1.4, u]);
+        c.beginPath(); c.arc(o[0], o[1], rad, 0, Math.PI * 2); c.fill(); c.stroke(); c.setLineDash([]);
+        c.shadowBlur = 0;
+        pill(c, z.label.toUpperCase(), o[0], o[1] - rad, u * 1.9, 'rgba(10,10,10,.78)', z.c);
+      } else if (s.k === 'role') {
+        const ro = ROLES[s.r] || ROLES.dps, p = P(s.p), rad = u * 3;
+        c.beginPath(); c.arc(p[0], p[1], rad + u * .55, 0, Math.PI * 2); c.fillStyle = 'rgba(0,0,0,.6)'; c.fill();
+        c.shadowBlur = 0;
+        c.beginPath(); c.arc(p[0], p[1], rad, 0, Math.PI * 2); c.fillStyle = ro.fill; c.fill();
+        c.lineWidth = u * .45; c.strokeStyle = s.team === 'enemy' ? INK.enemy : '#fff'; c.stroke();
+        const sc = rad * 1.25 / 24;
+        c.translate(p[0] - 12 * sc, p[1] - 12 * sc); c.scale(sc, sc); c.fillStyle = '#fff'; c.fill(P2(ro.g), 'evenodd');
+      } else if (s.k === 'call') {
+        c.shadowBlur = u * .6;
+        pill(c, s.text, P(s.p)[0], P(s.p)[1], u * 2.6, col, s.c === 'enemy' ? '#fff' : '#111');
+      }
+      c.restore();
+    }
+    c.restore();
+  }
+  function head(c, a, b, size, col) {
+    const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    c.fillStyle = col; c.beginPath(); c.moveTo(b[0], b[1]);
+    c.lineTo(b[0] - Math.cos(ang - .45) * size, b[1] - Math.sin(ang - .45) * size);
+    c.lineTo(b[0] - Math.cos(ang + .45) * size, b[1] - Math.sin(ang + .45) * size);
+    c.closePath(); c.fill();
+  }
+  function pill(c, text, x, y, fs, bg, fg) {
+    c.font = `600 ${fs}px "Segoe UI Variable Text","Segoe UI",sans-serif`;
+    const w = c.measureText(text).width + fs * 1.3, h = fs * 1.7;
+    c.fillStyle = bg; c.beginPath(); c.roundRect(x - w / 2, y - h / 2, w, h, h / 2); c.fill();
+    c.shadowBlur = 0; c.fillStyle = fg; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(text, x, y + fs * .05);
+    return [w, h];
+  }
+
+  // ---------- input ----------
+  const norm = e => [Math.min(1, Math.max(0, (e.offsetX - R.x) / R.w)), Math.min(1, Math.max(0, (e.offsetY - R.y) / R.h))];
+  const px = p => [R.x + p[0] * R.w, R.y + p[1] * R.h];
+  function down(e) {
+    if (!on || e.button > 0) return;
+    cv.setPointerCapture(e.pointerId);
+    const p = norm(e);
+    if (tool === 'eraser') { live = {k: 'erase'}; erase(e); return; }
+    if (tool === 'pen' || tool === 'route') live = {k: tool, c: ink, pts: [p]};
+    else if (tool === 'arrow') live = {k: 'arrow', st: pick.arrow, c: ink, a: p, b: p};
+    else if (tool === 'zone') live = {k: 'zone', z: pick.zone, a: p, r: 0};
+    else if (tool === 'role') { commit({k: 'role', r: pick.role, team: ink === 'enemy' ? 'enemy' : 'ally', p}); return; }
+    else if (tool === 'call') { commit({k: 'call', text: pick.call, c: ink === 'white' ? 'white' : ink, p}); return; }
+    show();
+  }
+  function move(e) {
+    if (!live) return;
+    if (live.k === 'erase') { erase(e); return; }
+    const p = norm(e);
+    if (live.pts) { const l = live.pts[live.pts.length - 1]; if (Math.hypot((p[0] - l[0]) * R.w, (p[1] - l[1]) * R.h) > 3) live.pts.push(p); }
+    else if (live.k === 'arrow') live.b = p;
+    else if (live.k === 'zone') live.r = Math.hypot((p[0] - live.a[0]) * R.w, (p[1] - live.a[1]) * R.h) / R.h;
+    show();
+  }
+  function up() {
+    if (!live) return;
+    const s = live; live = null;
+    if (s.k === 'erase') return;
+    const ok = s.pts ? s.pts.length > 1 : s.k === 'arrow' ? Math.hypot((s.b[0] - s.a[0]) * R.w, (s.b[1] - s.a[1]) * R.h) > 12 : s.r * R.h > 8;
+    if (ok) commit(s); else show();
+  }
+  function commit(s) { snapshot(); edit.shapes.push(s); changed(); }
+  function snapshot() { undo.push(JSON.stringify(edit.shapes)); if (undo.length > 100) undo.shift(); redo = []; }
+  function erase(e) {
+    const x = e.offsetX, y = e.offsetY, u = R.h / 100;
+    for (let i = edit.shapes.length - 1; i >= 0; i--) {
+      if (hit(edit.shapes[i], x, y, u)) { snapshot(); edit.shapes.splice(i, 1); changed(); return; }
+    }
+  }
+  function hit(s, x, y, u) {
+    const d = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]), m = [x, y], tol = u * 2;
+    const seg = (a, b) => { const l = d(a, b) ** 2; if (!l) return d(m, a); let t = ((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1])) / l; t = Math.max(0, Math.min(1, t)); return d(m, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]); };
+    if (s.pts) { const p = s.pts.map(px); for (let i = 1; i < p.length; i++) if (seg(p[i - 1], p[i]) < tol) return true; return false; }
+    if (s.k === 'arrow') return seg(px(s.a), px(s.b)) < tol;
+    if (s.k === 'zone') return d(m, px(s.a)) < s.r * R.h + tol;
+    if (s.k === 'role') return d(m, px(s.p)) < u * 3.8;
+    if (s.k === 'call') { const p = px(s.p); return Math.abs(x - p[0]) < (s.text.length * u * 1.5 + u * 3.4) / 2 + u && Math.abs(y - p[1]) < u * 2.8; }
+  }
+
+  function changed() { show(); bar(); clearTimeout(saveTimer); saveTimer = setTimeout(save, 400); }
+  function save() {
+    clearTimeout(saveTimer);
+    const keep = marks.filter(m => m.shapes.length).sort((a, b) => a.t - b.t);
+    cur.drawings = keep;
+    return api('/api/draw?id=' + cur.id, {method: 'POST', body: JSON.stringify(keep)}).catch(() => toast('Couldn\'t save the drawing'));
+  }
+
+  // ---------- mode ----------
+  function enter() {
+    if (!v || !v.videoWidth) return;
+    v.pause(); on = true;
+    edit = near() || marks.find(m => !m.shapes.length && Math.abs(m.t - v.currentTime) < .3);
+    if (!edit) { edit = {t: Math.round(v.currentTime * 1000) / 1000, shapes: []}; marks.push(edit); }
+    else if (Math.abs(v.currentTime - edit.t) > .01) v.currentTime = edit.t;
+    undo = []; redo = [];
+    v.controls = false; pl.classList.add('drawing');
+    $('#tracks').hidden = true; $('#drawbar').hidden = false;
+    const b = $('#draw'); if (b) { b.textContent = 'Done'; b.classList.add('primary'); }
+    bar(); show();
+  }
+  function exit() {
+    if (!on) return;
+    on = false; live = null;
+    marks = marks.filter(m => m.shapes.length); edit = null;
+    if (v) { v.controls = true; pl.classList.remove('drawing', 'erase'); }
+    const tb = $('#tracks'), db = $('#drawbar'); if (tb) tb.hidden = false; if (db) db.hidden = true;
+    const b = $('#draw'); if (b) { b.textContent = 'Draw'; b.classList.remove('primary'); }
+    save(); list(); show();
+  }
+  const toggle = () => on ? exit() : enter();
+
+  function bar() {
+    const box = $('#drawbar'); if (!box || !on) return;
+    pl.classList.toggle('erase', tool === 'eraser');
+    const t = (k, label, d, key) => `<button class="tool" data-tool="${k}" aria-pressed="${tool === k}" title="${label} (${key})" aria-label="${label}">${icon(d)}</button>`;
+    let h = '<div class="drow">' + TOOLS.map((x, i) => t(x[0], x[1], x[2], i + 1)).join('') + '<span class="sep"></span>';
+    h += Object.keys(INK).map(k => `<button class="sw" data-ink="${k}" aria-pressed="${ink === k}" title="${INK_NAME[k]}" aria-label="${INK_NAME[k]} colour"><i style="background:${INK[k]}"></i></button>`).join('');
+    h += `<span class="sep"></span><button class="tool" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo" ${undo.length ? '' : 'disabled'}>${icon(IC.undo)}</button>`;
+    h += `<button class="tool" id="redo" title="Redo (Ctrl+Y)" aria-label="Redo" ${redo.length ? '' : 'disabled'}>${icon(IC.redo)}</button>`;
+    h += `<button class="tool" id="clear" title="Clear this callout" aria-label="Clear" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.clear)}</button>`;
+    h += `<span style="flex:1"></span><button class="tool" id="copy" title="Copy image for Discord (Ctrl+C)" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.copy)}Copy</button>`;
+    h += `<button class="tool" id="save" title="Save as PNG" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.save)}Save</button></div>`;
+    let opts = '', tip = hint[tool] || '';
+    const chips = (obj, key, fmt) => Object.keys(obj).map(k => `<button class="chip" data-pick="${key}" data-v="${esc(k)}" aria-pressed="${pick[key] === k}" title="${esc(obj[k].def || obj[k])}">${fmt ? fmt(k) : ''}${esc(obj[k].label || k)}</button>`).join('');
+    if (tool === 'arrow') { opts = chips(ARROWS, 'arrow'); tip = `<b>${ARROWS[pick.arrow].label}</b> &middot; ${esc(ARROWS[pick.arrow].def)} Drag to draw.`; }
+    if (tool === 'zone') { opts = chips(ZONES, 'zone', k => `<svg class="g" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="${ZONES[k].c}55" stroke="${ZONES[k].c}" stroke-width="2"/></svg>`); tip = `<b>${ZONES[pick.zone].label}</b> &middot; ${esc(ZONES[pick.zone].def)} Drag out from the centre.`; }
+    if (tool === 'role') { opts = chips(ROLES, 'role', k => gIcon(k, ink === 'enemy' ? 'enemy' : 'ally')); tip = `<b>${ink === 'enemy' ? 'Enemy' : 'Our'} ${ROLES[pick.role].label.toLowerCase()}</b> &middot; ${esc(ROLES[pick.role].def)} Click to place; pick Enemy colour for their side.`; }
+    if (tool === 'call') {
+      const custom = !CALLS[pick.call];
+      opts = chips(CALLS, 'call') + `<input class="custom" id="custom" maxlength="28" placeholder="Your own call..." value="${custom ? esc(pick.call) : ''}" aria-label="Custom call">`;
+      tip = custom ? `<b>${esc(pick.call)}</b> &middot; Click on the video to place it.` : `<b>${esc(pick.call)}</b> &middot; ${esc(CALLS[pick.call])} Click to place.`;
+    }
+    if (opts) h += `<div class="drow">${opts}</div>`;
+    h += `<p class="hint">${tip}</p>`;
+    const focusCustom = document.activeElement && document.activeElement.id === 'custom';
+    box.innerHTML = h;
+    box.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { tool = b.dataset.tool; bar(); });
+    box.querySelectorAll('[data-ink]').forEach(b => b.onclick = () => { ink = b.dataset.ink; if (tool === 'eraser') tool = 'pen'; bar(); });
+    box.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => { pick[b.dataset.pick] = b.dataset.v; bar(); });
+    const ci = $('#custom');
+    if (ci) { ci.oninput = () => { const x = ci.value.trim(); if (x) { pick.call = x; box.querySelectorAll('[data-pick=call]').forEach(c => c.setAttribute('aria-pressed', 'false')); box.querySelector('.hint').innerHTML = `<b>${esc(x)}</b> &middot; Click on the video to place it.`; } };
+      if (focusCustom) { ci.focus(); ci.setSelectionRange(ci.value.length, ci.value.length); } }
+    $('#undo').onclick = doUndo; $('#redo').onclick = doRedo;
+    $('#clear').onclick = () => { snapshot(); edit.shapes = []; changed(); };
+    $('#copy').onclick = () => out(edit, true); $('#save').onclick = () => out(edit, false);
+  }
+  function doUndo() { if (!undo.length) return; redo.push(JSON.stringify(edit.shapes)); edit.shapes = JSON.parse(undo.pop()); changed(); }
+  function doRedo() { if (!redo.length) return; undo.push(JSON.stringify(edit.shapes)); edit.shapes = JSON.parse(redo.pop()); changed(); }
+
+  // ---------- callouts list + export ----------
+  function summary(m) {
+    const parts = [], roles = {};
+    for (const s of m.shapes) {
+      if (s.k === 'call') parts.push(s.text);
+      else if (s.k === 'zone') parts.push(ZONES[s.z].label + ' zone');
+      else if (s.k === 'arrow' && s.st !== 'move') parts.push(ARROWS[s.st].label);
+      else if (s.k === 'role') { const k = (s.team === 'enemy' ? 'enemy ' : '') + ROLES[s.r].label.toLowerCase(); roles[k] = (roles[k] || 0) + 1; }
+    }
+    for (const k in roles) parts.push(roles[k] > 1 ? `${roles[k]} ${k}${/s$/.test(k) ? '' : 's'}` : k);
+    const uniq = [...new Set(parts)];
+    return uniq.length ? uniq.join(', ').replace(/^./, c => c.toUpperCase()) : 'Drawing';
+  }
+  function list() {
+    const box = $('#callouts'); if (!box) return;
+    const ms = marks.filter(m => m.shapes.length).sort((a, b) => a.t - b.t);
+    if (!ms.length) { box.innerHTML = ''; return; }
+    box.innerHTML = `<h3>Callouts <span class="sub">&middot; playback stops on each one</span></h3><ul class="chapters">` + ms.map((m, i) =>
+      `<li><button data-i="${i}"><span class="t">${clock(m.t)}</span>${esc(summary(m))}</button>
+       <button class="tool" data-copy="${i}" title="Copy image for Discord" aria-label="Copy image">${icon(IC.copy)}</button>
+       <button class="tool" data-save="${i}" title="Save as PNG" aria-label="Save image">${icon(IC.save)}</button></li>`).join('') + '</ul>';
+    box.querySelectorAll('[data-i]').forEach(b => b.onclick = () => go(ms[+b.dataset.i]));
+    box.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => out(ms[+b.dataset.copy], true));
+    box.querySelectorAll('[data-save]').forEach(b => b.onclick = () => out(ms[+b.dataset.save], false));
+  }
+  function go(m) { if (on) exit(); v.pause(); prevT = m.t; v.currentTime = m.t; pl.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
+  async function out(m, copy) {
+    if (!m.shapes.length) return;
+    if (Math.abs(v.currentTime - m.t) > .05) { v.pause(); await new Promise(r => { v.addEventListener('seeked', r, {once: true}); v.currentTime = m.t; }); }
+    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+    const x = c.getContext('2d'); x.drawImage(v, 0, 0, c.width, c.height);
+    paint(x, m.shapes, {x: 0, y: 0, w: c.width, h: c.height});
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    if (copy) {
+      try { await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]); toast('Copied. Paste it in Discord with Ctrl+V.'); return; }
+      catch (e) { /* fall through to saving */ }
+    }
+    const id = await api(`/api/snapshot?id=${cur.id}&at=${clock(m.t).replace(/:/g, '-')}`, {method: 'POST', body: blob});
+    toast((copy ? 'Couldn\'t copy, so it was saved' : 'Saved') + ' to the Callouts folder.', 'Show', () => api('/api/reveal?id=' + id, {method: 'POST'}));
+  }
+
+  document.addEventListener('keydown', e => {
+    if (!cur || !v || !document.body.contains(v)) return;
+    const typing = e.target.closest && e.target.closest('input,textarea');
+    if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+    const k = e.key.toLowerCase();
+    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey) { enter(); e.preventDefault(); } return; }
+    if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
+    else if (e.ctrlKey && k === 'y') { doRedo(); e.preventDefault(); }
+    else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
+    else if (k === 'escape' || k === 'd') { exit(); e.preventDefault(); }
+    else if (k >= '1' && k <= String(TOOLS.length)) { tool = TOOLS[+k - 1][0]; bar(); }
+  });
+  addEventListener('beforeunload', () => { if (on) save(); });
+
+  return {attach, toggle, exit, get on() { return on; }};
+})();
+
+async function refresh(force) {
+  items = await api('/api/list'); renderList();
+  if (cur && !items.some(i => i.id === cur.id)) cur = null;
+  if (!items.length) { cur = null; emptyState(); return; }
+  if (!cur) select((location.hash.slice(1) && items.some(i => i.id === location.hash.slice(1))) ? location.hash.slice(1) : items[0].id);
+  else if (force) select(cur.id);
+}
+
+async function poll() {
+  try {
+    state = await api('/api/state');
+    document.documentElement.style.setProperty('--accent', state.accent);
+    $('#status').textContent = state.status;
+    $('#dot').className = 'dot' + (/Recording/.test(state.status) ? ' rec' : /Keeping/.test(state.status) ? ' live' : '');
+    if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
+    else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
+    if (state.select) { await refresh(); select(state.select); }
+  } catch (e) { $('#status').textContent = 'GankCam is not running'; $('#dot').className = 'dot'; }
+}
+poll(); setInterval(() => { if (!document.hidden) poll(); }, 2500);
+</script>
+</body>
+</html>

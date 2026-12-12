@@ -1,0 +1,466 @@
+// In-app Recordings window: a tiny loopback HTTP server + an Edge app window (Edge ships with Windows).
+// Nothing runs until the window is first opened; then the server idles at ~0 CPU.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace GankCam
+{
+    class Library
+    {
+        readonly Config cfg;
+        readonly Func<string> status;
+        TcpListener listener;
+        int port;
+        readonly string token = Guid.NewGuid().ToString("N");
+        volatile string pendingSelect;
+        DateTime lastPing = DateTime.MinValue;
+        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        readonly Semaphore thumbGate = new Semaphore(2, 2); // at most 2 ffmpeg thumbnailers at once
+        readonly Dictionary<string, Dictionary<string, object>> meta = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+        string MetaPath { get { return Path.Combine(Program.DataDir, "library.json"); } }
+        string ThumbDir { get { return Path.Combine(Program.DataDir, "thumbs"); } }
+
+        public Library(Config cfg, Func<string> status) { this.cfg = cfg; this.status = status; }
+
+        string Root { get { return cfg.ResolvedOutputDir; } }
+
+        void EnsureStarted()
+        {
+            if (listener != null) return;
+            try
+            {
+                var saved = Json.Parse(File.ReadAllText(MetaPath)) as Dictionary<string, object>;
+                if (saved != null) foreach (var kv in saved) { var d = kv.Value as Dictionary<string, object>; if (d != null) meta[kv.Key] = d; }
+            }
+            catch { }
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var t = new Thread(() =>
+            {
+                while (true)
+                {
+                    TcpClient c;
+                    try { c = listener.AcceptTcpClient(); } catch { return; }
+                    ThreadPool.QueueUserWorkItem(_ => Handle(c));
+                }
+            }) { IsBackground = true, Name = "library-http" };
+            t.Start();
+            Log.Info("library on 127.0.0.1:" + port);
+        }
+
+        // ---------- window ----------
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        static IntPtr FindViewer()
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, l) =>
+            {
+                if (!IsWindowVisible(h)) return true;
+                var t = new StringBuilder(256); GetWindowText(h, t, 256);
+                var c = new StringBuilder(64); GetClassName(h, c, 64);
+                if (t.ToString() == "GankCam" && c.ToString().StartsWith("Chrome_WidgetWin")) { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        static string FindEdge()
+        {
+            foreach (var root in new[] { Microsoft.Win32.Registry.LocalMachine, Microsoft.Win32.Registry.CurrentUser })
+                try
+                {
+                    using (var k = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"))
+                    { var v = k == null ? null : k.GetValue("") as string; if (v != null && File.Exists(v)) return v; }
+                }
+                catch { }
+            foreach (var p in new[] { Environment.GetEnvironmentVariable("ProgramFiles(x86)"), Environment.GetEnvironmentVariable("ProgramFiles") })
+                if (p != null && File.Exists(Path.Combine(p, @"Microsoft\Edge\Application\msedge.exe"))) return Path.Combine(p, @"Microsoft\Edge\Application\msedge.exe");
+            return null;
+        }
+
+        /// Opens (or focuses) the Recordings window, optionally selecting a file.
+        public void Open(string selectPath)
+        {
+            EnsureStarted();
+            string id = selectPath != null ? Id(selectPath) : null;
+            IntPtr w = FindViewer();
+            if (w != IntPtr.Zero && (DateTime.UtcNow - lastPing).TotalSeconds < 10)
+            {
+                pendingSelect = id; // the open page picks this up on its next poll
+                if (IsIconic(w)) ShowWindow(w, 9);
+                SetForegroundWindow(w);
+                return;
+            }
+            string url = "http://127.0.0.1:" + port + "/?t=" + token + (id != null ? "#" + id : "");
+            string edge = FindEdge();
+            if (edge == null) { Process.Start(url); return; }
+            string profile = Path.Combine(Program.DataDir, "viewer");
+            Process.Start(new ProcessStartInfo(edge, "--app=\"" + url + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
+                + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication --window-size=1400,880") { UseShellExecute = false });
+            if (w != IntPtr.Zero) // a window left over from an earlier GankCam run: close it once the new one is up
+                ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(2500); PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero); });
+        }
+
+        // ---------- ids & files ----------
+        string Id(string path)
+        {
+            string rel = path.StartsWith(Root, StringComparison.OrdinalIgnoreCase) ? path.Substring(Root.Length).TrimStart('\\') : path;
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(rel)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
+        string FromId(string id)
+        {
+            try
+            {
+                string b = id.Replace('-', '+').Replace('_', '/');
+                b += new string('=', (4 - b.Length % 4) % 4);
+                string full = Path.GetFullPath(Path.Combine(Root, Encoding.UTF8.GetString(Convert.FromBase64String(b))));
+                return full.StartsWith(Path.GetFullPath(Root) + "\\", StringComparison.OrdinalIgnoreCase) ? full : null; // never outside the recordings folder
+            }
+            catch { return null; }
+        }
+
+        IEnumerable<FileInfo> Videos()
+        {
+            foreach (var sub in new[] { "Sessions", "Clips" })
+            {
+                var d = new DirectoryInfo(Path.Combine(Root, sub));
+                if (!d.Exists) continue;
+                foreach (var f in d.GetFiles("*.mp4")) if (!f.Name.EndsWith(".tmp.mp4")) yield return f;
+            }
+        }
+
+        static string ReviewDir(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + "_review"); }
+        static string DrawFile(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".draw.json"); }
+        static string Sidecar(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".session.json"); }
+
+        Dictionary<string, object> Meta(FileInfo f)
+        {
+            Dictionary<string, object> m;
+            string stamp = f.Length + "|" + f.LastWriteTimeUtc.Ticks;
+            lock (meta) if (meta.TryGetValue(f.FullName, out m) && (string)m["stamp"] == stamp && m.ContainsKey("audio")) return m;
+            string o;
+            if (Ff.Ffprobe == null) Ff.Locate(cfg);
+            Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
+            var j = Json.Parse(o);
+            var chapters = new List<object>();
+            var ch = Json.Get(j, "chapters") as System.Collections.IEnumerable;
+            if (ch != null) foreach (var c in ch) chapters.Add(new Dictionary<string, object> { { "t", Json.Num(c, "start_time") }, { "title", Json.Str(c, "tags", "title") } });
+            int audio = 0;
+            var st = Json.Get(j, "streams") as System.Collections.IEnumerable;
+            if (st != null) foreach (var x in st) if (Json.Str(x, "codec_type") == "audio") audio++;
+            m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Json.Num(j, "format", "duration") }, { "chapters", chapters }, { "audio", audio } };
+            lock (meta) { meta[f.FullName] = m; try { File.WriteAllText(MetaPath, Js.Serialize(meta)); } catch { } }
+            return m;
+        }
+
+        object Review(string video)
+        {
+            string p = Path.Combine(ReviewDir(video), "review.json");
+            if (!File.Exists(p)) return null;
+            try { return Json.Parse(File.ReadAllText(p)); } catch { return null; }
+        }
+
+        /// Cheap change detector for the page's poll: count + newest write time of videos and reviews.
+        string Version()
+        {
+            long v = 0; int n = 0;
+            foreach (var f in Videos()) { n++; v ^= f.LastWriteTimeUtc.Ticks + f.Length; var r = new FileInfo(Path.Combine(ReviewDir(f.FullName), "review.json")); if (r.Exists) v ^= r.LastWriteTimeUtc.Ticks; }
+            return n + "." + v.ToString("x");
+        }
+
+        // ---------- HTTP ----------
+        void Handle(TcpClient c)
+        {
+            try
+            {
+                using (c)
+                using (var ns = c.GetStream())
+                {
+                    ns.ReadTimeout = 15000;
+                    string head = ReadHead(ns);
+                    if (head == null) return;
+                    var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    var req = lines[0].Split(' ');
+                    if (req.Length < 2) return;
+                    var hdr = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var l in lines.Skip(1)) { int i = l.IndexOf(':'); if (i > 0) hdr[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim(); }
+                    string method = req[0], target = req[1], path = target, query = "";
+                    int qi = target.IndexOf('?'); if (qi >= 0) { path = target.Substring(0, qi); query = target.Substring(qi + 1); }
+                    var q = new Dictionary<string, string>();
+                    foreach (var kv in query.Split('&')) { int i = kv.IndexOf('='); if (i > 0) q[kv.Substring(0, i)] = Uri.UnescapeDataString(kv.Substring(i + 1).Replace('+', ' ')); }
+
+                    string host; hdr.TryGetValue("Host", out host);
+                    string tk; if (!q.TryGetValue("t", out tk)) hdr.TryGetValue("X-Token", out tk);
+                    // loopback only, exact Host (blocks DNS rebinding), and a per-run secret (blocks other web pages)
+                    if (host != "127.0.0.1:" + port || tk != token) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("forbidden"), null, method); return; }
+                    byte[] body = new byte[0];
+                    string cl;
+                    if (method == "POST" && hdr.TryGetValue("Content-Length", out cl))
+                    {
+                        int len = int.Parse(cl);
+                        if (len > 32 << 20) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("too large"), null, method); return; }
+                        body = new byte[len];
+                        for (int got = 0; got < len; ) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
+                    }
+                    Route(ns, method, path, q, hdr, body);
+                }
+            }
+            catch (IOException) { }
+            catch (Exception e) { Log.Info("library http: " + e.Message); }
+        }
+
+        static string ReadHead(Stream s)
+        {
+            var b = new List<byte>(1024);
+            while (b.Count < 16384)
+            {
+                int x = s.ReadByte();
+                if (x < 0) return null;
+                b.Add((byte)x);
+                int n = b.Count;
+                if (n >= 4 && b[n - 4] == 13 && b[n - 3] == 10 && b[n - 2] == 13 && b[n - 1] == 10) return Encoding.ASCII.GetString(b.ToArray(), 0, n - 4);
+            }
+            return null;
+        }
+
+        static void Send(Stream s, int code, string type, byte[] body, string extra, string method)
+        {
+            string reason = code == 200 ? "OK" : code == 206 ? "Partial Content" : code == 404 ? "Not Found" : code == 416 ? "Range Not Satisfiable" : "Forbidden";
+            string h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length
+                + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n" + (extra ?? "") + "\r\n";
+            var hb = Encoding.ASCII.GetBytes(h);
+            s.Write(hb, 0, hb.Length);
+            if (method != "HEAD") s.Write(body, 0, body.Length);
+        }
+
+        void SendJson(Stream s, object o) { Send(s, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(Js.Serialize(o)), null, "GET"); }
+
+        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method)
+        {
+            if (path == null || !File.Exists(path)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16))
+            {
+                long len = f.Length, start = 0, end = len - 1;
+                string range; bool partial = hdr.TryGetValue("Range", out range) && range.StartsWith("bytes=");
+                if (partial)
+                {
+                    var r = range.Substring(6).Split(',')[0].Split('-');
+                    if (r[0].Length > 0) { start = long.Parse(r[0]); if (r.Length > 1 && r[1].Length > 0) end = Math.Min(long.Parse(r[1]), len - 1); }
+                    else if (r.Length > 1 && r[1].Length > 0) start = Math.Max(0, len - long.Parse(r[1]));
+                    if (start >= len) { Send(s, 416, "text/plain", new byte[0], "Content-Range: bytes */" + len + "\r\n", method); return; }
+                }
+                long count = end - start + 1;
+                string h = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\nContent-Type: " + type + "\r\nContent-Length: " + count
+                    + "\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n"
+                    + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "") + "\r\n";
+                var hb = Encoding.ASCII.GetBytes(h);
+                s.Write(hb, 0, hb.Length);
+                if (method == "HEAD") return;
+                f.Position = start;
+                var buf = new byte[1 << 16];
+                while (count > 0)
+                {
+                    int n = f.Read(buf, 0, (int)Math.Min(buf.Length, count));
+                    if (n <= 0) break;
+                    s.Write(buf, 0, n);
+                    count -= n;
+                }
+            }
+        }
+
+        void Route(Stream s, string method, string path, Dictionary<string, string> q, Dictionary<string, string> hdr, byte[] body)
+        {
+            string id; q.TryGetValue("id", out id);
+            string file = id != null ? FromId(id) : null;
+            switch (path)
+            {
+                case "/":
+                    Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method);
+                    return;
+                case "/favicon.png":
+                    using (var ico = TrayApp.MakeIcon(1, 64)) using (var bmp = ico.ToBitmap()) using (var ms = new MemoryStream())
+                    { bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png); Send(s, 200, "image/png", ms.ToArray(), null, method); }
+                    return;
+                case "/api/state":
+                    lastPing = DateTime.UtcNow;
+                    string sel = pendingSelect; pendingSelect = null;
+                    SendJson(s, new Dictionary<string, object>
+                    {
+                        { "v", Version() }, { "select", sel }, { "status", status() }, { "player", cfg.PlayerName },
+                        { "accent", "#" + (Theme.Accent.ToArgb() & 0xFFFFFF).ToString("x6") },
+                        { "hotkeys", new Dictionary<string, object> { { "clip", cfg.HotkeySaveClip }, { "session", cfg.HotkeyToggleSession }, { "marker", cfg.HotkeyMarker } } }
+                    });
+                    return;
+                case "/api/list":
+                    var list = new List<object>();
+                    foreach (var f in Videos().OrderByDescending(v => Recorded(v)))
+                    {
+                        var m = Meta(f);
+                        var rv = Review(f.FullName);
+                        bool session = f.Directory.Name == "Sessions";
+                        list.Add(new Dictionary<string, object>
+                        {
+                            { "id", Id(f.FullName) }, { "kind", session ? "session" : "clip" }, { "name", Path.GetFileNameWithoutExtension(f.Name) },
+                            { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length },
+                            { "kills", rv == null ? null : Json.Get(rv, "kills") }, { "deaths", rv == null ? null : Json.Get(rv, "deaths") },
+                            { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }
+                        });
+                    }
+                    SendJson(s, list);
+                    return;
+                case "/api/item":
+                    if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+                    var fi = new FileInfo(file);
+                    var rd = ReviewDir(file);
+                    SendJson(s, new Dictionary<string, object>
+                    {
+                        { "id", id }, { "chapters", Meta(fi)["chapters"] }, { "tracks", AudioEngine.TrackNames.Take(Convert.ToInt32(Meta(fi)["audio"])).ToArray() },
+                        { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
+                        { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
+                        { "drawings", File.Exists(DrawFile(file)) ? Json.Parse(File.ReadAllText(DrawFile(file))) : null }
+                    });
+                    return;
+                case "/media":
+                    string a; int ai;
+                    if (q.TryGetValue("a", out a) && int.TryParse(a, out ai) && ai > 0) { SendFile(s, TrackCopy(file, ai), "video/mp4", hdr, method); return; }
+                    SendFile(s, file, file != null && file.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
+                    return;
+                case "/asset": // a file inside a review folder, e.g. thumbnails and fight clips
+                    string name; q.TryGetValue("f", out name);
+                    string dir = id != null ? FromId(id) : null;
+                    string asset = dir != null && name != null && name.IndexOfAny(new[] { '/', '\\' }) < 0 ? Path.Combine(dir, name) : null;
+                    SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
+                    return;
+                case "/thumb":
+                    SendFile(s, Thumb(file), "image/jpeg", hdr, method);
+                    return;
+            }
+            if (method != "POST" || file == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+            switch (path)
+            {
+                case "/api/analyze":
+                    ReviewJobs.Start(cfg, Sidecar(file));
+                    SendJson(s, "started");
+                    return;
+                case "/api/reveal":
+                    Process.Start("explorer.exe", "/select,\"" + file + "\"");
+                    SendJson(s, "ok");
+                    return;
+                case "/api/report":
+                    var html = Path.Combine(ReviewDir(file), "review.html");
+                    if (File.Exists(html)) Process.Start(html);
+                    SendJson(s, "ok");
+                    return;
+                case "/api/draw": // callouts drawn on the video, kept next to it
+                    string dj = Encoding.UTF8.GetString(body);
+                    var parsed = Json.Parse(dj) as System.Collections.ICollection;
+                    if (parsed == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+                    if (parsed.Count == 0) { if (File.Exists(DrawFile(file))) File.Delete(DrawFile(file)); }
+                    else File.WriteAllText(DrawFile(file), dj, new UTF8Encoding(false));
+                    SendJson(s, "ok");
+                    return;
+                case "/api/snapshot": // PNG of a frame + drawing, for Discord
+                    string at; q.TryGetValue("at", out at);
+                    string cdir = Path.Combine(Root, "Callouts");
+                    Directory.CreateDirectory(cdir);
+                    string png = Path.Combine(cdir, Path.GetFileNameWithoutExtension(file) + "_" + new string((at ?? "0").Where(char.IsDigit).ToArray()) + ".png");
+                    File.WriteAllBytes(png, body);
+                    SendJson(s, Id(png));
+                    return;
+                case "/api/delete": // to the Recycle Bin, never permanently
+                    var fs = Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs;
+                    var bin = Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin;
+                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(file, fs, bin);
+                    if (File.Exists(Sidecar(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(Sidecar(file), fs, bin);
+                    if (File.Exists(DrawFile(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(DrawFile(file), fs, bin);
+                    if (Directory.Exists(ReviewDir(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(ReviewDir(file), fs, bin);
+                    SendJson(s, "ok");
+                    return;
+            }
+            Send(s, 404, "text/plain", new byte[0], null, method);
+        }
+
+        static DateTime Recorded(FileInfo f)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(f.Name, @"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)");
+            DateTime d;
+            return m.Success && DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out d) ? d : f.LastWriteTime;
+        }
+
+        readonly object trackLock = new object();
+
+        /// Video + one chosen audio track, stream-copied once and cached (only the newest one is kept).
+        string TrackCopy(string video, int track)
+        {
+            if (video == null || !File.Exists(video)) return null;
+            var fi = new FileInfo(video);
+            string dir = Path.Combine(Program.DataDir, "tracks");
+            string key;
+            using (var md5 = MD5.Create()) key = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(video + fi.LastWriteTimeUtc.Ticks))).Replace("-", "").Substring(0, 16);
+            string outp = Path.Combine(dir, key + "_" + track + ".mp4");
+            lock (trackLock)
+            {
+                if (File.Exists(outp)) return outp;
+                Directory.CreateDirectory(dir);
+                foreach (var old in Directory.GetFiles(dir)) try { File.Delete(old); } catch { } // keep disk use to one copy
+                string tmp = outp + ".tmp.mp4", o;
+                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -map 0:v:0 -map 0:a:" + track + " -c copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 120000);
+                if (File.Exists(tmp)) File.Move(tmp, outp);
+            }
+            return File.Exists(outp) ? outp : null;
+        }
+
+        string Thumb(string video)
+        {
+            if (video == null || !File.Exists(video)) return null;
+            var fi = new FileInfo(video);
+            string key;
+            using (var md5 = MD5.Create()) key = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(video + fi.LastWriteTimeUtc.Ticks))).Replace("-", "").Substring(0, 20);
+            string jpg = Path.Combine(ThumbDir, key + ".jpg");
+            if (File.Exists(jpg)) return jpg;
+            Directory.CreateDirectory(ThumbDir);
+            thumbGate.WaitOne();
+            try
+            {
+                if (File.Exists(jpg)) return jpg;
+                double dur = Convert.ToDouble(Meta(fi)["dur"], CultureInfo.InvariantCulture);
+                string o;
+                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(Math.Min(dur * 0.4, 30)) + " -i \"" + video + "\" -frames:v 1 -vf scale=320:-2 -q:v 5 \"" + jpg + "\"", out o, 20000);
+            }
+            finally { thumbGate.Release(); }
+            return File.Exists(jpg) ? jpg : null;
+        }
+
+        static byte[] page;
+        static byte[] Page()
+        {
+            if (page != null) return page;
+            using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("GankCam.library.html"))
+            using (var ms = new MemoryStream()) { st.CopyTo(ms); page = ms.ToArray(); }
+            return page;
+        }
+    }
+}
