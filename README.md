@@ -35,7 +35,7 @@ it works out is shown **after the fight**, never during it. [The details](docs/G
 
 1. [Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe) and get FFmpeg: `winget install Gyan.FFmpeg`
 2. Run it. Enter your character and server, then press **Start**.
-3. Open Albion. The tray icon turns green: you're recording.
+3. Open Albion. The tray icon turns green: you're recording. Open ZergVOD again (or double-click the tray icon) to see your recordings.
 
 Windows may warn that the exe is unsigned: **More info > Run anyway**, or check its SHA-256 on the
 [release page](https://github.com/QubitMan-hub/ZergVOD/releases).

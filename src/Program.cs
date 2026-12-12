@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.4.0";
+        public const string Version = "1.4.1";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -40,11 +40,15 @@ namespace ZergVOD
             try
             {
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
                     if (k != null && k.GetValue(OldName) != null)
                     {
                         k.DeleteValue(OldName);
-                        k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\"");
+                        k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\" --background");
                     }
+                    var cur = k == null ? null : k.GetValue("ZergVOD") as string;
+                    if (cur != null && !cur.Contains("--background")) k.SetValue("ZergVOD", cur + " --background"); // 1.3/1.4 entries
+                }
             }
             catch { }
         }
@@ -85,8 +89,9 @@ namespace ZergVOD
 
             bool created;
             using (var mutex = new Mutex(true, "ZergVOD.SingleInstance", out created))
+            using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "ZergVOD.Show"))
             {
-                if (!created) { MessageBox.Show("ZergVOD is already running (see the tray).", "ZergVOD"); return 0; }
+                if (!created) { show.Set(); return 0; } // already running: it opens Recordings
                 if (oldRunning)
                 {
                     MessageBox.Show(OldName + " (this app's old name) is still running. Right-click its tray icon, choose Quit, then start ZergVOD again.", "ZergVOD");
@@ -101,6 +106,10 @@ namespace ZergVOD
                 if (Array.IndexOf(args, "--menu") >= 0) app.PreviewMenu(); // design check: pops the tray menu
                 int ri = Array.IndexOf(args, "--recordings");
                 if (ri >= 0) app.OpenRecordings(ri + 1 < args.Length ? args[ri + 1] : null);
+                // opened from the Desktop or Start menu (not by Windows at sign-in, not the first run): show Recordings
+                else if (!firstRun && si < 0 && Array.IndexOf(args, "--background") < 0) app.OpenRecordings(null);
+                // a second launch while running opens Recordings here instead of showing a message
+                new Thread(() => { while (show.WaitOne()) app.OpenRecordingsSoon(); }) { IsBackground = true, Name = "show" }.Start();
                 Application.Run(app);
             }
             return 0;
@@ -247,6 +256,8 @@ namespace ZergVOD
             bad.RemoveAll(b => string.IsNullOrEmpty(b) || b == "None");
             if (bad.Count > 0) Toast("Hotkey unavailable (used by another app?): " + string.Join(", ", bad.ToArray()), true);
         }
+
+        public void OpenRecordingsSoon() { ui.Post(_ => OpenRecordings(null), null); }
 
         public void OpenRecordings(string select)
         {
