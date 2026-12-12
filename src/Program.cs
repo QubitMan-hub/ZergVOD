@@ -1,0 +1,342 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Media;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("GankCam")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+
+namespace GankCam
+{
+    static class Program
+    {
+        public static string ConfigPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.json"); } }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            Log.FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.log");
+            bool firstRun = !File.Exists(ConfigPath);
+            var cfg = Config.Load(ConfigPath);
+
+            if (args.Length >= 2 && args[0] == "--analyze")
+            {
+                Ff.Locate(cfg);
+                return Analyzer.Run(cfg, args[1]) != null ? 0 : 1;
+            }
+            if (args.Length >= 1 && args[0] == "--test") return SelfTest.Run(cfg, args);
+
+            bool created;
+            using (var mutex = new Mutex(true, "GankCam.SingleInstance", out created))
+            {
+                if (!created) { MessageBox.Show("GankCam is already running (see the tray).", "GankCam"); return 0; }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new TrayApp(cfg, firstRun));
+            }
+            return 0;
+        }
+    }
+
+    class HotkeyWindow : NativeWindow, IDisposable
+    {
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+        public Action<int> Pressed = delegate { };
+        int count;
+
+        public HotkeyWindow() { CreateHandle(new CreateParams()); }
+
+        public static bool Parse(string s, out int mods, out int vk)
+        {
+            mods = 0; vk = 0;
+            if (string.IsNullOrEmpty(s) || s == "None") return false;
+            foreach (var raw in s.Split('+'))
+            {
+                string p = raw.Trim().ToLowerInvariant();
+                if (p == "ctrl" || p == "control") mods |= 2;
+                else if (p == "alt") mods |= 1;
+                else if (p == "shift") mods |= 4;
+                else if (p == "win") mods |= 8;
+                else { try { vk = (int)(Keys)Enum.Parse(typeof(Keys), raw.Trim(), true); } catch { return false; } }
+            }
+            return vk != 0;
+        }
+
+        public bool Register(int id, string combo)
+        {
+            int m, vk;
+            if (!Parse(combo, out m, out vk)) return false;
+            count = Math.Max(count, id);
+            return RegisterHotKey(Handle, id, m | 0x4000 /*MOD_NOREPEAT*/, vk);
+        }
+
+        public void UnregisterAll() { for (int i = 1; i <= count; i++) UnregisterHotKey(Handle, i); }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312) Pressed(m.WParam.ToInt32());
+            base.WndProc(ref m);
+        }
+
+        public void Dispose() { UnregisterAll(); DestroyHandle(); }
+    }
+
+    class TrayApp : ApplicationContext
+    {
+        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+
+        readonly Config cfg;
+        readonly Recorder rec;
+        readonly NotifyIcon tray;
+        readonly HotkeyWindow keys;
+        readonly System.Windows.Forms.Timer timer;
+        readonly SynchronizationContext ui;
+        ToolStripMenuItem miStatus, miClip, miSession, miMarker, miArm;
+        bool manualArm, busy, gameSeen;
+        int lastIconState = -1, retryAt, nextPoll;
+
+        public TrayApp(Config cfg, bool firstRun)
+        {
+            this.cfg = cfg;
+            ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            rec = new Recorder(cfg);
+            rec.Notify = (msg, err) => ui.Post(_ => Toast(msg, err), null);
+            Ff.Locate(cfg);
+
+            var menu = new ContextMenuStrip();
+            miStatus = new ToolStripMenuItem("GankCam") { Enabled = false };
+            miClip = new ToolStripMenuItem("Save clip", null, (s, e) => SaveClip());
+            miSession = new ToolStripMenuItem("Start session recording", null, (s, e) => ToggleSession());
+            miMarker = new ToolStripMenuItem("Add marker", null, (s, e) => Marker());
+            miArm = new ToolStripMenuItem("Start buffer now", null, (s, e) => ToggleArm());
+            menu.Items.AddRange(new ToolStripItem[] {
+                miStatus, new ToolStripSeparator(), miClip, miSession, miMarker, new ToolStripSeparator(), miArm,
+                new ToolStripMenuItem("Review last session", null, (s, e) => ReviewLast()),
+                new ToolStripMenuItem("Open recordings", null, (s, e) => OpenFolder()),
+                new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings()),
+                new ToolStripSeparator(),
+                new ToolStripMenuItem("Exit", null, (s, e) => Quit()) });
+            menu.Opening += (s, e) => RefreshMenu();
+
+            tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true, Text = "GankCam" };
+            tray.DoubleClick += (s, e) => OpenFolder();
+            SetIcon(0);
+
+            keys = new HotkeyWindow();
+            keys.Pressed = id => { if (id == 1) SaveClip(); else if (id == 2) ToggleSession(); else if (id == 3) Marker(); };
+            RegisterKeys();
+
+            timer = new System.Windows.Forms.Timer { Interval = 2000 };
+            timer.Tick += (s, e) => Tick();
+            timer.Start();
+
+            if (firstRun || Ff.Ffmpeg == null) ShowSettings();
+            else Toast("Running in the tray. It starts recording when Albion opens.\n" + cfg.HotkeySaveClip + " saves the last " + cfg.BufferSeconds + " s.", false);
+        }
+
+        void RegisterKeys()
+        {
+            keys.UnregisterAll();
+            var bad = new System.Collections.Generic.List<string>();
+            if (!keys.Register(1, cfg.HotkeySaveClip)) bad.Add(cfg.HotkeySaveClip);
+            if (!keys.Register(2, cfg.HotkeyToggleSession)) bad.Add(cfg.HotkeyToggleSession);
+            if (!keys.Register(3, cfg.HotkeyMarker)) bad.Add(cfg.HotkeyMarker);
+            bad.RemoveAll(b => string.IsNullOrEmpty(b) || b == "None");
+            if (bad.Count > 0) Toast("Hotkey unavailable (used by another app?): " + string.Join(", ", bad.ToArray()), true);
+        }
+
+        void Toast(string msg, bool error)
+        {
+            tray.BalloonTipTitle = "GankCam";
+            tray.BalloonTipText = msg;
+            tray.BalloonTipIcon = error ? ToolTipIcon.Warning : ToolTipIcon.None;
+            tray.ShowBalloonTip(3000);
+        }
+
+        void SetIcon(int state) // 0 idle, 1 buffering, 2 session
+        {
+            if (state == lastIconState) return;
+            lastIconState = state;
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var ring = new Pen(Color.FromArgb(230, 230, 230), 3)) g.DrawEllipse(ring, 3, 3, 26, 26);
+                Color c = state == 2 ? Color.FromArgb(235, 60, 60) : state == 1 ? Color.FromArgb(70, 200, 110) : Color.FromArgb(120, 120, 120);
+                using (var br = new SolidBrush(c)) g.FillEllipse(br, 9, 9, 14, 14);
+                IntPtr h = bmp.GetHicon();
+                var old = tray.Icon;
+                tray.Icon = (Icon)Icon.FromHandle(h).Clone();
+                DestroyIcon(h);
+                if (old != null) old.Dispose();
+            }
+            tray.Text = state == 2 ? "GankCam - recording session" : state == 1 ? "GankCam - buffer on" : "GankCam - waiting for Albion";
+        }
+
+        void RefreshMenu()
+        {
+            miStatus.Text = rec.Armed
+                ? (rec.InSession ? "Recording session" : "Buffering last " + cfg.BufferSeconds + " s") + " (" + rec.EncoderName + ")"
+                : Ff.Ffmpeg == null ? "FFmpeg missing - open Settings" : "Waiting for Albion";
+            miClip.Text = "Save clip\t" + cfg.HotkeySaveClip;
+            miSession.Text = (rec.InSession ? "Stop session recording" : "Start session recording") + "\t" + cfg.HotkeyToggleSession;
+            miMarker.Text = "Add marker\t" + cfg.HotkeyMarker;
+            miClip.Enabled = miMarker.Enabled = rec.Armed;
+            miArm.Text = rec.Armed ? "Stop buffer" : "Start buffer now";
+        }
+
+        void Background(Action a)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { a(); } catch (Exception e) { Log.Info("error: " + e); ui.Post(x => Toast(e.Message, true), null); }
+            });
+        }
+
+        void Tick()
+        {
+            if (busy) return;
+            bool running = ProcessScan.FindRoot(cfg.GameExe) != 0;
+            if (!rec.Tick() && (running || manualArm))
+            {
+                retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
+            }
+            if (cfg.AutoArm && Ff.Ffmpeg != null)
+            {
+                if (running && !rec.Armed && Environment.TickCount - retryAt >= 0) { gameSeen = true; Arm(); }
+                else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); }
+            }
+            if (rec.Armed && !string.IsNullOrEmpty(cfg.PlayerName) && Environment.TickCount - nextPoll >= 0)
+            {
+                nextPoll = Environment.TickCount + 4 * 60000;
+                Background(() => Albion.Poll(cfg));
+            }
+            SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
+        }
+
+        void Arm()
+        {
+            busy = true;
+            Background(() =>
+            {
+                try
+                {
+                    if (!rec.Arm()) { retryAt = Environment.TickCount + 30000; ui.Post(_ => Toast(rec.LastError, true), null); }
+                    else Log.Info("armed");
+                }
+                finally { busy = false; }
+            });
+        }
+
+        void Disarm()
+        {
+            busy = true;
+            Background(() => { try { rec.Disarm(); } finally { busy = false; } });
+        }
+
+        void ToggleArm()
+        {
+            if (rec.Armed) { manualArm = false; Disarm(); }
+            else { manualArm = true; Arm(); }
+        }
+
+        void SaveClip()
+        {
+            if (!rec.Armed) { Toast("Buffer isn't running yet.", true); return; }
+            Background(() =>
+            {
+                string p = rec.SaveClip(cfg.BufferSeconds);
+                if (p != null && cfg.ClipSound) SystemSounds.Asterisk.Play();
+                ui.Post(_ => Toast(p != null ? "Clip saved: " + Path.GetFileName(p) : rec.LastError, p == null), null);
+            });
+        }
+
+        void ToggleSession()
+        {
+            if (rec.InSession)
+            {
+                Background(() => rec.StopSession());
+                Toast("Session stopped - saving...", false);
+            }
+            else
+            {
+                if (!rec.Armed) { manualArm = true; busy = true; Background(() => { try { if (rec.Arm()) rec.StartSession(); } finally { busy = false; } }); }
+                else rec.StartSession();
+                if (cfg.ClipSound) SystemSounds.Beep.Play();
+                Toast("Session recording started", false);
+            }
+        }
+
+        void Marker()
+        {
+            if (!rec.Armed) return;
+            rec.AddMarker();
+            if (cfg.ClipSound) SystemSounds.Exclamation.Play();
+        }
+
+        void ReviewLast()
+        {
+            string dir = Path.Combine(cfg.ResolvedOutputDir, "Sessions");
+            var side = Directory.Exists(dir) ? new DirectoryInfo(dir).GetFiles("*.session.json").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault() : null;
+            if (side == null) { Toast("No sessions yet. Record one with " + cfg.HotkeyToggleSession + ".", true); return; }
+            if (string.IsNullOrEmpty(cfg.PlayerName)) { Toast("Set your character name in Settings first.", true); ShowSettings(); return; }
+            Toast("Building review...", false);
+            Background(() =>
+            {
+                string html = Analyzer.Run(cfg, side.FullName);
+                if (html != null) Process.Start(html);
+                else ui.Post(_ => Toast("Review failed - see GankCam.log", true), null);
+            });
+        }
+
+        void OpenFolder()
+        {
+            Directory.CreateDirectory(cfg.ResolvedOutputDir);
+            Process.Start("explorer.exe", "\"" + cfg.ResolvedOutputDir + "\"");
+        }
+
+        SettingsForm open;
+        void ShowSettings()
+        {
+            if (open != null) { open.Activate(); return; }
+            keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
+            open = new SettingsForm(cfg);
+            open.FormClosed += (s, e) =>
+            {
+                bool saved = open.DialogResult == DialogResult.OK;
+                bool restart = open.NeedsRestart;
+                open = null;
+                if (!saved) { RegisterKeys(); return; }
+                cfg.Save(Program.ConfigPath);
+                RegisterKeys();
+                Ff.Locate(cfg);
+                if (restart) rec.ResetEncoder();
+                if (restart && rec.Armed && !rec.InSession)
+                {
+                    busy = true;
+                    Background(() => { try { rec.Disarm(); rec.Arm(); } finally { busy = false; } });
+                }
+                Toast("Settings saved", false);
+            };
+            open.Show();
+        }
+
+        void Quit()
+        {
+            timer.Stop();
+            tray.Visible = false;
+            if (rec.InSession) rec.StopSession();
+            rec.Disarm();
+            keys.Dispose();
+            for (int i = 0; i < 1200 && rec.PendingBuilds > 0; i++) Thread.Sleep(250); // let a session finish saving
+            ExitThread();
+        }
+    }
+}
