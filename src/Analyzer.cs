@@ -1,4 +1,4 @@
-﻿// VOD review: killboard events -> chapters, per-fight breakdown, highlight clips, HTML + Markdown report.
+// VOD review: killboard events -> chapters, per-fight breakdown, highlight clips, HTML + Markdown report.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -25,17 +25,7 @@ namespace GankCam
 
         static readonly Dictionary<string, string> idCache = new Dictionary<string, string>();
 
-        public static object Get(Config cfg, string path)
-        {
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-            var req = (HttpWebRequest)WebRequest.Create(Host(cfg.Server) + "/api/gameinfo/" + path);
-            req.UserAgent = "GankCam";
-            req.Timeout = 60000; req.ReadWriteTimeout = 60000;
-            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            using (var resp = req.GetResponse())
-            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return Json.Parse(sr.ReadToEnd());
-        }
+        public static object Get(Config cfg, string path) { return Http.GetJson(cfg, Host(cfg.Server) + "/api/gameinfo/" + path); }
 
         public static string PlayerId(Config cfg)
         {
@@ -155,6 +145,7 @@ namespace GankCam
 
     static class Analyzer
     {
+        [ThreadStatic] static string silverLine;
         static string Esc(string s) { return System.Net.WebUtility.HtmlEncode(s ?? ""); }
         static string Clock(double t) { var ts = TimeSpan.FromSeconds(Math.Max(0, t)); return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"mm\:ss"); }
         static string N(double v) { return v.ToString("#,0", CultureInfo.InvariantCulture); }
@@ -197,6 +188,19 @@ namespace GankCam
                 }
             fights.Sort((a, b) => a.T.CompareTo(b.T));
             foreach (var f in fights) Describe(f, myId, fights);
+            silverLine = null;
+            if (cfg.FeatSilver && fights.Count > 0)
+            {
+                double lost = 0, destroyed = 0;
+                foreach (var f in fights)
+                {
+                    double v = Prices.GearValue(cfg, Json.Get(f.Ev, "Victim"));
+                    if (v <= 0) continue;
+                    f.Notes.Insert(0, (f.IsKill ? "Gear destroyed: " : "Gear lost: ") + Silver.Short(v) + " silver (market estimate)");
+                    if (f.IsKill) destroyed += v; else lost += v;
+                }
+                if (lost + destroyed > 0) silverLine = "Silver: lost " + Silver.Short(lost) + ", destroyed " + Silver.Short(destroyed) + " (net " + (destroyed >= lost ? "+" : "") + Silver.Short(destroyed - lost) + "). Prices from the Albion Data Project.";
+            }
 
             var markers = new List<KeyValuePair<double, string>>();
             var mk = Json.Get(side, "markers") as IEnumerable;
@@ -367,6 +371,7 @@ namespace GankCam
                 }
             }
             if (nem.Count > 0) { var top = nem.OrderByDescending(k => k.Value).First(); if (top.Value > 1) s.Nemesis = top.Key + " (involved in " + top.Value + " of your deaths)"; }
+            if (silverLine != null) s.Takeaways.Add(silverLine);
             if (Albion.LastError != null) s.Takeaways.Add(Albion.LastError + " - fights may be missing; use Review last session again later.");
             if (s.Kills + s.Deaths == 0) s.Takeaways.Add("No killboard events in this session's time window (the killboard can lag a few minutes - re-run Analyze later).");
             if (ganks > 0) s.Takeaways.Add(ganks + " of " + s.Deaths + " deaths were to 3+ players: scouting / pathing is the biggest lever.");

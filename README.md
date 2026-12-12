@@ -2,8 +2,8 @@
 
 A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts buffering when Albion opens, and saves the last 2 minutes when you press a key. It can also record whole sessions and turn them into a VOD review: every kill and death from the killboard becomes a chapter, a highlight clip and a short coach-style breakdown.
 
-- **Light.** One small exe (under 100 KB) that drives `ffmpeg.exe`. The game is captured on the GPU with no CPU copy, and the clip buffer lives on disk, not in RAM. See [Measured cost](#measured-cost).
-- **Safe with BattlEye.** Capture uses Windows Graphics Capture (`gfxcapture`), the same API as the Snipping Tool. Nothing is injected into the game.
+- **Light.** One small exe (about 280 KB) that drives `ffmpeg.exe`. The game is captured on the GPU with no CPU copy, and the clip buffer lives on disk, not in RAM. See [Measured cost](#measured-cost).
+- **Plays by Albion's rules.** Capture uses Windows Graphics Capture (`gfxcapture`), the same API as the Snipping Tool. Nothing is injected into the game, nothing is read from it, and nothing happens live. See [Fair play](#fair-play).
 - **Separate audio tracks** in every clip, so you can mute comms or boost the game when editing:
 
   | Track | Contents |
@@ -32,7 +32,9 @@ A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts 
    ```
 
    The exe is created at `bin\GankCam.exe`. Put it in any folder you like, such as `C:\Games\GankCam\`.
-3. **Run it.** The settings window opens the first time. Enter your **character name** and **server** (only needed for VOD reviews), check the hotkeys, then click **Save**. That's it. The window follows your Windows light/dark theme and accent colour.
+3. **Run it.** The first time, it asks three things: your **character name**, your **server** and how much disk it may use (a suggestion is filled in). Click **Save** and that's it. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
+
+Windows may say **"Windows protected your PC"** the first time. That's SmartScreen: it warns about any exe that isn't code-signed and hasn't been downloaded by many people yet. Signing costs money every year, which a free hobby tool doesn't have. Click **More info**, then **Run anyway**. If you'd rather check first, compare `Get-FileHash GankCam.exe` with the SHA-256 on the [release page](https://github.com/QubitMan-hub/GankCam/releases), or build it yourself from this source.
 
 Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app audio capture).
 
@@ -55,9 +57,10 @@ All your clips and sessions in one place, newest first, grouped by day. Pick one
 - **Audio tracks:** switch between Mix, Albion, Discord, TeamSpeak and Mic while watching. The first switch copies that track out once (about a second, no re-encode), and the copy is cached.
 - **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
 - **Markers** from Alt+F8 are listed and clickable.
-- **Show in folder** and **Delete**. Delete moves the video, its review and its drawings to the Recycle Bin.
+- **Show in folder**, **Keep** and **Delete**. Keep (the star) protects a video from automatic clean-up. Delete moves the video, its review and its drawings to the Recycle Bin.
+- **Storage meter** at the top: how much GankCam uses against its limit.
 
-The window opens in Microsoft Edge's app mode, which ships with Windows, so GankCam itself stays a 100 KB exe with no browser engine bundled. It is served by a tiny server inside GankCam that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
+The window opens in Microsoft Edge's app mode, which ships with Windows, so GankCam itself stays a small exe with no browser engine bundled. It is served by a tiny server inside GankCam that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
 
 ### Sharing to Discord
 
@@ -101,7 +104,23 @@ The review is written to `Sessions\<session>_review\` and contains:
 - `review.md`: the same review in Markdown, ready to paste into Discord
 - chapters for every kill, death and marker, written into the session MP4 itself
 
-The killboard API only returns a player's last 10 kills and 10 deaths. While GankCam is recording it polls every 4 minutes and remembers each event, so long sessions are still fully covered.
+The killboard API only returns a player's last 10 kills and 10 deaths. While GankCam is recording it checks every 4 minutes (every minute if automatic clips, stats or the webhook are on) and remembers each event, so long sessions are still fully covered. Session review can be turned off in Settings.
+
+## Albion features
+
+All optional, all in **Settings > Albion features**. Session review and the drawing tools are on by default; everything else is off until you turn it on, and a feature that's off costs nothing (no polling, no extra files, no extra CPU). They only use Albion's public data, after the fact. See [Fair play](#fair-play).
+
+| Feature | What it does | Cost when on |
+|---|---|---|
+| **Session review** (on) | Kills and deaths become chapters, clips and a breakdown (above) | One killboard check every 4 min while recording |
+| **Drawing tools** (on) | Draw calls, zones and roles on the video (above) | Nothing until you press Draw |
+| **Automatic kill and death clips** | Saves a clip of every kill and death, 25 s before to 8 s after, without pressing anything | Killboard check every minute while Albion runs; the clip buffer grows to 10 minutes (about 0.75 GB in `%TEMP%`) so a clip is still there when the killboard catches up |
+| **Silver cost** | Prices the gear in each fight with [Albion Data Project](https://www.albion-online-data.com/) market prices: "Gear lost: 933k silver", plus a session total | A handful of price lookups per review, cached for 6 hours |
+| **Weak-spot stats** | Keeps your fights across sessions and shows what keeps killing you: by enemy weapon, by your build, by fight size, repeat killers. **Stats** in Recordings | A small `stats.json` |
+| **ZvZ battles** | Links official battle reports to the session: guild kills and guildmate deaths, listed under the video | A few lookups after each session |
+| **Comms timing** | Shows when Discord, TeamSpeak and you were talking, as a strip under the video next to the fights. Voice levels only: no words, nothing is transcribed or sent anywhere | Under 0.1% CPU |
+| **Activity presets** | Pick Hellgate, Corrupted, Mists or Arena from the tray menu: sets the clip length, and Hellgates, Corrupted and Arenas start and stop a session by themselves | Nothing |
+| **Discord webhook** | Posts a kill or death card with the clip (shrunk to 10 MB) to a channel you choose | One post per event |
 
 ### Comms transcripts (optional, offline)
 
@@ -117,36 +136,78 @@ whisper-cli -m ggml-base.en.bin -f discord.wav -osrt -of Albion_2026-12-12_20-07
 
 Use `0:a:2` for Discord, `0:a:3` for TeamSpeak or `0:a:4` for your mic. Save the `.srt` next to the session MP4 with the same name, then press **Rebuild review** under that session in Recordings. The review will show what was said in the 20 seconds before each fight.
 
+## Fair play
+
+GankCam is built to break none of Albion's rules. Sandbox Interactive's position on third-party tools, as quoted by the [Albion Online Data Project](https://www.albion-online-data.com/) from their developers (MadDave, 2017) and community team (SirisLi, 2025), is: "As long as you just look and analyze we are ok with it." Anything that modifies, manipulates or interferes is not. GankCam stays well inside that. It **never**:
+
+- reads or changes the game's memory or files (not even `Player.log`)
+- sniffs or touches network traffic
+- injects anything into the game or draws an overlay on it
+- sends keys or clicks, or automates anything in the game
+- gives you a live advantage: there are no in-game alerts, and everything it works out (fights, prices, stats) is shown only in Recordings, after the fact
+
+What it does use: the window picture through Windows Graphics Capture (the Snipping Tool's API), per-app audio through Windows, the official public killboard API at `gameinfo.albiononline.com`, and Albion Data Project prices. Requests are slow (one a second at most), cached, and carry an honest User-Agent naming GankCam and this repo, with nothing about you in it.
+
+**Left out on purpose:** reading the zone name or the death screen from the video with OCR. The killboard already gives the same facts without GankCam looking at the game picture by itself, and it couldn't be tested properly without real footage.
+
+## Storage
+
+GankCam cleans up after itself, the way Medal and Steam do:
+
+- **A storage limit** (Settings > Storage). The default is 10% of the drive's free space, and at least 20 GB. When it's full, the oldest sessions go first, then old shared files, then old clips.
+- **Sessions are removed after 14 days** (or 7, 30, 90 or never).
+- **Kept videos** (the star in Recordings) are never removed automatically.
+- Everything removed goes to the **Recycle Bin**, never straight to deletion.
+- **Low disk:** a session stops on its own, with a notification, if the drive gets below 5 GB free, and won't start below it.
+- **No double space:** finishing a session doesn't need twice its size free. Each 10 s part is deleted as soon as it's in the final MP4.
+- **Crash-safe:** if GankCam or the PC crashes mid-session, the parts are still on disk and the session is rebuilt the next time GankCam starts.
+- **Shrink old sessions** (Advanced, off by default): re-encodes sessions older than a week to HEVC while the PC is idle and plugged in. The original goes to the Recycle Bin only after the new file checks out.
+
+## Quality and file sizes
+
+Recordings use constant quality: the encoder spends bits where the picture needs them, so a quiet scene costs less than a big fight. **Format** in Settings picks the codec. **Automatic** uses AV1 when the graphics card can record it (NVIDIA RTX 40 and newer, AMD RX 7000 and newer, Intel Arc), otherwise H.264, because both play everywhere. HEVC is an option for smaller files, but Windows needs the paid HEVC Video Extensions to play it, so it's not the default.
+
+Measured with VMAF (Netflix's quality score: 95 and up looks the same as the original to most people) on a 20 s, 60 fps, 1568×848 game-like test clip with a panning, detailed background, moving objects and a HUD, encoded with the same Quick Sync settings GankCam uses:
+
+| Format, quality | Bitrate | Video per hour | VMAF |
+|---|---|---|---|
+| H.264, High (GankCam default here) | 10.1 Mbps | 4.2 GB | 95.4 |
+| H.264, one step lower | 7.8 Mbps | 3.3 GB | 94.8 |
+| HEVC, High | 5.9 Mbps | 2.5 GB | 95.9 |
+| HEVC, one step lower | 4.2 Mbps | 1.8 GB | 95.0 |
+
+AV1 couldn't be measured: the test laptop's Iris Xe can't encode it. Audio adds about 0.24 GB per hour: the mix at 160 kbps stereo, Albion at 128 kbps, and Discord, TeamSpeak and mic at 80 kbps mono each. Real Albion footage, mostly a slowly moving camera over the map, should come out smaller than this test clip. At the H.264 High numbers, the default 20 GB limit holds about 4.5 hours of sessions; in HEVC about 7.5.
+
+How this compares with other recorders: Steam's game recording uses H.264 or HEVC and caps H.264 at 1920×1200 ([Steam FAQ](https://help.steampowered.com/faqs/view/23B7-49AD-4A28-9590)). AMD's Adrenalin records AV1, HEVC or H.264, with an instant replay buffer of up to 20 minutes ([AMD](https://www.amd.com/en/resources/support-articles/faqs/dh-023.html)). Medal keeps clips under a storage limit and removes the oldest first ([Medal: managing storage](https://support.medal.tv/support/solutions/articles/48001275457-managing-pc-storage-in-medal), [quality guide](https://support.medal.tv/support/solutions/articles/48001159618-video-quality-settings-guide)). GankCam does the same things, sized for Albion.
+
 ## Measured cost
 
-Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 1568×848 window animating at about 60 fps with all 5 audio tracks, using Quick Sync in zero-copy mode at the High preset. CPU percentages are of the whole CPU (8 threads).
+Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 1568×848 window animating at about 60 fps with all 5 audio tracks, using Quick Sync in zero-copy mode at the High preset. CPU percentages are of the whole CPU (8 threads). Each figure is a 60 s run; the laptop had other apps open, so the numbers vary by about ±0.3%.
 
 | State | GankCam.exe | ffmpeg.exe |
 |---|---|---|
 | Waiting for Albion (idle) | 0.3% CPU, 46 MB | not running |
-| Buffering / recording | 1.5% CPU, 48 MB | 5.6% CPU, 183 MB avg (188 MB peak) |
-| Saving a 2-minute clip | | 1–3 s of stream copy, no re-encode |
+| Recording, default settings | 1.2–1.5% CPU, 42 MB | 6.2–6.7% CPU, ~190 MB |
+| Recording, every feature on | 1.2% CPU, 42 MB | 6.4% CPU, ~191 MB |
+| Saving a 2-minute clip | | under 1 s of stream copy, no re-encode |
 | Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
 
-For comparison, the first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. Switching the AAC encoder to `-aac_coder fast` saved another ~3% CPU at the same bitrate. Disk use for the 2-minute ring is a few hundred MB at most, stored in `%TEMP%\GankCam-buffer`.
+The previous version, measured the same way on the same day, used 6.2–6.5% CPU and 202–211 MB for ffmpeg, so the new features cost nothing measurable. The first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. The clip buffer is stored in `%TEMP%\GankCam-buffer` and is a few hundred MB at most (about 0.75 GB with automatic clips on).
 
 ## Settings
 
-Everything is set in the app: right-click the tray icon and choose **Settings**. There are no files to edit.
+Everything is set in the app: right-click the tray icon and choose **Settings**. There are no files to edit. Rarely needed options are under **Advanced** on each page.
 
-| Setting | Options |
+| Page | Settings |
 |---|---|
-| Quality | Balanced (smaller files), **High**, Ultra (large files) |
-| Frame rate | 30 or **60 fps** |
-| Encoder | **Automatic**, NVIDIA NVENC, Intel Quick Sync, AMD AMF, Windows Media Foundation, or CPU (x264) |
-| Clip length | 30 s to 5 minutes (**2 minutes**) |
-| Include mic in the mix | Whether track 1 contains your mic |
-| Hotkeys | Save clip, start or stop session, add marker; plus a sound on clip and marker |
-| Session review | Character name and server (Americas, Europe, Asia) |
-| General | Where recordings are saved; start with Windows |
-| FFmpeg | Shows whether it was found, with **Install FFmpeg** and **Locate...** if it wasn't |
+| Recording | Quality (Balanced, **High**, Ultra), frame rate (30 or **60 fps**), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264) |
+| Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
+| Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
+| Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |
 
-The exe folder holds nothing but `GankCam.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\GankCam`, and the log, encoder cache, thumbnails and the Recordings window's browser profile in `%LOCALAPPDATA%\GankCam`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
+The bottom of the window shows whether FFmpeg was found, with **Install FFmpeg** and **Locate...** if it wasn't.
+
+The exe folder holds nothing but `GankCam.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\GankCam`, and the log, encoder cache, price cache, stats, thumbnails and the Recordings window's browser profile in `%LOCALAPPDATA%\GankCam`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
 ### Starting it from another script
 
 GankCam can be started by anything that launches an exe. A Rainmeter or PowerShell "gaming mode" script can start it with `Start-Process 'C:\path\to\GankCam.exe'`, and only one copy ever runs. **Start GankCam with Windows** in Settings does the same at sign-in.
@@ -158,13 +219,16 @@ Albion window --gfxcapture (WGC, GPU)--> h264_qsv / nvenc / amf --+
 WASAPI system loopback + mic ------------------------------------+-> ffmpeg -> 10 s MPEG-TS segments (ring)
 WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
           (48 kHz s16 PCM over 5 named pipes, paced by a clock)         |
-                                                                        +-> clip:    concat last N s, -c copy -> MP4
-                                                                        +-> session: keep segments,  -c copy -> MP4 + chapters
+                                                                        +-> clip:    join last N s, -c copy -> MP4
+                                                                        +-> session: keep segments, -c copy -> MP4 + chapters
 ```
 
 - **Per-app audio** uses `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` and the whole process tree included. FFmpeg can't do this itself, so GankCam captures it and streams PCM to ffmpeg through named pipes. A clock-driven pump inserts silence while an app is quiet or closed, so all five tracks stay aligned with the video. When Discord or TeamSpeak restarts, the track reconnects on its own.
-- **The clip buffer** is ffmpeg's `segment` muxer with `-segment_wrap`, writing MPEG-TS that can be read while it's being written, plus a CSV index. Saving a clip copies the last few segments and joins them with the concat demuxer. Nothing is re-encoded.
-- **Session recording** copies each finished segment out of the ring and joins them at the end. There's no second encode.
+- **The clip buffer** is ffmpeg's `segment` muxer with `-segment_wrap`, writing MPEG-TS that can be read while it's being written, plus a CSV index. Segments keep one running clock, so saving a clip just joins the last few files byte for byte and copies them into an MP4. Nothing is re-encoded.
+- **Session recording** moves each finished segment out of the ring into a parts folder. When the session ends, the parts are streamed into one fragmented MP4 (readable even if it's cut off) and each part is deleted once it's in. There's no second encode.
+- **Marker times** come from ffmpeg's own clock (its first frame), not from when GankCam started it, so chapters land on the right frame.
+- **When the game window changes size**, the recorder restarts on the new size (never during a session). When it's minimized, audio is held in memory for up to 90 s so the tracks stay in step with the video when it comes back.
+- **Exclusive fullscreen** can hand Windows a black picture. GankCam checks for that and tells you to use Fullscreen Window or Windowed.
 - ffmpeg runs inside a Windows job object, so it never outlives GankCam.
 
 ## Building and testing
@@ -177,6 +241,8 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 bin\GankCam.exe --test 60 "(?i)SomeWindow.exe" SomeWindow.exe
 ```
 
-The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\GankCam\test.txt`, and logs to `%LOCALAPPDATA%\GankCam\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`. `--settings` opens the settings window on launch.
+The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\GankCam\test.txt`, and logs to `%LOCALAPPDATA%\GankCam\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`. `--settings [page]` opens the settings window on launch (0 Recording, 1 Hotkeys, 2 Albion features, 3 Storage).
+
+**Releases** are built by GitHub Actions ([release.yml](.github/workflows/release.yml)) on a clean Windows machine whenever a `v*` tag is pushed, and published with the exe's SHA-256.
 
 The source is C# 5 for .NET Framework 4.x, compiled by the `csc.exe` that ships with Windows: no SDK, no NuGet, no runtime to install.

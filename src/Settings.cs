@@ -1,8 +1,11 @@
-﻿// The only window GankCam has. Built in code with native controls, themed to match Windows; opens instantly.
+// The only window GankCam has. Built in code with native controls, themed to match Windows; opens instantly.
+// Four pages (Recording, Hotkeys, Albion features, Storage) with an Advanced fold; first run asks only three things.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -12,85 +15,116 @@ namespace GankCam
     class SettingsForm : Form
     {
         readonly Config cfg;
-        readonly TextBox player, outDir, hkClip, hkSession, hkMarker;
-        readonly ComboBox server, quality, fps, clipLen, encoder;
-        readonly Toggle micMix, sound, startup;
-        readonly Label ffStatus;
-        readonly LinkLabel ffInstall, ffLocate;
+        readonly bool welcome;
+        TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
+        ComboBox server, quality, fps, clipLen, encoder, codec, limit, keepDays, minFree;
+        Toggle micMix, sound, startup, shrink;
+        ComboBox whPost;
+        readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
+        Label ffStatus;
+        LinkLabel ffInstall, ffLocate;
         readonly float dpi;
         public bool NeedsRestart;
+        public static int StartPage; // --settings <n>: open on that page (docs and checks)
 
         static readonly string[] Servers = { "americas", "europe", "asia" };
         static readonly int[] Qualities = { 25, 20, 16 };
         static readonly int[] Fpss = { 30, 60 };
         static readonly int[] Lengths = { 30, 60, 120, 180, 300 };
         static readonly string[] Encoders = { "auto", "nvenc", "qsv", "amf", "mf", "x264" };
+        static readonly string[] Codecs = { "auto", "h264", "hevc", "av1" };
+        static readonly int[] KeepDays = { 7, 14, 30, 90, 0 };
+        static readonly int[] MinFree = { 2, 5, 10, 20 };
+        int[] limits;
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
+        // name, label, one-line description
+        static readonly string[][] Features =
+        {
+            new[] { "FeatReview", "Session review", "Kills and deaths become chapters and clips." },
+            new[] { "FeatAutoClips", "Automatic kill and death clips", "Clips every kill and death on your killboard." },
+            new[] { "FeatSilver", "Silver cost", "Gear value per fight from market prices." },
+            new[] { "FeatStats", "Weak-spot stats", "What keeps killing you, across sessions." },
+            new[] { "FeatBattles", "ZvZ battles", "Guild kills and deaths from battle reports." },
+            new[] { "FeatComms", "Comms timing", "Who talked when. Voice levels only, no words." },
+            new[] { "FeatActivities", "Activity presets", "Clip length and auto-session per activity." },
+            new[] { "FeatDraw", "Drawing tools", "Draw calls, zones and roles on the video." },
+            new[] { "FeatWebhook", "Discord webhook", "Posts kill and death cards to a channel." },
+        };
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
 
         int S(int px) { return (int)Math.Round(px * dpi); }
 
-        public SettingsForm(Config cfg, string status)
+        public SettingsForm(Config cfg, string status, bool welcome)
         {
             this.cfg = cfg;
+            this.welcome = welcome;
             using (var g = CreateGraphics()) dpi = g.DpiX / 96f;
-            Text = "GankCam settings";
+            Text = welcome ? "Welcome to GankCam" : "GankCam settings";
             Font = Theme.Body;
             BackColor = Theme.Bg; ForeColor = Theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            int pad = S(24);
+            StartPosition = FormStartPosition.Manual;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            int suggested = Storage.DefaultLimitGB(cfg);
+            limits = new[] { 20, 50, 100, 200, 500, 1000 }.Concat(new[] { suggested, cfg.StorageLimitGB }).Where(x => x > 0).Distinct().OrderBy(x => x).ToArray();
+            int pad = S(24);
 
-            // two-column sheet so it fits a 1080p screen at 125-150% scaling
-            var o = new TableLayoutPanel { ColumnCount = 3, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(pad, S(20)), BackColor = Theme.Bg };
-            o.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            o.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(40)));
-            o.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var o = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(pad, S(20)), BackColor = Theme.Bg };
             Controls.Add(o);
-            var title = new Label { Text = "GankCam", Font = Theme.Title, AutoSize = true, Margin = new Padding(0) };
-            Wide(o, title);
-            Wide(o, new Label { Text = status, ForeColor = Theme.SubText, AutoSize = true, Margin = new Padding(0, S(2), 0, S(4)) });
-            var t = Column(); var r = Column();
-            o.RowCount++;
-            o.Controls.Add(t, 0, o.RowCount - 1);
-            o.Controls.Add(r, 2, o.RowCount - 1);
+            Add(o, new Label { Text = welcome ? "Welcome to GankCam" : "GankCam", Font = Theme.Title, AutoSize = true, Margin = new Padding(0) });
+            Add(o, new Label { Text = welcome ? "Three things and you're set. Everything else is in Settings later." : status, ForeColor = Theme.SubText, AutoSize = true, Margin = new Padding(0, S(2), 0, S(4)) });
 
-            Section(t, "Recording");
-            quality = Combo(t, "Quality", new[] { "Balanced - smaller files", "High", "Ultra - large files" }, Array.IndexOf(Qualities, cfg.Quality), 1);
-            fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 1);
-            encoder = Combo(t, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
-            clipLen = Combo(t, "Clip length", new[] { "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes" }, Array.IndexOf(Lengths, cfg.BufferSeconds), 2);
-            micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
-
-            Section(t, "Session review");
-            Hint(t, "Your kills and deaths come from the Albion killboard.");
-            player = Field(t, "Character name", cfg.PlayerName, "In-game name");
-            server = Combo(t, "Server", new[] { "Americas", "Europe", "Asia" }, Array.IndexOf(Servers, (cfg.Server ?? "").ToLowerInvariant()), 0);
-
-            Section(r, "Hotkeys");
-            Hint(r, "Click a box, then press the keys. Backspace clears.");
-            hkClip = Hotkey(r, "Save clip", cfg.HotkeySaveClip);
-            hkSession = Hotkey(r, "Start or stop session", cfg.HotkeyToggleSession);
-            hkMarker = Hotkey(r, "Add marker", cfg.HotkeyMarker);
-            sound = ToggleRow(r, "Sound on clip and marker", cfg.ClipSound);
-
-            Section(r, "General");
-            outDir = Field(r, "Save recordings to", cfg.ResolvedOutputDir, null);
-            var browse = new LinkLabel { Text = "Change folder...", AutoSize = true, Margin = new Padding(0, S(4), 0, 0) };
-            StyleLink(browse);
-            browse.LinkClicked += (s, e) => { using (var d = new FolderBrowserDialog { SelectedPath = outDir.Text }) if (d.ShowDialog(this) == DialogResult.OK) outDir.Text = d.SelectedPath; };
-            r.RowCount++; r.Controls.Add(browse, 1, r.RowCount - 1);
-            startup = ToggleRow(r, "Start with Windows", IsStartup());
+            if (welcome)
+            {
+                var t = Column();
+                Add(o, t);
+                Section(t, "Your character");
+                Hint(t, "Used to find your kills and deaths on the public killboard.");
+                player = Field(t, "Character name", cfg.PlayerName, "In-game name");
+                server = Combo(t, "Server", new[] { "Americas", "Europe", "Asia" }, Array.IndexOf(Servers, (cfg.Server ?? "").ToLowerInvariant()), 0);
+                Section(t, "Storage");
+                Hint(t, "Oldest recordings go to the Recycle Bin when GankCam passes this. Kept ones stay.");
+                limit = Combo(t, "Use up to", limits.Select(x => x + " GB" + (x == suggested ? " (suggested)" : "")).ToArray(), Array.IndexOf(limits, cfg.StorageLimitGB > 0 ? cfg.StorageLimitGB : suggested), 0);
+            }
+            else
+            {
+                // left: page list, right: the page
+                var body = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(14), 0, 0), BackColor = Theme.Bg };
+                body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(176)));
+                body.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                Add(o, body);
+                var nav = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, S(8), S(20), 0), BackColor = Theme.Bg };
+                body.Controls.Add(nav, 0, 0);
+                var host = new Panel { Margin = new Padding(0), BackColor = Theme.Bg };
+                body.Controls.Add(host, 1, 0);
+                var pages = new Control[] { RecordingPage(), HotkeysPage(), FeaturesPage(), StoragePage() };
+                var names = new[] { "Recording", "Hotkeys", "Albion features", "Storage" };
+                Size max = Size.Empty;
+                foreach (var p in pages) { var sz = p.GetPreferredSize(Size.Empty); max = new Size(Math.Max(max.Width, sz.Width), Math.Max(max.Height, sz.Height)); }
+                max.Height += S(48); // room for an opened Advanced fold
+                host.Size = max;
+                var buttons = new List<NavButton>();
+                for (int i = 0; i < pages.Length; i++)
+                {
+                    var p = pages[i]; p.Location = Point.Empty; p.Visible = i == 0; host.Controls.Add(p);
+                    var b = new NavButton(names[i], dpi) { Selected = i == 0, Margin = new Padding(0, 0, 0, S(2)) };
+                    b.Click += (s, e) =>
+                    {
+                        foreach (var x in buttons) { x.Selected = x == s; x.Invalidate(); }
+                        foreach (var x in pages) x.Visible = x == pages[buttons.IndexOf((NavButton)s)];
+                    };
+                    buttons.Add(b); nav.Controls.Add(b);
+                }
+                if (StartPage > 0 && StartPage < buttons.Count) buttons[StartPage].PerformClick();
+            }
 
             // footer: FFmpeg state on the left, actions on the right
-            var line = new Panel { Height = 1, Dock = DockStyle.Fill, BackColor = Theme.Border, Margin = new Padding(0, S(24), 0, S(14)) };
-            Wide(o, line);
+            Add(o, new Panel { Height = 1, Dock = DockStyle.Fill, BackColor = Theme.Border, Margin = new Padding(0, S(24), 0, S(14)) });
             var foot = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0) };
             foot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); foot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            Wide(o, foot);
+            Add(o, foot);
             var left = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Left };
             ffStatus = new Label { AutoSize = true, ForeColor = Theme.SubText, Margin = new Padding(0, S(7), S(6), 0) };
             ffInstall = new LinkLabel { Text = "Install FFmpeg", AutoSize = true, Margin = new Padding(0, S(7), 0, 0) };
@@ -105,8 +139,8 @@ namespace GankCam
             };
             left.Controls.Add(ffStatus); left.Controls.Add(ffInstall); left.Controls.Add(ffLocate);
             var right = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Right };
-            var ok = new FlatBtn("Save", true) { DialogResult = DialogResult.OK, Margin = new Padding(S(8), 0, 0, 0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
-            var cancel = new FlatBtn("Cancel", false) { DialogResult = DialogResult.Cancel, Margin = new Padding(0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
+            var ok = new FlatBtn(welcome ? "Start" : "Save", true) { DialogResult = DialogResult.OK, Margin = new Padding(S(8), 0, 0, 0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
+            var cancel = new FlatBtn(welcome ? "Later" : "Cancel", false) { DialogResult = DialogResult.Cancel, Margin = new Padding(0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
             ok.Click += (s, e) => Apply();
             right.Controls.Add(ok); right.Controls.Add(cancel);
             foot.Controls.Add(left, 0, 0);
@@ -117,8 +151,243 @@ namespace GankCam
             ClientSize = new Size(size.Width + 2 * pad, size.Height + S(20) + S(18));
         }
 
+        void Add(TableLayoutPanel o, Control c) { o.RowCount++; o.Controls.Add(c, 0, o.RowCount - 1); }
+
+        TableLayoutPanel RecordingPage()
+        {
+            var t = Column();
+            Section(t, "Recording", true);
+            quality = Combo(t, "Quality", new[] { "Balanced - smaller files", "High", "Ultra - large files" }, Array.IndexOf(Qualities, cfg.Quality), 1);
+            fps = Combo(t, "Frame rate", new[] { "30 fps", "60 fps" }, Array.IndexOf(Fpss, cfg.Fps), 1);
+            clipLen = Combo(t, "Clip length", new[] { "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes" }, Array.IndexOf(Lengths, cfg.BufferSeconds), 2);
+            codec = Combo(t, "Format", new[] { "Automatic", "Compatible (H.264)", "Efficient (HEVC)", "Smallest (AV1, newer GPUs)" }, Array.IndexOf(Codecs, (cfg.Codec ?? "auto").ToLowerInvariant()), 0);
+            Hint(t, "Automatic: AV1 if your graphics card records it, else H.264.");
+            micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
+            startup = ToggleRow(t, "Start with Windows", IsStartup());
+
+            var adv = Fold(t);
+            encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
+            HintIn(adv, "HEVC files are about 40% smaller than H.264 at the same quality, but Windows needs the HEVC Video Extensions to play them.");
+            return t;
+        }
+
+        TableLayoutPanel HotkeysPage()
+        {
+            var t = Column();
+            Section(t, "Hotkeys", true);
+            Hint(t, "Click a box, then press the keys. Backspace clears.");
+            hkClip = Hotkey(t, "Save clip", cfg.HotkeySaveClip);
+            hkSession = Hotkey(t, "Start or stop session", cfg.HotkeyToggleSession);
+            hkMarker = Hotkey(t, "Add marker", cfg.HotkeyMarker);
+            sound = ToggleRow(t, "Sound on clip and marker", cfg.ClipSound);
+            return t;
+        }
+
+        Control FeaturesPage()
+        {
+            var page = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0), BackColor = Theme.Bg };
+            var t = Column();
+            page.Controls.Add(t, 0, 0);
+            Section(t, "Albion features", true);
+            Hint(t, "All optional. Public Albion data only; the game is never touched.");
+            player = Field(t, "Character name", cfg.PlayerName, "In-game name");
+            server = Combo(t, "Server", new[] { "Americas", "Europe", "Asia" }, Array.IndexOf(Servers, (cfg.Server ?? "").ToLowerInvariant()), 0);
+            // two columns of feature switches
+            var grid = new TableLayoutPanel { ColumnCount = 5, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(14), 0, 0), BackColor = Theme.Bg };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(270)));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(44)));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(28)));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(270)));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(44)));
+            page.Controls.Add(grid, 0, 1);
+            var pi = typeof(Config);
+            for (int k = 0; k < Features.Length; k++)
+            {
+                var f = Features[k];
+                feats[f[0]] = FeatureCell(grid, (k % 2) * 3, k / 2, f[1], f[2], (bool)pi.GetProperty(f[0]).GetValue(cfg, null));
+            }
+            var w = Column();
+            page.Controls.Add(w, 0, 2);
+            w.Margin = new Padding(0, S(8), 0, 0);
+            webhook = Field(w, "Webhook URL", cfg.WebhookUrl, "https://discord.com/api/webhooks/...");
+            whPost = Combo(w, "Post", new[] { "Kills and deaths", "Kills only", "Deaths only" }, cfg.WebhookKills && cfg.WebhookDeaths ? 0 : cfg.WebhookKills ? 1 : cfg.WebhookDeaths ? 2 : 0, 0);
+            Action sync = () => { bool on = feats["FeatWebhook"].Checked; webhook.Parent.Enabled = whPost.Enabled = on; webhook.Parent.Invalidate(); };
+            feats["FeatWebhook"].CheckedChanged += (s, e) => sync();
+            sync();
+            return page;
+        }
+
+        Toggle FeatureCell(TableLayoutPanel grid, int col, int row, string label, string desc, bool value)
+        {
+            var box = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Margin = new Padding(0, S(6), S(4), S(6)), BackColor = Theme.Bg };
+            var l = new Label { Text = label, AutoSize = true, Margin = new Padding(0) };
+            var d = new Label { Text = desc, AutoSize = true, Font = Theme.Small, ForeColor = Theme.SubText, MaximumSize = new Size(S(266), 0), Margin = new Padding(0, S(1), 0, 0) };
+            box.Controls.Add(l, 0, 0); box.Controls.Add(d, 0, 1);
+            var tg = new Toggle { Checked = value, Size = new Size(S(40), S(20)), Anchor = AnchorStyles.Right | AnchorStyles.Top, AccessibleName = label, AccessibleDescription = desc, Margin = new Padding(0, S(8), 0, 0) };
+            l.Click += (s, e) => tg.Checked = !tg.Checked;
+            while (grid.RowCount <= row) grid.RowCount++;
+            grid.Controls.Add(box, col, row);
+            grid.Controls.Add(tg, col + 1, row);
+            return tg;
+        }
+        TableLayoutPanel StoragePage()
+        {
+            var t = Column();
+            Section(t, "Storage", true);
+            Hint(t, "Removed recordings go to the Recycle Bin. Kept ones (star in Recordings) are never removed.");
+            outDir = Field(t, "Save recordings to", cfg.ResolvedOutputDir, null);
+            var browse = new LinkLabel { Text = "Change folder...", AutoSize = true, Margin = new Padding(0, S(4), 0, 0) };
+            StyleLink(browse);
+            browse.LinkClicked += (s, e) => { using (var d = new FolderBrowserDialog { SelectedPath = outDir.Text }) if (d.ShowDialog(this) == DialogResult.OK) outDir.Text = d.SelectedPath; };
+            t.RowCount++; t.Controls.Add(browse, 1, t.RowCount - 1);
+            int suggested = Storage.DefaultLimitGB(cfg);
+            limit = Combo(t, "Use up to", limits.Select(x => x + " GB" + (x == suggested ? " (suggested)" : "")).ToArray(), Array.IndexOf(limits, cfg.StorageLimitGB > 0 ? cfg.StorageLimitGB : suggested), 0);
+            keepDays = Combo(t, "Delete sessions after", new[] { "7 days", "14 days", "30 days", "90 days", "Never" }, Array.IndexOf(KeepDays, cfg.SessionKeepDays), 1);
+            Hint(t, "Clips are kept until the storage limit needs the space.");
+            var adv = Fold(t);
+            minFree = Combo(adv, "Stop a session below", new[] { "2 GB free", "5 GB free", "10 GB free", "20 GB free" }, Array.IndexOf(MinFree, cfg.MinFreeGB), 1);
+            shrink = ToggleRow(adv, "Shrink old sessions", cfg.ShrinkOldSessions);
+            HintIn(adv, "Re-encodes sessions older than a week to HEVC while the PC is idle and plugged in. The original is replaced only after the copy checks out.");
+            return t;
+        }
+
+        /// "Advanced" link that shows or hides the rows added to the returned panel.
+        TableLayoutPanel Fold(TableLayoutPanel t)
+        {
+            var link = new LinkLabel { Text = "Advanced ▸", AutoSize = true, Margin = new Padding(0, S(18), 0, S(4)) };
+            StyleLink(link);
+            Span(t, link);
+            var inner = Column();
+            inner.Visible = false;
+            Span(t, inner);
+            link.LinkClicked += (s, e) => { inner.Visible = !inner.Visible; link.Text = "Advanced " + (inner.Visible ? "▾" : "▸"); };
+            return inner;
+        }
+
+        Toggle FeatureRow(TableLayoutPanel t, string label, string desc, bool value)
+        {
+            var box = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Margin = new Padding(0, S(6), S(12), S(4)), BackColor = Theme.Bg };
+            var l = new Label { Text = label, AutoSize = true, Margin = new Padding(0) };
+            var d = new Label { Text = desc, AutoSize = true, Font = Theme.Small, ForeColor = Theme.SubText, MaximumSize = new Size(S(330), 0), Margin = new Padding(0, S(1), 0, 0) };
+            box.Controls.Add(l, 0, 0); box.Controls.Add(d, 0, 1);
+            var tg = new Toggle { Checked = value, Size = new Size(S(40), S(20)), Anchor = AnchorStyles.Right | AnchorStyles.Top, AccessibleName = label, AccessibleDescription = desc, Margin = new Padding(0, S(8), 0, S(4)) };
+            l.Click += (s, e) => tg.Checked = !tg.Checked;
+            t.RowCount++;
+            t.Controls.Add(box, 0, t.RowCount - 1);
+            t.Controls.Add(tg, 1, t.RowCount - 1);
+            return tg;
+        }
+
+        void HintIn(TableLayoutPanel t, string text)
+        {
+            Span(t, new Label { Text = text, Font = Theme.Small, ForeColor = Theme.SubText, AutoSize = true, MaximumSize = new Size(S(400), 0), Margin = new Padding(0, 0, 0, S(6)) });
+        }
+
+        void Apply()
+        {
+            if (welcome)
+            {
+                cfg.PlayerName = player.Text.Trim();
+                cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
+                cfg.StorageLimitGB = limits[Math.Max(0, limit.SelectedIndex)];
+                cfg.FirstRunDone = true;
+                return;
+            }
+            int q = Qualities[Math.Max(0, quality.SelectedIndex)], f = Fpss[Math.Max(0, fps.SelectedIndex)], len = Lengths[Math.Max(0, clipLen.SelectedIndex)];
+            string enc = Encoders[Math.Max(0, encoder.SelectedIndex)], cod = Codecs[Math.Max(0, codec.SelectedIndex)];
+            bool autoClips = feats["FeatAutoClips"].Checked, comms = feats["FeatComms"].Checked;
+            NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
+                || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms;
+            cfg.Encoder = enc; cfg.Codec = cod;
+            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked;
+            cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
+            cfg.ClipSound = sound.Checked;
+            cfg.PlayerName = player.Text.Trim();
+            cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
+            foreach (var kv in feats) typeof(Config).GetProperty(kv.Key).SetValue(cfg, kv.Value.Checked, null);
+            cfg.WebhookUrl = webhook.Text.Trim(); cfg.WebhookKills = whPost.SelectedIndex != 2; cfg.WebhookDeaths = whPost.SelectedIndex != 1;
+            if (cfg.FeatWebhook && !Webhook.Valid(cfg.WebhookUrl))
+            {
+                cfg.FeatWebhook = false;
+                MessageBox.Show(this, "That doesn't look like a Discord webhook URL, so the webhook stays off.\n\nIn Discord: channel settings > Integrations > Webhooks > Copy Webhook URL.", "GankCam");
+            }
+            cfg.StorageLimitGB = limits[Math.Max(0, limit.SelectedIndex)];
+            cfg.SessionKeepDays = KeepDays[Math.Max(0, keepDays.SelectedIndex)];
+            cfg.MinFreeGB = MinFree[Math.Max(0, minFree.SelectedIndex)];
+            cfg.ShrinkOldSessions = shrink.Checked;
+            string def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "GankCam");
+            cfg.OutputDir = string.Equals(outDir.Text.Trim(), def, StringComparison.OrdinalIgnoreCase) ? "" : outDir.Text.Trim();
+            SetStartup(startup.Checked);
+        }
+
+        static bool IsStartup()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("GankCam") != null;
+        }
+
+        static void SetStartup(bool on)
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+            {
+                if (on) k.SetValue("GankCam", "\"" + Application.ExecutablePath + "\"");
+                else if (k.GetValue("GankCam") != null) k.DeleteValue("GankCam");
+            }
+        }
+
+        /// Settings page tab on the left: accent bar and soft fill when selected.
+        class NavButton : Control
+        {
+            public void PerformClick() { OnClick(EventArgs.Empty); }
+            public bool Selected;
+            readonly float dpi;
+            bool hover;
+            public NavButton(string text, float dpi)
+            {
+                this.dpi = dpi;
+                Text = text; Font = Theme.Body;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+                Size = new Size((int)(160 * dpi), (int)(36 * dpi));
+                Cursor = Cursors.Hand;
+                TabStop = true;
+                AccessibleRole = AccessibleRole.PageTab;
+            }
+            protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+            protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+            protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+            protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Theme.Bg);
+                var r = new Rectangle(0, 0, Width - 1, Height - 1);
+                if (Selected || hover)
+                    using (var b = new SolidBrush(Selected ? Theme.Hover : Theme.Mix(Theme.Bg, Theme.Hover, 0.6)))
+                    using (var path = Round(r, (int)(6 * dpi))) g.FillPath(b, path);
+                if (Selected) using (var a = new SolidBrush(Theme.Accent)) using (var bar = Round(new Rectangle(0, (int)(10 * dpi), (int)(3 * dpi), Height - (int)(20 * dpi)), (int)(2 * dpi))) g.FillPath(a, bar);
+                TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(14 * dpi), 0, Width, Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+                if (Focused && ShowFocusCues) using (var p = new Pen(Theme.Accent)) g.DrawRectangle(p, r);
+            }
+            static System.Drawing.Drawing2D.GraphicsPath Round(Rectangle r, int rad)
+            {
+                var p = new System.Drawing.Drawing2D.GraphicsPath();
+                int d = Math.Max(1, rad * 2);
+                p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                p.CloseFigure();
+                return p;
+            }
+        }
+
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.ApplyFrame(Handle, false); }
         protected override void OnShown(EventArgs e) { base.OnShown(e); Activate(); ActiveControl = null; }
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea; // center in the usable area so the buttons are never under the taskbar
+            Location = new Point(wa.Left + Math.Max(0, (wa.Width - Width) / 2), wa.Top + Math.Max(0, (wa.Height - Height) / 2));
+        }
 
         TableLayoutPanel Column()
         {
@@ -162,36 +431,6 @@ namespace GankCam
             }
         }
 
-        void Apply()
-        {
-            int q = Qualities[Math.Max(0, quality.SelectedIndex)], f = Fpss[Math.Max(0, fps.SelectedIndex)], len = Lengths[Math.Max(0, clipLen.SelectedIndex)];
-            string enc = Encoders[Math.Max(0, encoder.SelectedIndex)];
-            NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant();
-            cfg.Encoder = enc;
-            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked;
-            cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
-            cfg.ClipSound = sound.Checked;
-            cfg.PlayerName = player.Text.Trim();
-            cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
-            string def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "GankCam");
-            cfg.OutputDir = string.Equals(outDir.Text.Trim(), def, StringComparison.OrdinalIgnoreCase) ? "" : outDir.Text.Trim();
-            SetStartup(startup.Checked);
-        }
-
-        static bool IsStartup()
-        {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("GankCam") != null;
-        }
-
-        static void SetStartup(bool on)
-        {
-            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-            {
-                if (on) k.SetValue("GankCam", "\"" + Application.ExecutablePath + "\"");
-                else if (k.GetValue("GankCam") != null) k.DeleteValue("GankCam");
-            }
-        }
-
         // ---------- layout helpers ----------
         static void StyleLink(LinkLabel l)
         {
@@ -206,14 +445,15 @@ namespace GankCam
             t.SetColumnSpan(c, 2);
         }
 
-        void Section(TableLayoutPanel t, string text)
+        void Section(TableLayoutPanel t, string text) { Section(t, text, false); }
+        void Section(TableLayoutPanel t, string text, bool first)
         {
-            Span(t, new Label { Text = text, Font = Theme.Heading, AutoSize = true, Margin = new Padding(0, S(22), 0, S(6)) });
+            Span(t, new Label { Text = text, Font = Theme.Heading, AutoSize = true, Margin = new Padding(0, first ? S(4) : S(22), 0, S(6)) });
         }
 
         void Hint(TableLayoutPanel t, string text)
         {
-            Span(t, new Label { Text = text, Font = Theme.Small, ForeColor = Theme.SubText, AutoSize = true, Margin = new Padding(0, 0, 0, S(6)) });
+            Span(t, new Label { Text = text, Font = Theme.Small, ForeColor = Theme.SubText, AutoSize = true, MaximumSize = new Size(S(400), 0), Margin = new Padding(0, 0, 0, S(6)) });
         }
 
         Label RowLabel(string s) { return new Label { Text = s, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, S(4), S(12), S(4)) }; }

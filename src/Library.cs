@@ -186,6 +186,19 @@ namespace GankCam
 
         static string ReviewDir(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + "_review"); }
         static string DrawFile(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".draw.json"); }
+        static string BattlesFile(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".battles.json"); }
+
+        object storageInfo; DateTime storageAt;
+        object StorageInfo()
+        {
+            if (storageInfo == null || (DateTime.UtcNow - storageAt).TotalSeconds > 30)
+            {
+                storageAt = DateTime.UtcNow;
+                storageInfo = new Dictionary<string, object> { { "used", Storage.Used(cfg) }, { "limit", Storage.LimitBytes(cfg) } };
+            }
+            return storageInfo;
+        }
+
         static string Sidecar(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".session.json"); }
 
         Dictionary<string, object> Meta(FileInfo f)
@@ -220,6 +233,7 @@ namespace GankCam
         {
             long v = 0; int n = 0;
             foreach (var f in Videos()) { n++; v ^= f.LastWriteTimeUtc.Ticks + f.Length; var r = new FileInfo(Path.Combine(ReviewDir(f.FullName), "review.json")); if (r.Exists) v ^= r.LastWriteTimeUtc.Ticks; }
+            foreach (var b in Directory.Exists(Path.Combine(Root, "Sessions")) ? Directory.GetFiles(Path.Combine(Root, "Sessions"), "*.battles.json") : new string[0]) v ^= File.GetLastWriteTimeUtc(b).Ticks;
             return n + "." + v.ToString("x");
         }
 
@@ -343,7 +357,9 @@ namespace GankCam
                     {
                         { "v", Version() }, { "select", sel }, { "status", status() }, { "player", cfg.PlayerName },
                         { "accent", "#" + (Theme.Accent.ToArgb() & 0xFFFFFF).ToString("x6") },
-                        { "hotkeys", new Dictionary<string, object> { { "clip", cfg.HotkeySaveClip }, { "session", cfg.HotkeyToggleSession }, { "marker", cfg.HotkeyMarker } } }
+                        { "hotkeys", new Dictionary<string, object> { { "clip", cfg.HotkeySaveClip }, { "session", cfg.HotkeyToggleSession }, { "marker", cfg.HotkeyMarker } } },
+                        { "features", new Dictionary<string, object> { { "review", cfg.FeatReview }, { "draw", cfg.FeatDraw }, { "stats", cfg.FeatStats }, { "battles", cfg.FeatBattles }, { "comms", cfg.FeatComms }, { "silver", cfg.FeatSilver } } },
+                        { "storage", StorageInfo() }
                     });
                     return;
                 case "/api/list":
@@ -358,7 +374,7 @@ namespace GankCam
                             { "id", Id(f.FullName) }, { "kind", session ? "session" : "clip" }, { "name", Path.GetFileNameWithoutExtension(f.Name) },
                             { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length },
                             { "kills", rv == null ? null : Json.Get(rv, "kills") }, { "deaths", rv == null ? null : Json.Get(rv, "deaths") },
-                            { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }
+                            { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }, { "star", Storage.IsStarred(f.FullName) }
                         });
                     }
                     SendJson(s, list);
@@ -372,7 +388,10 @@ namespace GankCam
                         { "id", id }, { "chapters", Meta(fi)["chapters"] }, { "tracks", AudioEngine.TrackNames.Take(Convert.ToInt32(Meta(fi)["audio"])).ToArray() },
                         { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
                         { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
-                        { "drawings", File.Exists(DrawFile(file)) ? Json.Parse(File.ReadAllText(DrawFile(file))) : null }
+                        { "drawings", File.Exists(DrawFile(file)) ? Json.Parse(File.ReadAllText(DrawFile(file))) : null },
+                        { "talk", cfg.FeatComms && File.Exists(Sidecar(file)) ? Json.Get(Json.Parse(File.ReadAllText(Sidecar(file))), "talk") : null },
+                        { "battles", cfg.FeatBattles && File.Exists(BattlesFile(file)) ? Json.Parse(File.ReadAllText(BattlesFile(file))) : null },
+                        { "star", Storage.IsStarred(file) }
                     });
                     return;
                 case "/media":
@@ -396,6 +415,9 @@ namespace GankCam
                         { "bytes", job.Bytes }, { "out", job.Output != null ? Id(job.Output) : null }, { "name", job.Output != null ? Path.GetFileName(job.Output) : null }
                     });
                     return;
+                case "/api/stats":
+                    SendJson(s, cfg.FeatStats ? Stats.Summary() : null);
+                    return;
                 case "/thumb":
                     SendFile(s, Thumb(file), "image/jpeg", hdr, method);
                     return;
@@ -403,7 +425,13 @@ namespace GankCam
             if (method != "POST" || file == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
             switch (path)
             {
+                case "/api/star":
+                    string on; q.TryGetValue("on", out on);
+                    Storage.SetStar(file, on == "1");
+                    SendJson(s, "ok");
+                    return;
                 case "/api/analyze":
+                    if (!cfg.FeatReview) { SendJson(s, null); return; }
                     ReviewJobs.Start(cfg, Sidecar(file));
                     SendJson(s, "started");
                     return;
@@ -441,12 +469,7 @@ namespace GankCam
                     SendJson(s, Id(png));
                     return;
                 case "/api/delete": // to the Recycle Bin, never permanently
-                    var fs = Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs;
-                    var bin = Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin;
-                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(file, fs, bin);
-                    if (File.Exists(Sidecar(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(Sidecar(file), fs, bin);
-                    if (File.Exists(DrawFile(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(DrawFile(file), fs, bin);
-                    if (Directory.Exists(ReviewDir(file))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(ReviewDir(file), fs, bin);
+                    Storage.Recycle(file);
                     SendJson(s, "ok");
                     return;
             }

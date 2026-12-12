@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -58,6 +58,31 @@ namespace GankCam
         public int HighlightPreSeconds { get; set; }
         public int HighlightPostSeconds { get; set; }
 
+        // ---- recording format ----
+        public string Codec { get; set; }            // auto (AV1 if the GPU has it, else H.264) | h264 | hevc | av1
+        // ---- storage ----
+        public int StorageLimitGB { get; set; }      // 0 = not set yet (first run picks max(20, 10% of free space))
+        public int SessionKeepDays { get; set; }     // sessions older than this go to the Recycle Bin (0 = keep)
+        public int MinFreeGB { get; set; }           // stop a session below this much free space
+        public bool ShrinkOldSessions { get; set; }
+        public int ShrinkAfterDays { get; set; }
+        // ---- optional Albion features (all off by default; an off feature costs nothing) ----
+        public bool FeatReview { get; set; }
+        public bool FeatDraw { get; set; }
+        public bool FeatAutoClips { get; set; }
+        public bool FeatSilver { get; set; }
+        public bool FeatStats { get; set; }
+        public bool FeatBattles { get; set; }
+        public bool FeatWebhook { get; set; }
+        public bool FeatComms { get; set; }
+        public bool FeatActivities { get; set; }
+        public string WebhookUrl { get; set; }
+        public bool WebhookKills { get; set; }
+        public bool WebhookDeaths { get; set; }
+        public string Activity { get; set; }
+        public bool FirstRunDone { get; set; }
+        public int ConfigVersion { get; set; }
+
         public Config()
         {
             FfmpegPath = "";
@@ -84,7 +109,28 @@ namespace GankCam
             AnalyzeAfterSession = true;
             HighlightPreSeconds = 25;
             HighlightPostSeconds = 8;
+            Codec = "auto";
+            StorageLimitGB = 0;
+            SessionKeepDays = 14;
+            MinFreeGB = 5;
+            ShrinkAfterDays = 7;
+            WebhookUrl = "";
+            WebhookKills = true;
+            WebhookDeaths = true;
+            Activity = "open";
+            FeatReview = true;   // essential: the review is what GankCam is for; only reads the public killboard
+            FeatDraw = true;     // essential and free: drawing is plain UI with no background work
+            ConfigVersion = 0;
         }
+
+        public const int CurrentVersion = 3;
+
+        /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
+        [ScriptIgnore]
+        public int RingSeconds { get { return FeatAutoClips ? Math.Max(BufferSeconds, 600) : BufferSeconds; } }
+
+        [ScriptIgnore]
+        public string UserAgent { get { return "GankCam/" + Program.Version + " (+https://github.com/QubitMan-hub/GankCam)"; } }
 
         [ScriptIgnore]
         public string ResolvedOutputDir
@@ -114,7 +160,22 @@ namespace GankCam
                 try { c = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(path)); }
                 catch (Exception e) { Log.Info("config parse error, using defaults: " + e.Message); c = new Config(); }
             }
-            else c = new Config();
+            else { c = new Config(); c.ConfigVersion = CurrentVersion; }
+            if (c.ConfigVersion < 2)
+            {
+                // settings from before features were optional: keep what this person already used
+                c.FeatReview = c.AnalyzeAfterSession && !string.IsNullOrEmpty(c.PlayerName);
+                c.FeatDraw = true;
+                c.FirstRunDone = true;
+                if (string.IsNullOrEmpty(c.Codec)) c.Codec = "auto";
+                c.ConfigVersion = 2;
+            }
+            if (c.ConfigVersion < 3)
+            {
+                // 1.1 previews defaulted to HEVC; it needs the HEVC Video Extensions to play, so go back to Automatic
+                if (c.Codec == "hevc") c.Codec = "auto";
+                c.ConfigVersion = CurrentVersion;
+            }
             c.Save(path); // writes new keys back so friends can see every option
             return c;
         }

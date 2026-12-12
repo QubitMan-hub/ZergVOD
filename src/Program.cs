@@ -9,12 +9,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 namespace GankCam
 {
     static class Program
     {
+        public const string Version = "1.1.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
@@ -43,7 +44,9 @@ namespace GankCam
                 if (!created) { MessageBox.Show("GankCam is already running (see the tray).", "GankCam"); return 0; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                var app = new TrayApp(cfg, firstRun || Array.IndexOf(args, "--settings") >= 0);
+                int si = Array.IndexOf(args, "--settings");
+                if (si >= 0 && si + 1 < args.Length) int.TryParse(args[si + 1], out SettingsForm.StartPage);
+                var app = new TrayApp(cfg, firstRun || si >= 0);
                 if (Array.IndexOf(args, "--menu") >= 0) app.PreviewMenu(); // design check: pops the tray menu
                 int ri = Array.IndexOf(args, "--recordings");
                 if (ri >= 0) app.OpenRecordings(ri + 1 < args.Length ? args[ri + 1] : null);
@@ -109,9 +112,12 @@ namespace GankCam
         readonly SynchronizationContext ui;
         ToolStripMenuItem miStatus, miClip, miSession, miMarker, miArm;
         readonly Library lib;
+        readonly Killboard kb;
+        ToolStripMenuItem miActivity;
+        int nextHousekeeping;
         string toastOpens; // file to open when the current toast is clicked
         bool manualArm, busy, gameSeen;
-        int lastIconState = -1, retryAt, nextPoll;
+        int lastIconState = -1, retryAt;
 
         public TrayApp(Config cfg, bool firstRun)
         {
@@ -120,6 +126,8 @@ namespace GankCam
             rec = new Recorder(cfg);
             rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
             lib = new Library(cfg, StatusText, a => ui.Post(_ => a(), null));
+            kb = new Killboard(cfg, rec);
+            rec.AfterSession = AfterSession;
             Ff.Locate(cfg);
 
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
@@ -129,9 +137,17 @@ namespace GankCam
             miSession = new ToolStripMenuItem("Record session", null, (s, e) => ToggleSession());
             miMarker = new ToolStripMenuItem("Add marker", null, (s, e) => Marker());
             miArm = new ToolStripMenuItem("Start buffer now", null, (s, e) => ToggleArm());
+            miActivity = new ToolStripMenuItem("Activity");
+            for (int i = 0; i < Activities.Keys.Length; i++)
+            {
+                string key = Activities.Keys[i];
+                miActivity.DropDownItems.Add(new ToolStripMenuItem(Activities.All[i], null, (s, e) => SetActivity(key)) { Tag = key, Padding = new Padding(4, 3, 4, 3) });
+            }
+            miActivity.DropDown.Renderer = new MenuRenderer();
+            miActivity.DropDown.Font = Theme.Body;
             menu.Items.AddRange(new ToolStripItem[] {
                 miStatus, new ToolStripMenuItem("Recordings", null, (s, e) => OpenRecordings(null)) { Font = new Font(Theme.Body, FontStyle.Bold) },
-                new ToolStripSeparator(), miClip, miSession, miMarker, new ToolStripSeparator(), miArm,
+                new ToolStripSeparator(), miClip, miSession, miMarker, miActivity, new ToolStripSeparator(), miArm,
                 new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings()),
                 new ToolStripSeparator(),
                 new ToolStripMenuItem("Exit", null, (s, e) => Quit()) });
@@ -152,7 +168,14 @@ namespace GankCam
             timer.Tick += (s, e) => Tick();
             timer.Start();
 
-            if (firstRun || Ff.Ffmpeg == null) ShowSettings();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Sessions.Recover(cfg, rec.Notify, AfterSession); // a session cut short by a crash or power loss
+                Storage.Enforce(cfg, null);
+            });
+            nextHousekeeping = Environment.TickCount + 10 * 60000;
+            if (!cfg.FirstRunDone) ShowSettings(true);
+            else if (firstRun || Ff.Ffmpeg == null) ShowSettings();
             else Toast("Running in the tray. It starts recording when Albion opens.\n" + cfg.HotkeySaveClip + " saves the last " + cfg.BufferSeconds + " s.", false);
         }
 
@@ -272,10 +295,17 @@ namespace GankCam
                 if (running && !rec.Armed && Environment.TickCount - retryAt >= 0) { gameSeen = true; Arm(); }
                 else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); }
             }
-            if (rec.Armed && !string.IsNullOrEmpty(cfg.PlayerName) && Environment.TickCount - nextPoll >= 0)
+            kb.Tick();
+            if (rec.RestartWanted && !busy)
             {
-                nextPoll = Environment.TickCount + 4 * 60000;
-                Background(() => Albion.Poll(cfg));
+                busy = true; // the game window changed size: restart capture at the new size (never during a session)
+                Background(() => { try { rec.Disarm(); rec.Arm(); } finally { busy = false; } });
+            }
+            if (Environment.TickCount - nextHousekeeping >= 0)
+            {
+                nextHousekeeping = Environment.TickCount + 10 * 60000;
+                Background(() => Storage.Enforce(cfg, null));
+                Storage.MaybeShrink(cfg, rec.Armed);
             }
             SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
         }
@@ -288,7 +318,7 @@ namespace GankCam
                 try
                 {
                     if (!rec.Arm()) { retryAt = Environment.TickCount + 30000; ui.Post(_ => Toast(rec.LastError, true), null); }
-                    else Log.Info("armed");
+                    else { Log.Info("armed"); if (Activities.StartsSession(cfg) && !rec.InSession) rec.StartSession(); }
                 }
                 finally { busy = false; }
             });
@@ -311,7 +341,7 @@ namespace GankCam
             if (!rec.Armed) { Toast("Buffer isn't running yet.", true); return; }
             Background(() =>
             {
-                string p = rec.SaveClip(cfg.BufferSeconds);
+                string p = rec.SaveClip(Activities.ClipSeconds(cfg));
                 if (p != null && cfg.ClipSound) SystemSounds.Asterisk.Play();
                 ui.Post(_ => { Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null); toastOpens = p; }, null);
             });
@@ -340,19 +370,46 @@ namespace GankCam
             if (cfg.ClipSound) SystemSounds.Exclamation.Play();
         }
 
+        void AfterSession(string video)
+        {
+            string sidecar = Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".session.json");
+            try
+            {
+                if (cfg.FeatBattles && !string.IsNullOrEmpty(cfg.PlayerName) && File.Exists(sidecar))
+                {
+                    var side = Json.Parse(File.ReadAllText(sidecar));
+                    DateTime st;
+                    if (DateTime.TryParse(Json.Str(side, "startUtc"), null, System.Globalization.DateTimeStyles.RoundtripKind, out st))
+                        Battles.ForSession(cfg, video, st.ToUniversalTime(), Json.Num(side, "durationSeconds"));
+                }
+                if (cfg.FeatReview && !string.IsNullOrEmpty(cfg.PlayerName) && File.Exists(sidecar)) ReviewJobs.RunNow(cfg, sidecar);
+            }
+            catch (Exception e) { Log.Info("after session: " + e.Message); }
+            Storage.Enforce(cfg, video);
+        }
+
+        void SetActivity(string key)
+        {
+            cfg.Activity = key;
+            cfg.Save(Program.ConfigPath);
+            if (Activities.StartsSession(cfg) && rec.Armed && !rec.InSession) { rec.StartSession(); Toast(Activities.Name(key) + ": recording the session", false); }
+            else Toast(Activities.Name(key) + ": clips are " + Activities.ClipSeconds(cfg) + " s", false);
+        }
+
         SettingsForm open;
-        void ShowSettings()
+        void ShowSettings() { ShowSettings(false); }
+        void ShowSettings(bool welcome)
         {
             if (open != null) { open.Activate(); return; }
             keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
-            open = new SettingsForm(cfg, StatusText());
+            open = new SettingsForm(cfg, StatusText(), welcome);
             open.Icon = MakeIcon(rec.Armed ? (rec.InSession ? 2 : 1) : 0, 32);
             open.FormClosed += (s, e) =>
             {
                 bool saved = open.DialogResult == DialogResult.OK;
                 bool restart = open.NeedsRestart;
                 open = null;
-                if (!saved) { RegisterKeys(); return; }
+                if (!saved) { if (welcome) { cfg.FirstRunDone = true; if (cfg.StorageLimitGB == 0) cfg.StorageLimitGB = Storage.DefaultLimitGB(cfg); cfg.Save(Program.ConfigPath); } RegisterKeys(); return; }
                 cfg.Save(Program.ConfigPath);
                 RegisterKeys();
                 Ff.Locate(cfg);
@@ -362,7 +419,7 @@ namespace GankCam
                     busy = true;
                     Background(() => { try { rec.Disarm(); rec.Arm(); } finally { busy = false; } });
                 }
-                Toast("Settings saved", false);
+                Toast(welcome ? "All set. GankCam starts recording when Albion opens." : "Settings saved", false);
             };
             open.Show();
         }
