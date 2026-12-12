@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -9,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.3.0";
+        public const string Version = "1.4.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -77,6 +78,7 @@ namespace ZergVOD
                 Ff.Locate(cfg);
                 return Analyzer.Run(cfg, args[1]) != null ? 0 : 1;
             }
+            if (args.Length >= 2 && args[0] == "--write-icon") { TrayApp.WriteAppIcon(args[1]); if (args.Length >= 3) TrayApp.WriteMarkPng(args[2], 512); return 0; }
             if (args.Length >= 1 && args[0] == "--test") return SelfTest.Run(cfg, args);
             if (args.Length >= 1 && args[0] == "--test-fallback") return SelfTest.RunFallback(cfg, args);
             if (args.Length >= 1 && args[0] == "--test-replay") return SelfTest.RunReplay(cfg, args);
@@ -270,25 +272,126 @@ namespace ZergVOD
             tray.Text = state == 2 ? "ZergVOD - recording session" : state == 1 ? "ZergVOD - buffer on" : "ZergVOD - waiting for Albion";
         }
 
-        /// Lens mark drawn at the native tray size: a ring in the taskbar's text colour, the dot carries state.
+        /// The ZergVOD mark: crossed swords (ZvZ) with a camera lens where they cross. In the tray the mark takes the
+        /// taskbar's text colour and the lens carries the state: grey = waiting, green = buffering, red = session.
         public static Icon MakeIcon(int state, int size)
         {
-            using (var bmp = new Bitmap(size, size))
-            using (var g = Graphics.FromImage(bmp))
+            Color ink = Theme.TaskbarLight ? Color.FromArgb(32, 32, 32) : Color.FromArgb(240, 240, 240);
+            Color c = state == 2 ? Color.FromArgb(240, 68, 68) : state == 1 ? Color.FromArgb(58, 196, 108) : Color.FromArgb(Theme.TaskbarLight ? 140 : 150, ink);
+            using (var bmp = DrawMark(size, ink, c, state == 2, false))
             {
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                float w = Math.Max(1.5f, size / 10f), pad = w / 2 + size / 32f;
-                Color ink = Theme.TaskbarLight ? Color.FromArgb(32, 32, 32) : Color.FromArgb(240, 240, 240);
-                using (var ring = new Pen(ink, w)) g.DrawEllipse(ring, pad, pad, size - 2 * pad, size - 2 * pad);
-                Color c = state == 2 ? Color.FromArgb(240, 68, 68) : state == 1 ? Color.FromArgb(58, 196, 108) : Color.FromArgb(Theme.TaskbarLight ? 150 : 140, ink);
-                float d = size * 0.42f;
-                using (var br = new SolidBrush(c)) g.FillEllipse(br, (size - d) / 2, (size - d) / 2, d, d);
                 IntPtr h = bmp.GetHicon();
                 var ico = (Icon)Icon.FromHandle(h).Clone();
                 DestroyIcon(h);
                 return ico;
             }
+        }
+
+        public static readonly Color Gold = Color.FromArgb(226, 176, 74), Night = Color.FromArgb(20, 22, 28);
+
+        public static Bitmap DrawMark(int size, Color ink, Color centre, bool recDot, bool tile)
+        {
+            var bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                float s = size, o = 0;
+                if (tile)
+                {
+                    float rad = s * 0.22f;
+                    using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+                    {
+                        path.AddArc(0, 0, rad * 2, rad * 2, 180, 90); path.AddArc(s - rad * 2 - 1, 0, rad * 2, rad * 2, 270, 90);
+                        path.AddArc(s - rad * 2 - 1, s - rad * 2 - 1, rad * 2, rad * 2, 0, 90); path.AddArc(0, s - rad * 2 - 1, rad * 2, rad * 2, 90, 90);
+                        path.CloseFigure();
+                        using (var br = new SolidBrush(Night)) g.FillPath(br, path);
+                    }
+                    o = s * 0.06f; s -= 2 * o;
+                }
+                float cx = o + s / 2, cy = o + s / 2;
+                // ZvZ: two crossed swords, with a camera lens where they cross. The lens centre carries the state.
+                var oldTf = g.Transform;
+                for (int k = 0; k < 2; k++)
+                {
+                    g.TranslateTransform(cx, cy);
+                    g.RotateTransform(k == 0 ? 45 : -45);
+                    float len = s * 1.22f, bw = Math.Max(1.6f, s * 0.09f), tip = s * 0.14f;
+                    float top = -len / 2, bottom = len / 2, guardY = bottom - s * 0.24f;
+                    using (var br = new SolidBrush(ink))
+                    {
+                        // blade with a point
+                        g.FillPolygon(br, new[] { new PointF(-bw / 2, top + tip), new PointF(0, top), new PointF(bw / 2, top + tip),
+                            new PointF(bw / 2, guardY), new PointF(-bw / 2, guardY) });
+                        // crossguard, grip, pommel
+                        float gw = s * 0.30f, gh = Math.Max(1.5f, s * 0.07f);
+                        g.FillRectangle(br, -gw / 2, guardY, gw, gh);
+                        g.FillRectangle(br, -bw * 0.4f, guardY + gh, bw * 0.8f, s * 0.11f);
+                        float pm = Math.Max(1.8f, s * 0.10f);
+                        g.FillEllipse(br, -pm / 2, guardY + gh + s * 0.10f, pm, pm);
+                    }
+                    g.Transform = oldTf;
+                }
+                // the lens: a ring cut out of the swords, then the state in the middle
+                float lr = s * 0.23f;
+                using (var cut = new SolidBrush(tile ? Night : Color.Transparent))
+                {
+                    if (tile) g.FillEllipse(cut, cx - lr, cy - lr, lr * 2, lr * 2);
+                    else { g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy; g.FillEllipse(cut, cx - lr, cy - lr, lr * 2, lr * 2); g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceOver; }
+                }
+                float rw = Math.Max(1.5f, s * 0.075f), rr = lr - rw * 0.9f;
+                using (var pen = new Pen(ink, rw)) g.DrawEllipse(pen, cx - rr, cy - rr, rr * 2, rr * 2);
+                using (var br = new SolidBrush(centre))
+                {
+                    float d = rr * (recDot ? 1.15f : 1.0f);
+                    g.FillEllipse(br, cx - d / 2, cy - d / 2, d, d);
+                }
+            }            return bmp;
+        }
+
+        /// Writes the app icon (gold on a dark tile) as a multi-size .ico with PNG frames. Used to make src\app.ico.
+        public static void WriteAppIcon(string path)
+        {
+            int[] sizes = { 16, 24, 32, 48, 256 };
+            var frames = new List<byte[]>();
+            foreach (int z in sizes)
+                using (var b = DrawMark(z, Gold, Gold, false, true))
+                using (var ms = new MemoryStream())
+                {
+                    if (z >= 256) b.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    else
+                    {
+                        // classic 32-bit DIB frame (older Windows code can't read PNG frames below 256)
+                        var bw = new BinaryWriter(ms);
+                        bw.Write(40); bw.Write(z); bw.Write(z * 2); bw.Write((short)1); bw.Write((short)32);
+                        bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0);
+                        for (int y = z - 1; y >= 0; y--)
+                            for (int x = 0; x < z; x++) { var px = b.GetPixel(x, y); bw.Write(px.B); bw.Write(px.G); bw.Write(px.R); bw.Write(px.A); }
+                        int maskRow = ((z + 31) / 32) * 4;
+                        bw.Write(new byte[maskRow * z]);
+                        bw.Flush();
+                    }
+                    frames.Add(ms.ToArray());
+                }
+            using (var fs = File.Create(path))
+            using (var w = new BinaryWriter(fs))
+            {
+                w.Write((short)0); w.Write((short)1); w.Write((short)sizes.Length);
+                int offset = 6 + 16 * sizes.Length;
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i])); w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i]));
+                    w.Write((byte)0); w.Write((byte)0); w.Write((short)1); w.Write((short)32);
+                    w.Write(frames[i].Length); w.Write(offset); offset += frames[i].Length;
+                }
+                foreach (var f in frames) w.Write(f);
+            }
+        }
+
+        /// Draws the mark as a PNG (for the README and the Recordings page).
+        public static void WriteMarkPng(string path, int size)
+        {
+            using (var b = DrawMark(size, Gold, Gold, false, true)) b.Save(path, System.Drawing.Imaging.ImageFormat.Png);
         }
 
         static string Friendly(string enc)
@@ -445,7 +548,7 @@ namespace ZergVOD
             Background(() =>
             {
                 string p = rec.SaveClip(Activities.ClipSeconds(cfg));
-                if (p != null && cfg.ClipSound) SystemSounds.Asterisk.Play();
+                if (p != null && cfg.ClipSound) Sfx.Play("clip");
                 ui.Post(_ => { Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null); toastOpens = p; }, null);
             });
         }
@@ -455,6 +558,7 @@ namespace ZergVOD
             if (rec.InSession)
             {
                 Background(() => rec.StopSession());
+                if (cfg.ClipSound) Sfx.Play("stop");
                 Toast("Session stopped - saving...", false);
             }
             else
@@ -472,7 +576,7 @@ namespace ZergVOD
                         }
                         if (rec.StartSession()) ui.Post(_ =>
                         {
-                            if (cfg.ClipSound) SystemSounds.Beep.Play();
+                            if (cfg.ClipSound) Sfx.Play("start");
                             Toast("Session recording started", false);
                         }, null);
                     }
@@ -485,7 +589,7 @@ namespace ZergVOD
         {
             if (!rec.Armed) return;
             rec.AddMarker();
-            if (cfg.ClipSound) SystemSounds.Exclamation.Play();
+            if (cfg.ClipSound) Sfx.Play("marker");
         }
 
         void AfterSession(string video)
@@ -560,6 +664,30 @@ namespace ZergVOD
             keys.Dispose();
             for (int i = 0; i < 1200 && rec.PendingBuilds > 0; i++) Thread.Sleep(250); // let a session finish saving
             ExitThread();
+        }
+    }
+
+    /// Four tiny sounds made with ElevenLabs Sound Effects (27 KB together, MS ADPCM): a coin for a saved clip,
+    /// a war horn when a session starts, a sheathed sword when it stops, a drum tap for a marker.
+    /// Each is read from the exe only when first played.
+    static class Sfx
+    {
+        static readonly Dictionary<string, System.Media.SoundPlayer> cache = new Dictionary<string, System.Media.SoundPlayer>();
+        public static void Play(string name)
+        {
+            try
+            {
+                System.Media.SoundPlayer sp;
+                lock (cache)
+                    if (!cache.TryGetValue(name, out sp))
+                    {
+                        var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("ZergVOD.sounds." + name + ".wav");
+                        if (st == null) { SystemSounds.Asterisk.Play(); return; }
+                        sp = new System.Media.SoundPlayer(st); sp.Load(); cache[name] = sp;
+                    }
+                sp.Play();
+            }
+            catch (Exception e) { Log.Info("sound " + name + ": " + e.Message); SystemSounds.Asterisk.Play(); }
         }
     }
 }

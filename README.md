@@ -1,261 +1,45 @@
-# ZergVOD
+﻿<p align="center">
+  <img src="docs/brand/banner.webp" alt="ZergVOD: every fight on tape, every death a lesson. A featherweight recorder and VOD reviewer for Albion Online." width="880">
+</p>
 
-A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts buffering when Albion opens, and saves the last 2 minutes when you press a key. It can also record whole sessions and turn them into a VOD review: every kill and death from the killboard becomes a chapter, a highlight clip and a short coach-style breakdown.
+<p align="center">
+  <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a>
+</p>
 
-*Formerly GankCam. Updating keeps everything: settings, recordings and the start-with-Windows entry move over by themselves.*
+ZergVOD sits in your tray, keeps the last 2 minutes of Albion ready to save, and turns whole sessions into a
+VOD review built from the public killboard: every kill and death becomes a chapter, a clip and a short lesson.
+*Formerly GankCam: updating keeps your settings and recordings.*
 
-**[⬇ Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe)** (Windows 10/11, about 310 KB) · [all releases](https://github.com/QubitMan-hub/ZergVOD/releases)
+## Your loadout
 
-- **Light.** One small exe (about 310 KB) that drives `ffmpeg.exe`. The game is captured on the GPU with no CPU copy, and the clip buffer lives on disk, not in RAM. See [Measured cost](#measured-cost).
-- **Plays by Albion's rules.** Capture uses Windows Graphics Capture (`gfxcapture`), the same API as the Snipping Tool. Nothing is injected into the game, nothing is read from it, and nothing happens live. See [Fair play](#fair-play).
-- **Separate audio tracks** in every clip, so you can mute comms or boost the game when editing:
-
-  | Track | Contents |
-  |---|---|
-  | 1 | Everything you hear + your mic |
-  | 2 | Albion only |
-  | 3 | Discord only (any `Discord*.exe`, including PTB/Canary) |
-  | 4 | TeamSpeak only (`ts3client_win64.exe` / `TeamSpeak.exe`) |
-  | 5 | Your mic only |
-
-- **Works on any GPU.** It picks the encoder automatically: NVIDIA NVENC, Intel Quick Sync, AMD AMF, Media Foundation, or x264 as a last resort. Each one is tested on your PC first.
-
-## Setup (for friends)
-
-1. **Get FFmpeg** once. Open PowerShell and run:
-
-   ```powershell
-   winget install Gyan.FFmpeg
-   ```
-
-   Or skip this step: ZergVOD's settings window has an **Install FFmpeg** button, and a **Locate...** link if you already have FFmpeg somewhere else.
-2. **Get ZergVOD.exe.** [Download it here](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe): the link always gives the newest version. Or use the exe a friend sent you, or build it yourself (no SDK needed: it uses the C# compiler built into Windows):
-
-   ```powershell
-   git clone https://github.com/QubitMan-hub/ZergVOD; cd ZergVOD; .\build.ps1
-   ```
-
-   The exe is created at `bin\ZergVOD.exe`. Put it in any folder you like, such as `C:\Games\ZergVOD\`.
-3. **Run it.** The first time, it asks three things: your **character name**, your **server** and how much disk it may use (a suggestion is filled in). Click **Start** to finish setup. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
-
-Windows may say **"Windows protected your PC"** the first time. That's SmartScreen: it warns about any exe that isn't code-signed and hasn't been downloaded by many people yet. Signing costs money every year, which a free hobby tool doesn't have. Click **More info**, then **Run anyway**. If you'd rather check first, compare `Get-FileHash ZergVOD.exe` with the SHA-256 on the [release page](https://github.com/QubitMan-hub/ZergVOD/releases), or build it yourself from this source.
-
-Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app audio capture).
-
-## Using it
-
-| Default hotkey | What it does |
-|---|---|
-| **Alt+F10** | Save the last 2 minutes as a clip (you hear a short sound) |
-| **Alt+F9** | Start/stop recording the whole session |
-| **Alt+F8** | Drop a marker, which becomes a chapter in the video |
-
-- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for ZergVOD. In exclusive **Fullscreen** it switches to recording the screen by itself and masks the picture after it detects that Albion lost focus; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
-- **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
-- **Output** goes to `Videos\ZergVOD\Clips` and `Videos\ZergVOD\Sessions`.
-- **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
-
-### Recordings window
-
-All your clips and sessions in one place, newest first, grouped by day. Pick one to play it, with its analysis right underneath:
-
-- **Audio tracks:** switch between Mix, Albion, Discord, TeamSpeak and Mic while watching. The first switch copies that track out once (about a second, no re-encode), and the copy is cached.
-- **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
-- **Markers** from Alt+F8 are listed and clickable.
-- **Show in folder**, **Keep** and **Delete**. Keep (the star) protects a video from automatic clean-up. Delete moves the video, its review and its drawings to the Recycle Bin.
-- **Storage meter** at the top: how much ZergVOD uses against its limit.
-
-The window opens in Microsoft Edge's app mode, which ships with Windows, so ZergVOD itself stays a small exe with no browser engine bundled. It is served by a tiny server inside ZergVOD that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
-
-### Sharing to Discord
-
-Press **Share** (or **S**) under any video. Pick the part with **Start**/**End** (I and O set them to where the video is), or use **This fight** or **Around here**. Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB** or **Nitro 500 MB**. ZergVOD then:
-
-- re-encodes only that part on your GPU encoder, picking resolution and bitrate so it stays under the limit (it checks the result and redoes it once if it's over)
-- freezes for 3 s on each callout you drew in that part, with the drawing on screen, so people can read it
-- copies the finished file, so you press **Ctrl+V** in Discord to attach it
-
-A 30 s part with two drawings took about 10 s on the test laptop and came out at 2.6 MB, 720p30. Shared files are kept in `Videos\ZergVOD\Shared`. Nothing is uploaded anywhere by ZergVOD.
-
-### Drawing on the video (for callers)
-
-Press **Draw** (or **D**) to pause and draw on the frame, so you can explain a fight to your guild:
-
-| Tool (key) | What it is for |
-|---|---|
-| Pen (1) | Freehand: circle a player, underline a mistake |
-| Arrow (2) | **Move**, **Engage** (thick, double head) or **Kite** (dashed) |
-| Route (3) | The path a player or the group should take |
-| Zone (4) | **Danger** (enemy AoE), **Bomb** (where to drop burst), **Stack**, **Hold** |
-| Role (5) | Tank, Healer, DPS, Support, Caller, Focus target. A white ring marks your side, a red ring theirs |
-| Call (6) | Engage, Bomb, Focus, Swap, Peel, Dive, Kite, Reset, Disengage, Stack, Spread, Purge, Cleanse, Hold CDs, Gank, Mount, or your own text |
-| Eraser (7) | Click or drag across a drawing to remove it |
-
-Colours are Ally (blue), Enemy (red), Call (yellow) and White. Every role and call shows its Albion meaning as you pick it, which helps newer players learn the terms. Undo is Ctrl+Z, redo Ctrl+Y, and Esc or D finishes.
-
-Drawings are saved with the video at that moment (`<video>.draw.json`). They show up in a **Callouts** list, and playback stops on each one, like a coach pausing the tape. **Copy** puts the frame with your drawing on the clipboard, ready to paste into Discord. **Save** writes a full-resolution PNG to `Videos\ZergVOD\Callouts`.
-
-### VOD review
-
-After you stop a session, ZergVOD builds a review automatically if your character name is set. You can also press **Build review** under any session in Recordings. The killboard sometimes lags a few minutes, so running it again later can pick up fights it missed.
-
-The review is written to `Sessions\<session>_review\` and contains:
-
-- `review.html`: a page that follows your light/dark theme and works on a phone. It has a session summary (kills/deaths, kill fame vs fame given, best kill, a nemesis who keeps killing you) and **takeaways**, such as "3 of 3 deaths were 2v1s (2 with an enemy healer): when a second player joins, reset or drag them back to your group". It is laid out as a timeline, one entry per fight:
-  - a thumbnail, both players' weapons with item icons, and the item-power gap
-  - fight size (1v1, small-scale, group or ZvZ) and where it happened, your share of the damage, the top damage dealer, and enemy healers
-  - a verdict, for example "You carried this one: 52% of the damage in a 2-player fight", "Outnumbered 4v1 with enemy healing - disengage earlier or fight near your group", or "Died 35 s after your kill - possible over-stay / greed"
-- one clip per kill or death (25 s before to 8 s after) and `highlights.mp4` with all of them back to back
-- `review.md`: the same review in Markdown, ready to paste into Discord
-- chapters for every kill, death and marker, written into the session MP4 itself
-
-The killboard API only returns a player's last 10 kills and 10 deaths. While ZergVOD is recording it checks every 4 minutes (every minute if automatic clips, stats or the webhook are on) and remembers each event, so long sessions are still fully covered. Session review can be turned off in Settings.
-
-## Albion features
-
-All optional, all in **Settings > Albion features**. Session review and the drawing tools are on by default; everything else is off until you turn it on, and a feature that's off costs nothing (no polling, no extra files, no extra CPU). They only use Albion's public data, after the fact. See [Fair play](#fair-play).
-
-| Feature | What it does | Cost when on |
+| Slot | Item | Effect |
 |---|---|---|
-| **Session review** (on) | Kills and deaths become chapters, clips and a breakdown (above) | One killboard check every 4 min while recording |
-| **Drawing tools** (on) | Draw calls, zones and roles on the video (above) | Nothing until you press Draw |
-| **Automatic kill and death clips** | Saves a clip of every kill and death, 25 s before to 8 s after, without pressing anything | Killboard check every minute while Albion runs; the clip buffer grows to 10 minutes (about 0.75 GB in `%TEMP%`) so a clip is still there when the killboard catches up |
-| **Silver cost** | Prices the gear in each fight with [Albion Data Project](https://www.albion-online-data.com/) market prices: "Gear lost: 933k silver", plus a session total | A handful of price lookups per review, cached for 6 hours |
-| **Weak-spot stats** | Keeps your fights across sessions and shows what keeps killing you: by enemy weapon, by your build, by fight size, repeat killers. **Stats** in Recordings | A small `stats.json` |
-| **ZvZ battles** | Links official battle reports to the session: guild kills and guildmate deaths, listed under the video | A few lookups after each session |
-| **Comms timing** | Shows when Discord, TeamSpeak and you were talking, as a strip under the video next to the fights. Voice levels only: no words, nothing is transcribed or sent anywhere | Under 0.1% CPU |
-| **Activity presets** | Pick Hellgate, Corrupted, Mists or Arena from the tray menu: sets the clip length, and Hellgates, Corrupted and Arenas start and stop a session by themselves | Nothing |
-| **Discord webhook** | Posts a kill or death card with the clip (shrunk to 10 MB) to a channel you choose | One post per event |
+| 🗡️ Main hand | **Replay Buffer** | **Alt+F10** saves the last 2 minutes. Nothing is re-encoded, so it's instant |
+| 🛡️ Off-hand | **War Journal** | **Alt+F9** records the whole session; **Alt+F8** drops a marker |
+| ⛑️ Head | **Killboard Sight** | Clips every kill and death by itself, 25 s before to 8 s after |
+| 🥋 Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
+| 🥾 Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
+| 🧣 Cape | **Discord Herald** | Posts a kill card and the clip to your channel |
+| 🐎 Mount | **Featherweight** | 0.01% CPU while waiting, about 6% while recording, a 370 KB exe |
 
-### Comms transcripts (optional, offline)
+Five audio tracks (mix, Albion, Discord, TeamSpeak, mic), any display mode including exclusive fullscreen, and
+GPU encoding (NVIDIA, Intel, AMD) at 60 fps. Optional features are off until you turn them on.
 
-ZergVOD doesn't bundle speech-to-text, which keeps it light. If you want comms quotes next to each fight in the review, transcribe a track yourself with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It runs offline and on demand:
+## Code of honour
 
-```powershell
-ffmpeg -i Albion_2026-12-12_20-07-21.mp4 -map 0:a:2 -ac 1 -ar 16000 discord.wav
-```
+ZergVOD **only looks and analyzes**, which is what Albion's developers allow. It never reads game memory or
+files, never touches network traffic, never injects or draws over the game, and never sends input. Everything
+it works out is shown **after the fight**, never during it. [The details](docs/GUIDE.md#fair-play).
 
-```powershell
-whisper-cli -m ggml-base.en.bin -f discord.wav -osrt -of Albion_2026-12-12_20-07-21
-```
+## Enter the zone
 
-Use `0:a:2` for Discord, `0:a:3` for TeamSpeak or `0:a:4` for your mic. Save the `.srt` next to the session MP4 with the same name, then press **Rebuild review** under that session in Recordings. The review will show what was said in the 20 seconds before each fight.
+1. [Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe) and get FFmpeg: `winget install Gyan.FFmpeg`
+2. Run it. Enter your character and server, then press **Start**.
+3. Open Albion. The tray icon turns green: you're recording.
 
-## Fair play
+Windows may warn that the exe is unsigned: **More info > Run anyway**, or check its SHA-256 on the
+[release page](https://github.com/QubitMan-hub/ZergVOD/releases).
 
-ZergVOD is built to break none of Albion's rules. Sandbox Interactive's position on third-party tools, as quoted by the [Albion Online Data Project](https://www.albion-online-data.com/) from their developers (MadDave, 2017) and community team (SirisLi, 2025), is: "As long as you just look and analyze we are ok with it." Anything that modifies, manipulates or interferes is not. ZergVOD stays well inside that. It **never**:
+📜 [Field guide](docs/GUIDE.md): every setting, the review, sharing, storage, measured cost, building from source.
 
-- reads or changes the game's memory or files (not even `Player.log`)
-- sniffs or touches network traffic
-- injects anything into the game or draws an overlay on it
-- sends keys or clicks, or automates anything in the game
-- gives you a live advantage: there are no in-game alerts, and everything it works out (fights, prices, stats) is shown only in Recordings, after the fact
-
-What it does use: the window picture through Windows Graphics Capture (the Snipping Tool's API), per-app audio through Windows, the official public killboard API at `gameinfo.albiononline.com`, and Albion Data Project prices. Requests are slow (one a second at most), cached, and carry an honest User-Agent naming ZergVOD and this repo, with nothing about you in it.
-
-**Left out on purpose:** reading the zone name or the death screen from the video with OCR. The killboard already gives the same facts without ZergVOD looking at the game picture by itself, and it couldn't be tested properly without real footage.
-
-## Storage
-
-ZergVOD cleans up after itself, the way Medal and Steam do:
-
-- **A storage limit** (Settings > Storage). The default is 10% of the drive's free space, and at least 20 GB. When it's full, the oldest sessions go first, then old shared files, then old clips.
-- **Sessions are removed after 14 days** (or 7, 30, 90 or never).
-- **Kept videos** (the star in Recordings) are never removed automatically.
-- Everything removed goes to the **Recycle Bin**, never straight to deletion.
-- **Low disk:** a session stops on its own, with a notification, if the drive gets below 5 GB free, and won't start below it.
-- **No double space:** finishing a session doesn't need twice its size free. Each 10 s part is deleted as soon as it's in the final MP4.
-- **Crash-safe:** if ZergVOD or the PC crashes mid-session, the parts are still on disk and the session is rebuilt the next time ZergVOD starts.
-- **Shrink old sessions** (Advanced, off by default): re-encodes sessions older than a week to HEVC while the PC is idle and plugged in. The original goes to the Recycle Bin only after the new file checks out.
-
-## Quality and file sizes
-
-Recordings use constant quality: the encoder spends bits where the picture needs them, so a quiet scene costs less than a big fight. **Format** in Settings picks the codec. **Automatic** uses AV1 when the graphics card can record it (NVIDIA RTX 40 and newer, AMD RX 7000 and newer, Intel Arc). Otherwise it uses HEVC if Windows can play it (the HEVC Video Extensions are installed), and H.264 if not. Per hour at High that's about 4.4 GB for H.264 and 2.7 GB for HEVC, audio included. **Share** always makes H.264, so clips play in Discord everywhere.
-
-Measured with VMAF (Netflix's quality score: 95 and up looks the same as the original to most people) on a 20 s, 60 fps, 1568×848 game-like test clip with a panning, detailed background, moving objects and a HUD, encoded with the same Quick Sync settings ZergVOD uses:
-
-| Format, quality | Bitrate | Video per hour | VMAF |
-|---|---|---|---|
-| H.264, High (ZergVOD default here) | 10.1 Mbps | 4.2 GB | 95.4 |
-| H.264, one step lower | 7.8 Mbps | 3.3 GB | 94.8 |
-| HEVC, High | 5.9 Mbps | 2.5 GB | 95.9 |
-| HEVC, one step lower | 4.2 Mbps | 1.8 GB | 95.0 |
-
-AV1 couldn't be measured: the test laptop's Iris Xe can't encode it. Audio adds about 0.24 GB per hour: the mix at 160 kbps stereo, Albion at 128 kbps, and Discord, TeamSpeak and mic at 80 kbps mono each. Real Albion footage, mostly a slowly moving camera over the map, should come out smaller than this test clip. At the H.264 High numbers, the default 20 GB limit holds about 4.5 hours of sessions; in HEVC about 7.5.
-
-How this compares with other recorders: Steam's game recording uses H.264 or HEVC and caps H.264 at 1920×1200 ([Steam FAQ](https://help.steampowered.com/faqs/view/23B7-49AD-4A28-9590)). AMD's Adrenalin records AV1, HEVC or H.264, with an instant replay buffer of up to 20 minutes ([AMD](https://www.amd.com/en/resources/support-articles/faqs/dh-023.html)). Medal keeps clips under a storage limit and removes the oldest first ([Medal: managing storage](https://support.medal.tv/support/solutions/articles/48001275457-managing-pc-storage-in-medal), [quality guide](https://support.medal.tv/support/solutions/articles/48001159618-video-quality-settings-guide)). ZergVOD does the same things, sized for Albion.
-
-## Measured cost
-
-Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 1568×848 window animating at about 60 fps with all 5 audio tracks, using Quick Sync in zero-copy mode at the High preset. CPU percentages are of the whole CPU (8 threads). Each figure is a 60 s run; the laptop had other apps open, so the numbers vary by about ±0.3%.
-
-| State | ZergVOD.exe | ffmpeg.exe |
-|---|---|---|
-| Waiting for Albion (idle) | 0.01% CPU, 4 MB working set (27 MB private) | not running |
-| Recording, default settings | 1.2–1.5% CPU, 42 MB | 6.2–6.7% CPU, ~190 MB |
-| Recording, every feature on | 1.2% CPU, 42 MB | 6.4% CPU, ~191 MB |
-| Saving a 2-minute clip | | under 1 s of stream copy, no re-encode |
-| Recording, Albion in exclusive fullscreen | 1.8% CPU, 46 MB | about 6% CPU on a mostly still screen, up to 20% with constant motion, ~215 MB. The picture has to pass through the CPU to be blacked out on alt-tab; the GPU filters in FFmpeg reject these frames |
-| Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
-
-The previous version, measured the same way on the same day, used 6.2–6.5% CPU and 202–211 MB for ffmpeg, so the new features cost nothing measurable. The first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. The clip buffer is stored in `%TEMP%\ZergVOD-buffer` and is a few hundred MB at most (about 0.75 GB with automatic clips on).
-
-## Settings
-
-Everything is set in the app: right-click the tray icon and choose **Settings**. There are no files to edit. Rarely needed options are under **Advanced** on each page.
-
-| Page | Settings |
-|---|---|
-| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264) |
-| Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
-| Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
-| Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |
-
-The bottom of the window shows whether FFmpeg was found, with **Install FFmpeg** and **Locate...** if it wasn't.
-
-The exe folder holds nothing but `ZergVOD.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\ZergVOD`, and the log, encoder cache, price cache, stats, thumbnails and the Recordings window's browser profile in `%LOCALAPPDATA%\ZergVOD`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
-### Starting it from another script
-
-ZergVOD can be started by anything that launches an exe. A Rainmeter or PowerShell "gaming mode" script can start it with `Start-Process 'C:\path\to\ZergVOD.exe'`, and only one copy ever runs. **Start ZergVOD with Windows** in Settings does the same at sign-in.
-
-## How it works
-
-```
-Albion window --gfxcapture (WGC, GPU)--> h264_qsv / nvenc / amf --+
-WASAPI system loopback + mic ------------------------------------+-> ffmpeg -> 10 s MPEG-TS segments (ring)
-WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
-          (48 kHz s16 PCM over 5 named pipes, paced by a clock)         |
-                                                                        +-> clip:    join last N s, -c copy -> MP4
-                                                                        +-> session: keep segments, -c copy -> MP4 + chapters
-```
-
-- **Per-app audio** uses `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` and the whole process tree included. FFmpeg can't do this itself, so ZergVOD captures it and streams PCM to ffmpeg through named pipes. A clock-driven pump inserts silence while an app is quiet or closed, so all five tracks stay aligned with the video. When Discord or TeamSpeak restarts, the track reconnects on its own.
-- **The clip buffer** is ffmpeg's `segment` muxer with `-segment_wrap`, writing MPEG-TS that can be read while it's being written, plus a CSV index. Segments keep one running clock, so saving a clip just joins the last few files byte for byte and copies them into an MP4. Nothing is re-encoded.
-- **Session recording** moves each finished segment out of the ring into a parts folder. When the session ends, the parts are streamed into one fragmented MP4 (readable even if it's cut off) and each part is deleted once it's in. There's no second encode.
-- **Audio sync** comes from the capture clocks: every audio packet and video frame carries the time Windows captured it, so nothing is shown or played and recording starts instantly. Settings > Recording > Advanced has an optional **Fine-tune audio sync** that plays a short soft tone once and saves the exact delay of your output device. The recorder runs at normal priority so busy fights never starve it of frames.
-- **Audio, video and markers** share a recording start time. Audio starts with sample zero on all five tracks. After the first second of graphics startup, the first live frame is placed on that timeline, and later frames keep their original intervals.
-- **Play however you like.** ZergVOD adapts instead of asking you to change anything:
-  - **Any display mode:** Windowed, Fullscreen Window or exclusive Fullscreen (see below).
-  - **Resizing:** a smaller window is scaled into the recording with nothing lost. A clearly bigger one restarts the recorder at the new size, but never during a session, since a restart empties the clip buffer.
-  - **Very wide or large screens** (5120×1440 and up): recorded scaled to fit 4096 pixels, because hardware H.264 stops there. Everything up to 4K is recorded at full size.
-  - **Switching headset, speakers or mic mid-game:** the Mix and Mic tracks follow the new default device within 2 seconds. The Albion, Discord and TeamSpeak tracks follow the app, whatever device it plays on.
-  - **Alt-tab and minimize:** audio is held in memory for up to 90 s, so the tracks stay in step with the video when Albion comes back.
-- **Exclusive fullscreen** can hand window capture a black picture. If ZergVOD sees two 10 s stretches of pure black while Albion fills its monitor, it switches to recording that monitor, and checks the foreground window five times a second. A few frames of another window can appear before the black mask takes effect. For window-only capture, turn off the screen fallback in Settings > Recording > Advanced. If Albion goes back to windowed, so does ZergVOD. Other recorders such as Medal and OBS's Game Capture load code into the game to grab its frames; Albion's rules rule that out, so ZergVOD records the screen instead. Monitor capture can also include notifications drawn over the game.
-- **The recorder never restarts in a loop:** restarts back off (5, 10, 20 s) and stop after 3 in 10 minutes, with one notification.
-- ffmpeg runs inside a Windows job object, so it never outlives ZergVOD.
-
-## Building and testing
-
-```powershell
-.\build.ps1
-```
-
-```powershell
-bin\ZergVOD.exe --test 60 "(?i)SomeWindow.exe" SomeWindow.exe
-```
-
-The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\ZergVOD\test.txt`, and logs to `%LOCALAPPDATA%\ZergVOD\ZergVOD.log`. To build the review for a session file directly, run `bin\ZergVOD.exe --analyze <session.json>`. Two more checks: `--test-fallback <seconds> <window exe> <game exe> <outDir>` runs the restart handling with a simulated black picture (`ZERGVOD_FAKE_BLACK=1`) or a forced restart loop (`ZERGVOD_STRESS_RESTART=1`). `--test-replay <window exe> <outDir> [player] [server]` replays real recent killboard events from the public API through automatic clips, silver pricing and battle linking. `--settings [page]` opens the settings window on launch (0 Recording, 1 Hotkeys, 2 Albion features, 3 Storage).
-
-**Releases** are built by GitHub Actions ([release.yml](.github/workflows/release.yml)) on a clean Windows machine whenever a `v*` tag is pushed, and published with the exe's SHA-256.
-
-The source is C# 5 for .NET Framework 4.x, compiled by the `csc.exe` that ships with Windows: no SDK, no NuGet, no runtime to install.
+<p align="center"><sub>Banner art and sounds made with <a href="https://elevenlabs.io">ElevenLabs</a>. Not affiliated with Sandbox Interactive.</sub></p>

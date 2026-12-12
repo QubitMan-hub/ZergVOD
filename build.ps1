@@ -9,9 +9,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 $refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll','Microsoft.VisualBasic.dll' |
     ForEach-Object { '/r:' + (Join-Path $fw $_) }
+$snd = Get-ChildItem (Join-Path $root 'src\sounds') -Filter *.wav | ForEach-Object { "/resource:$($_.FullName),ZergVOD.sounds.$($_.Name)" }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
 
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/win32manifest:$(Join-Path $root 'src\app.manifest')" `
-    "/resource:$(Join-Path $root 'src\library.html'),ZergVOD.library.html" "/out:$(Join-Path $out 'ZergVOD.exe')" @refs @src
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/win32manifest:$(Join-Path $root 'src\app.manifest')" "/win32icon:$(Join-Path $root 'src\app.ico')" `
+    "/resource:$(Join-Path $root 'src\library.html'),ZergVOD.library.html" @snd "/out:$(Join-Path $out 'ZergVOD.exe')" @refs @src
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 Write-Host "Built $(Join-Path $out 'ZergVOD.exe')"
