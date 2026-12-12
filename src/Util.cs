@@ -272,6 +272,25 @@ namespace GankCam
             return list;
         }
 
+        // Capture threads poll independently. Share the immutable process list for nearby
+        // polls, but refresh it well before any one source polls again (every two seconds).
+        static readonly object snapshotLock = new object();
+        static List<KeyValuePair<int, KeyValuePair<int, string>>> recentSnapshot;
+        static int snapshotAt;
+
+        static List<KeyValuePair<int, KeyValuePair<int, string>>> CurrentSnapshot()
+        {
+            lock (snapshotLock)
+            {
+                int now = Environment.TickCount;
+                if (recentSnapshot == null || unchecked((uint)(now - snapshotAt)) >= 250)
+                {
+                    recentSnapshot = Snapshot();
+                    snapshotAt = now;
+                }
+                return recentSnapshot;
+            }
+        }
         static Regex Pattern(string patterns)
         {
             var parts = new List<string>();
@@ -285,7 +304,7 @@ namespace GankCam
         {
             if (string.IsNullOrEmpty(patterns)) return 0;
             var rx = Pattern(patterns);
-            var snap = Snapshot();
+            var snap = CurrentSnapshot();
             var match = new Dictionary<int, int>(); // pid -> parent
             foreach (var e in snap) if (rx.IsMatch(e.Value.Value)) match[e.Key] = e.Value.Key;
             int best = 0, bestCount = -1;

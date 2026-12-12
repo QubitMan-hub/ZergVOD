@@ -9,13 +9,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("GankCam")]
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
 
 namespace GankCam
 {
     static class Program
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just GankCam.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GankCam");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GankCam");
