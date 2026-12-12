@@ -1,4 +1,4 @@
-﻿# GankCam
+# GankCam
 
 A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts buffering when Albion opens, and saves the last 2 minutes when you press a key. It can also record whole sessions and turn them into a VOD review: every kill and death from the killboard becomes a chapter, a highlight clip and a short coach-style breakdown.
 
@@ -24,7 +24,7 @@ A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts 
    winget install Gyan.FFmpeg
    ```
 
-   Or click **Install FFmpeg** in GankCam's settings window. You can also drop `ffmpeg.exe` and `ffprobe.exe` next to `GankCam.exe`.
+   Or skip this step: GankCam's settings window has an **Install FFmpeg** button, and a **Locate...** link if you already have FFmpeg somewhere else.
 2. **Get GankCam.exe.** Either use the exe a friend sent you, or build it yourself (no SDK needed: it uses the C# compiler built into Windows):
 
    ```powershell
@@ -32,7 +32,7 @@ A tiny, Medal-style recorder for **Albion Online**. It sits in the tray, starts 
    ```
 
    The exe is created at `bin\GankCam.exe`. Put it in any folder you like, such as `C:\Games\GankCam\`.
-3. **Run it.** The settings window opens the first time. Enter your **character name** and **server** (only needed for VOD reviews), check the hotkeys, then click **Save**. That's it.
+3. **Run it.** The settings window opens the first time. Enter your **character name** and **server** (only needed for VOD reviews), check the hotkeys, then click **Save**. That's it. The window follows your Windows light/dark theme and accent colour.
 
 Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app audio capture).
 
@@ -46,8 +46,7 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 
 - **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it to open your recordings.
 - **Output** goes to `Videos\GankCam\Clips` and `Videos\GankCam\Sessions`.
-- **Hotkeys, quality, frame rate, clip length** and the save folder can be changed in **Settings** from the tray menu. To set a hotkey, click its box and press the keys you want.
-- **Quality presets:** Balanced (smaller files), **High** (default), Ultra (big files). Video is always recorded at the game window's native resolution.
+- **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
 
 ### VOD review
 
@@ -55,9 +54,9 @@ After you stop a session, GankCam builds a review automatically if your characte
 
 The review is written to `Sessions\<session>_review\` and contains:
 
-- `review.html`: a session summary (kills/deaths, kill fame vs fame given, best kill, a nemesis who keeps killing you) and **takeaways**, such as "2 of 3 deaths were to 3+ players: scouting / pathing is the biggest lever". Each fight gets its own card:
+- `review.html`: a page that follows your light/dark theme and works on a phone. It has a session summary (kills/deaths, kill fame vs fame given, best kill, a nemesis who keeps killing you) and **takeaways**, such as "3 of 3 deaths were 2v1s (2 with an enemy healer): when a second player joins, reset or drag them back to your group". It is laid out as a timeline, one entry per fight:
   - a thumbnail, both players' weapons with item icons, and the item-power gap
-  - fight size (1v1, small-scale, group or ZvZ), your share of the damage, the top damage dealer, and enemy healers
+  - fight size (1v1, small-scale, group or ZvZ) and where it happened, your share of the damage, the top damage dealer, and enemy healers
   - a verdict, for example "You carried this one: 52% of the damage in a 2-player fight", "Outnumbered 4v1 with enemy healing - disengage earlier or fight near your group", or "Died 35 s after your kill - possible over-stay / greed"
 - one clip per kill or death (25 s before to 8 s after) and `highlights.mp4` with all of them back to back
 - `review.md`: the same review in Markdown, ready to paste into Discord
@@ -91,25 +90,23 @@ Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 15
 
 For comparison, the first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. Switching the AAC encoder to `-aac_coder fast` saved another ~3% CPU at the same bitrate. Disk use for the 2-minute ring is a few hundred MB at most, stored in `%TEMP%\GankCam-buffer`.
 
-## Config
+## Settings
 
-Everything is saved to `GankCam.json` next to the exe. The settings window covers the common options. A few extra ones can only be changed in the file:
+Everything is set in the app: right-click the tray icon and choose **Settings**. There are no files to edit.
 
-| Key | Default | Meaning |
-|---|---|---|
-| `FfmpegPath` | `""` | Path to `ffmpeg.exe` or its folder. Empty means auto-detect: next to the exe, then PATH, then winget. |
-| `Encoder` | `auto` | Force `nvenc`, `qsv`, `amf`, `mf` or `x264`. To re-detect after a GPU change, delete `GankCam.encoder.txt`. |
-| `Quality` | `20` | Constant-quality level: lower is better and bigger. Presets: 25 / 20 / 16. |
-| `AudioBitrateKbps` | `160` | AAC bitrate per track. |
-| `SegmentSeconds` | `10` | Size of each piece of the disk ring. |
-| `GameExe` | `Albion-Online.exe` | The process that turns the buffer on and off, and feeds track 2. |
-| `CaptureWindowExe` | `""` | A regex for the window to capture. Empty means the game exe. |
-| `DiscordExe` / `TeamSpeakExe` | see file | Process name patterns for tracks 3 and 4. Use `;` to separate several. |
-| `AutoArm` | `true` | Start and stop the buffer with the game. |
-| `AnalyzeAfterSession` | `true` | Build the review when a session stops. |
-| `HighlightPreSeconds` / `HighlightPostSeconds` | `25` / `8` | How much of each fight goes into its highlight clip. |
-| `BufferDir` | `""` | Where the disk ring lives. Empty means `%TEMP%\GankCam-buffer`. |
+| Setting | Options |
+|---|---|
+| Quality | Balanced (smaller files), **High**, Ultra (large files) |
+| Frame rate | 30 or **60 fps** |
+| Encoder | **Automatic**, NVIDIA NVENC, Intel Quick Sync, AMD AMF, Windows Media Foundation, or CPU (x264) |
+| Clip length | 30 s to 5 minutes (**2 minutes**) |
+| Include mic in the mix | Whether track 1 contains your mic |
+| Hotkeys | Save clip, start or stop session, add marker; plus a sound on clip and marker |
+| Session review | Character name and server (Americas, Europe, Asia) |
+| General | Where recordings are saved; start with Windows |
+| FFmpeg | Shows whether it was found, with **Install FFmpeg** and **Locate...** if it wasn't |
 
+The exe folder holds nothing but `GankCam.exe`, so sharing it means sending that one file. Settings are stored in `%APPDATA%\GankCam`, and the log and encoder cache in `%LOCALAPPDATA%\GankCam`. The app looks for FFmpeg next to the exe first, then on PATH, then in the winget install folder.
 ### Starting it from another script
 
 GankCam can be started by anything that launches an exe. A Rainmeter or PowerShell "gaming mode" script can start it with `Start-Process 'C:\path\to\GankCam.exe'`, and only one copy ever runs. **Start GankCam with Windows** in Settings does the same at sign-in.
@@ -140,6 +137,6 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 bin\GankCam.exe --test 60 "(?i)SomeWindow.exe" SomeWindow.exe
 ```
 
-The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `bin\GankCam.test.txt`, and logs to `bin\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`.
+The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\GankCam\test.txt`, and logs to `%LOCALAPPDATA%\GankCam\GankCam.log`. To build the review for a session file directly, run `bin\GankCam.exe --analyze <session.json>`. `--settings` opens the settings window on launch.
 
 The source is C# 5 for .NET Framework 4.x, compiled by the `csc.exe` that ships with Windows: no SDK, no NuGet, no runtime to install.

@@ -1,4 +1,4 @@
-// Headless end-to-end test + resource measurement:
+﻿// Headless end-to-end test + resource measurement:
 //   GankCam.exe --test <seconds> <windowExeRegex> [gameExeForTrack2] [outDir]
 using System;
 using System.Diagnostics;
@@ -70,7 +70,7 @@ namespace GankCam
 
         static void Write(StringBuilder sb)
         {
-            File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GankCam.test.txt"), sb.ToString());
+            File.WriteAllText(Path.Combine(Program.DataDir, "test.txt"), sb.ToString());
         }
     }
 }

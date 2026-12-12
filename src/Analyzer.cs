@@ -239,16 +239,20 @@ namespace GankCam
             double totalDmg = parts.Sum(p => Json.Num(p, "DamageDone"));
             var top = parts.OrderByDescending(p => Json.Num(p, "DamageDone")).FirstOrDefault();
             var healers = parts.Where(p => Json.Num(p, "SupportHealingDone") > 0).ToList();
+            string area = Json.Str(e, "KillArea");
+            area = area.Length == 0 ? "" : ", " + CultureInfo.InvariantCulture.TextInfo.ToTitleCase(area.Replace("_", " ").ToLowerInvariant()).Replace("Pve", "PvE").Replace("Gvg", "GvG");
             string size = attackers <= 1 ? "1v1" : attackers <= 3 ? "small-scale (" + attackers + ")" : attackers <= 10 ? "group fight (" + attackers + ")" : "ZvZ (" + attackers + ")";
             double gap = myIp - theirIp;
             string gapTxt = (gap >= 0 ? "+" : "") + N(gap) + " IP";
 
             if (f.IsKill)
             {
-                f.Title = "Kill: " + Json.Str(victim, "Name") + " (" + N(fame) + " fame)";
+                f.Title = "Kill: " + Json.Str(victim, "Name") + (fame > 0 ? " (" + N(fame) + " fame)" : "");
+                string ally = Json.Str(killer, "AllianceName");
+                if (ally.Length > 0 && ally == Json.Str(victim, "AllianceName")) f.Notes.Add("Same alliance (" + ally + ") - likely an arena, duel or corrupted dungeon fight" + (fame > 0 ? "." : ", so no fame."));
                 f.Notes.Add("Victim: " + Who(victim) + " on " + theirWep + " at " + N(theirIp) + " IP");
                 f.Notes.Add("You: " + myWep + " at " + N(myIp) + " IP (" + gapTxt + ")");
-                f.Notes.Add("Fight size: " + size + (group > 1 ? ", your group " + group : ""));
+                f.Notes.Add("Fight size: " + size + (group > 1 ? ", your group " + group : "") + area);
                 double share = -1;
                 if (myId != null && totalDmg > 0)
                 {
@@ -272,7 +276,7 @@ namespace GankCam
                 f.Title = "Death: by " + Json.Str(killer, "Name") + (attackers > 1 ? " +" + (attackers - 1) : "");
                 f.Notes.Add("Killed by " + Who(killer) + " on " + theirWep + " at " + N(theirIp) + " IP");
                 f.Notes.Add("You: " + myWep + " at " + N(myIp) + " IP (" + gapTxt + " vs killer)");
-                f.Notes.Add("Fight size: " + size + ", fame given " + N(fame));
+                f.Notes.Add("Fight size: " + size + area + ", fame given " + N(fame));
                 if (top != null && totalDmg > 0) f.Notes.Add("Most damage on you: " + Json.Str(top, "Name") + " " + N(Json.Num(top, "DamageDone")) + " (" + (100 * Json.Num(top, "DamageDone") / totalDmg).ToString("0") + "%)");
                 if (healers.Count > 0) f.Notes.Add("They had healing: " + string.Join(", ", healers.Select(h => Json.Str(h, "Name") + " " + N(Json.Num(h, "SupportHealingDone"))).ToArray()));
                 var prevKill = all.LastOrDefault(x => x.IsKill && x.T < f.T && f.T - x.T < 90);
@@ -311,7 +315,7 @@ namespace GankCam
             var s = new Summary();
             var nem = new Dictionary<string, int>();
             double bestFame = 0;
-            int ganks = 0, even = 0, gearLoss = 0, greed = 0;
+            int ganks = 0, even = 0, gearLoss = 0, greed = 0, twoV1 = 0, healed = 0;
             foreach (var f in fights)
             {
                 double fame = Json.Num(f.Ev, "TotalVictimKillFame");
@@ -329,7 +333,8 @@ namespace GankCam
                         string who = Json.Str(p, "Name");
                         nem[who] = (nem.ContainsKey(who) ? nem[who] : 0) + 1;
                     }
-                    if (n >= 3) ganks++; else if (n <= 1) even++;
+                    if (n >= 3) ganks++; else if (n == 2) twoV1++; else if (n <= 1) even++;
+                    if (f.Notes.Any(x => x.StartsWith("They had healing"))) healed++;
                     if (Json.Num(Json.Get(f.Ev, "Victim"), "AverageItemPower") + 100 < Json.Num(Json.Get(f.Ev, "Killer"), "AverageItemPower")) gearLoss++;
                     if (f.Notes.Any(x => x.Contains("over-stay"))) greed++;
                 }
@@ -338,6 +343,8 @@ namespace GankCam
             if (Albion.LastError != null) s.Takeaways.Add(Albion.LastError + " - fights may be missing; use Review last session again later.");
             if (s.Kills + s.Deaths == 0) s.Takeaways.Add("No killboard events in this session's time window (the killboard can lag a few minutes - re-run Analyze later).");
             if (ganks > 0) s.Takeaways.Add(ganks + " of " + s.Deaths + " deaths were to 3+ players: scouting / pathing is the biggest lever.");
+            if (twoV1 > 0) s.Takeaways.Add(twoV1 + " of " + s.Deaths + " deaths were 2v1s" + (healed > 0 ? " (" + healed + " with an enemy healer)" : "") + ": when a second player joins, reset or drag them back to your group instead of finishing the duel.");
+            else if (healed > 0) s.Takeaways.Add(healed + " death(s) came against enemy healing: kill or out-range the healer before committing.");
             if (gearLoss > 0) s.Takeaways.Add(gearLoss + " death(s) came with a 100+ IP deficit vs the killer: pick fights you can gear-check, or upgrade the weak slots.");
             if (even > 0) s.Takeaways.Add(even + " even-numbers loss(es): watch the clips for cooldown trading and potion timing.");
             if (greed > 0) s.Takeaways.Add(greed + " death(s) within 90 s of a kill: loot fast or reset after a fight.");
@@ -345,53 +352,105 @@ namespace GankCam
             return s;
         }
 
+        const string Css = @"
+:root{color-scheme:dark light;--bg:#141414;--fg:#ececec;--muted:#a6a6a6;--line:#2b2b2b;--kill:#57cd80;--death:#ff7070;--link:#8cc2ff;--tag:#202020}
+@media (prefers-color-scheme:light){:root{--bg:#fafafa;--fg:#1b1b1b;--muted:#5e5e5e;--line:#e4e4e4;--kill:#0f7a3f;--death:#c42b2b;--link:#0b5cbd;--tag:#efefef}}
+*{box-sizing:border-box}
+html{background:var(--bg);color:var(--fg);scrollbar-color:var(--line) var(--bg)}
+body{margin:0 auto;max-width:960px;padding:56px 28px 72px;font:15px/1.6 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums}
+::selection{background:color-mix(in srgb,var(--link) 35%,transparent)}
+a{color:var(--link);text-decoration:none;text-underline-offset:3px}
+a:hover{text-decoration:underline}
+a:focus-visible{outline:2px solid var(--link);outline-offset:3px;border-radius:2px}
+h1{font:600 30px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;letter-spacing:-.01em;margin:0 0 6px}
+h2{font-size:17px;font-weight:600;margin:48px 0 12px}
+.meta{color:var(--muted);margin:0}
+.score{font-size:19px;line-height:1.5;margin:28px 0 6px}
+.score b{font-weight:600}.k{color:var(--kill)}.d{color:var(--death)}
+.links{margin:0;color:var(--muted)}
+ul.take{margin:0;padding-left:20px;max-width:70ch}
+ul.take li{margin:4px 0}
+ol.fights{list-style:none;margin:0;padding:0}
+.fight{display:grid;grid-template-columns:64px 240px 1fr;gap:20px;padding:22px 0;border-top:1px solid var(--line)}
+.fight:last-child{border-bottom:1px solid var(--line)}
+.fight>*{min-width:0}
+.time{color:var(--muted);padding-top:2px}
+.shot img{display:block;width:240px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:var(--tag)}
+.fight h3{font-size:16px;line-height:1.5;font-weight:600;margin:0;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.tag{font-size:12px;line-height:1.6;font-weight:600;letter-spacing:.02em;padding:1px 8px;border-radius:999px;background:var(--tag)}
+.sub{color:var(--muted);font-weight:400;font-size:14px}
+.verdict{margin:8px 0 10px;max-width:68ch}
+.facts{margin:0;padding:0;list-style:none;color:var(--muted);font-size:14px;max-width:72ch}
+.facts li{margin:2px 0}
+.gear{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:10px 0 0;font-size:14px;color:var(--muted)}
+.gear img{width:32px;height:32px;flex:none}
+.gear span{overflow-wrap:anywhere}
+.quote{margin:10px 0 0;padding:0;font-size:14px;color:var(--muted);font-style:italic}
+.act{margin:10px 0 0;font-size:14px}
+.markers{margin:0;padding:0;list-style:none}.markers li{padding:4px 0}
+footer{margin-top:48px;color:var(--muted);font-size:13px}
+@media (max-width:720px){body{padding:32px 18px 56px}.fight{grid-template-columns:1fr;gap:10px}.shot img{width:100%;height:auto}}
+";
+
         static string Html(Config cfg, string name, string video, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms, string myId)
         {
             var s = Summarize(fights);
             var b = new StringBuilder();
-            b.Append("<!DOCTYPE html><html><head><meta charset=utf-8><title>GankCam review - " + Esc(name) + "</title><style>");
-            b.Append("body{font:15px/1.5 'Segoe UI',system-ui,sans-serif;background:#111418;color:#e6e6e6;max-width:980px;margin:32px auto;padding:0 20px}");
-            b.Append("h1{font-size:22px;margin:0}h2{font-size:17px;margin:28px 0 10px;color:#fff}.sub{color:#8a93a0}");
-            b.Append(".stats{display:flex;gap:12px;flex-wrap:wrap;margin:18px 0}.stat{background:#1b2027;border-radius:8px;padding:10px 16px;min-width:110px}.stat b{display:block;font-size:22px}");
-            b.Append(".f{display:flex;gap:16px;background:#1b2027;border-radius:10px;padding:14px;margin:12px 0;border-left:4px solid #3a7}.f.d{border-color:#d55}");
-            b.Append(".f img.t{width:300px;border-radius:6px;flex:none}.f h3{margin:0 0 4px;font-size:16px}.v{color:#ffd479;margin:6px 0}ul{margin:4px 0;padding-left:18px}a{color:#7ab8ff}");
-            b.Append(".ic{width:40px;height:40px;vertical-align:middle}.q{color:#9fb3c8;font-style:italic;font-size:13px}</style></head><body>");
-            b.Append("<h1>" + Esc(name) + "</h1><div class=sub>" + Esc(cfg.PlayerName) + " &middot; " + Esc(cfg.Server) + " &middot; " + start.ToLocalTime().ToString("ddd d MMM yyyy HH:mm") + " &middot; " + Clock(dur) + "</div>");
-            b.Append("<div class=stats><div class=stat><b>" + s.Kills + "</b>kills</div><div class=stat><b>" + s.Deaths + "</b>deaths</div><div class=stat><b>" + N(s.FameWon) + "</b>kill fame</div><div class=stat><b>" + N(s.FameLost) + "</b>fame given</div><div class=stat><b>" + markers.Count + "</b>markers</div></div>");
-            b.Append("<p><a href=\"../" + Esc(Path.GetFileName(video)) + "\">Full VOD</a>" + (fights.Any(f => f.Clip != null) ? " &middot; <a href=\"highlights.mp4\">Highlight reel</a>" : "") + "</p>");
-            b.Append("<h2>Takeaways</h2><ul>");
+            string server = cfg.Server.Length > 0 ? char.ToUpper(cfg.Server[0]) + cfg.Server.Substring(1) : "";
+            b.Append("<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">");
+            b.Append("<title>" + Esc(cfg.PlayerName) + " - session review</title><style>" + Css + "</style></head><body><header>");
+            b.Append("<h1>Session review</h1><p class=meta>" + Esc(cfg.PlayerName) + " &middot; " + Esc(server) + " &middot; " + start.ToLocalTime().ToString("ddd d MMM yyyy, HH:mm") + " &middot; " + Clock(dur) + "</p>");
+            b.Append("<p class=score><b class=k>" + s.Kills + "</b> " + (s.Kills == 1 ? "kill" : "kills") + " &nbsp;&middot;&nbsp; <b class=d>" + s.Deaths + "</b> " + (s.Deaths == 1 ? "death" : "deaths")
+                + " &nbsp;&middot;&nbsp; " + N(s.FameWon) + " kill fame &nbsp;&middot;&nbsp; " + N(s.FameLost) + " fame given</p>");
+            b.Append("<p class=links><a href=\"../" + Esc(Path.GetFileName(video)) + "\">Watch the full VOD</a>" + (fights.Any(f => f.Clip != null) ? " &nbsp;&middot;&nbsp; <a href=\"highlights.mp4\">Highlight reel</a>" : "") + "</p></header><main>");
+
+            b.Append("<h2>Takeaways</h2><ul class=take>");
             foreach (var t in s.Takeaways) b.Append("<li>" + Esc(t) + "</li>");
             if (s.BestKill != null) b.Append("<li>Best kill: " + Esc(s.BestKill) + "</li>");
             if (s.Nemesis != null) b.Append("<li>Nemesis: " + Esc(s.Nemesis) + "</li>");
-            b.Append("</ul><h2>Fights</h2>");
-            foreach (var f in fights)
+            b.Append("</ul>");
+
+            if (fights.Count > 0)
             {
-                var me = Json.Get(f.Ev, f.IsKill ? "Killer" : "Victim"); var them = Json.Get(f.Ev, f.IsKill ? "Victim" : "Killer");
-                b.Append("<div class=\"f" + (f.IsKill ? "" : " d") + "\">");
-                if (f.Thumb != null) b.Append("<a href=\"" + (f.Clip ?? f.Thumb) + "\"><img class=t src=\"" + f.Thumb + "\"></a>");
-                b.Append("<div><h3>" + Clock(f.T) + " &middot; " + Esc(f.Title) + "</h3>");
-                b.Append(Icon(me) + " <span class=sub>vs</span> " + Icon(them));
-                b.Append("<div class=v>" + Esc(f.Verdict) + "</div><ul>");
-                foreach (var n in f.Notes) b.Append("<li>" + Esc(n) + "</li>");
-                b.Append("</ul>");
-                var said = comms.Where(c => c.Key >= f.T - 20 && c.Key <= f.T + 5).ToList();
-                foreach (var c in said) b.Append("<div class=q>" + Clock(c.Key) + " &ldquo;" + Esc(c.Value) + "&rdquo;</div>");
-                b.Append("<div class=sub><a href=\"https://albiononline.com/killboard/kill/" + Json.Str(f.Ev, "EventId") + "\">killboard</a>" + (f.Clip != null ? " &middot; <a href=\"" + f.Clip + "\">clip</a>" : "") + "</div></div></div>");
+                b.Append("<h2>Fights</h2><ol class=fights>");
+                foreach (var f in fights)
+                {
+                    var killer = Json.Get(f.Ev, "Killer"); var victim = Json.Get(f.Ev, "Victim");
+                    var me = f.IsKill ? killer : victim; var them = f.IsKill ? victim : killer;
+                    int n = (int)Json.Num(f.Ev, "numberOfParticipants");
+                    string who = f.IsKill ? Json.Str(victim, "Name") : "Killed by " + Json.Str(killer, "Name") + (n > 1 ? " +" + (n - 1) : "");
+                    string guild = Json.Str(them, "GuildName");
+                    string link = f.Clip ?? (f.Thumb != null ? "../" + Path.GetFileName(video) : null);
+                    b.Append("<li class=fight><div class=time>" + Clock(f.T) + "</div><div class=shot>");
+                    if (f.Thumb != null) b.Append("<a href=\"" + Esc(link) + "\"><img src=\"" + f.Thumb + "\" width=240 height=135 alt=\"Frame at " + Clock(f.T) + ": " + Esc(who) + "\"></a>");
+                    b.Append("</div><div><h3><span class=\"tag " + (f.IsKill ? "k" : "d") + "\">" + (f.IsKill ? "Kill" : "Death") + "</span>" + Esc(who)
+                        + "<span class=sub>" + Esc(string.Join(" \u00b7 ", new[] { guild, Json.Num(f.Ev, "TotalVictimKillFame") > 0 ? N(Json.Num(f.Ev, "TotalVictimKillFame")) + " fame" : "" }.Where(x => x.Length > 0).ToArray())) + "</span></h3>");
+                    b.Append("<p class=verdict>" + Esc(f.Verdict) + "</p><ul class=facts>");
+                    foreach (var note in f.Notes) b.Append("<li>" + Esc(note) + "</li>");
+                    b.Append("</ul><p class=gear>" + Gear(me) + "<span>vs</span>" + Gear(them) + "</p>");
+                    foreach (var c in comms.Where(c => c.Key >= f.T - 20 && c.Key <= f.T + 5))
+                        b.Append("<p class=quote>" + Clock(c.Key) + " &ldquo;" + Esc(c.Value) + "&rdquo;</p>");
+                    b.Append("<p class=act>" + (f.Clip != null ? "<a href=\"" + f.Clip + "\">Watch clip</a> &nbsp;&middot;&nbsp; " : "")
+                        + "<a href=\"https://albiononline.com/killboard/kill/" + Json.Str(f.Ev, "EventId") + "\">Killboard</a></p></div></li>");
+                }
+                b.Append("</ol>");
             }
             if (markers.Count > 0)
             {
-                b.Append("<h2>Your markers</h2><ul>");
-                foreach (var m in markers) b.Append("<li>" + Clock(m.Key) + " &middot; " + Esc(m.Value) + "</li>");
+                b.Append("<h2>Markers</h2><ul class=markers>");
+                foreach (var m in markers) b.Append("<li><span class=sub>" + Clock(m.Key) + "</span> &nbsp; " + Esc(m.Value) + "</li>");
                 b.Append("</ul>");
             }
-            b.Append("<p class=sub>Generated by GankCam from the public Albion killboard. Chapters were added to the VOD.</p></body></html>");
+            b.Append("</main><footer>Built by GankCam from the public Albion killboard. Every fight is also a chapter in the VOD.</footer></body></html>");
             return b.ToString();
         }
 
-        static string Icon(object p)
+        /// Weapon icon + name for the gear line (icons load from Albion's public render service).
+        static string Gear(object p)
         {
             string w = Albion.Item(Json.Get(p, "Equipment"), "MainHand");
-            return (w.Length > 0 ? "<img class=ic title=\"" + Esc(Albion.Pretty(w)) + "\" src=\"https://render.albiononline.com/v1/item/" + Uri.EscapeDataString(w) + ".png?size=64\">" : "") + Esc(Json.Str(p, "Name"));
+            string img = w.Length > 0 ? "<img src=\"https://render.albiononline.com/v1/item/" + Uri.EscapeDataString(w) + ".png?size=64\" width=32 height=32 alt=\"\" loading=lazy>" : "";
+            return img + "<span>" + Esc(Json.Str(p, "Name")) + (w.Length > 0 ? ", " + Esc(Albion.Pretty(w)) : "") + "</span>";
         }
 
         static string Markdown(Config cfg, string name, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers)
