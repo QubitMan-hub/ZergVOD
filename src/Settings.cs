@@ -18,7 +18,7 @@ namespace ZergVOD
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, limit, keepDays, minFree;
-        Toggle micMix, sound, startup, shrink, screenFb, autoRec;
+        Toggle micMix, sound, startup, shrink, screenFb, autoRec, updates;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
@@ -168,6 +168,7 @@ namespace ZergVOD
             startup = ToggleRow(t, "Start with Windows", IsStartup());
             autoRec = ToggleRow(t, "Record automatically when Albion opens", cfg.AutoArm);
             Hint(t, "Off: nothing records until you press the record hotkey (Alt+F9), and the same key stops it.");
+            updates = ToggleRow(t, "Tell me when a new version is out", cfg.CheckUpdates);
 
             var adv = Fold(t);
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
@@ -316,7 +317,7 @@ namespace ZergVOD
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
                 || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms;
             cfg.Encoder = enc; cfg.Codec = cod;
-            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked;
+            cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;
             cfg.PlayerName = player.Text.Trim();

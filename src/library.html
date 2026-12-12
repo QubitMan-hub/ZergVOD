@@ -112,6 +112,8 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,8px);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;display:flex;gap:12px;align-items:center;z-index:9}
 .toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}
 .toast button{color:var(--bg);font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.upd{position:fixed;right:20px;bottom:20px;width:310px;background:var(--side);border:1px solid var(--line);border-radius:10px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:40}
+.upd b{font-size:14px;font-weight:600}.upd p{margin:6px 0 12px;color:var(--muted);font-size:13px;line-height:1.5}.upd div{display:flex;gap:8px}
 .store{padding:10px 18px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
 .store .bar{height:4px;border-radius:2px;background:var(--tag);margin-top:6px;overflow:hidden}
 .store .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
@@ -154,6 +156,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 </aside>
 <main id="main"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="upd" id="upd" role="dialog" aria-labelledby="updT" hidden><b id="updT"></b><p id="updP"></p><div><button class="btn primary" id="updGo">Update now</button><button class="btn" id="updLater">Later</button></div></div>
 <script>
 const T = new URLSearchParams(location.search).get('t');
 const $ = s => document.querySelector(s);
@@ -891,9 +894,24 @@ async function refresh(force) {
   else if (force) select(cur.id);
 }
 
+let appVer = null, skipUpd = null, updating = false;
+function showUpdate() {
+  const u = state.update, box = $('#upd');
+  if (!u || u.version === skipUpd) { box.hidden = true; return; }
+  box.hidden = false;
+  $('#updT').textContent = 'ZergVOD ' + u.version + ' is out';
+  const err = u.status && u.status.indexOf('error: ') === 0;
+  if (err) updating = false;
+  $('#updP').textContent = err ? u.status.slice(7) : updating || u.status === 'downloading' ? 'Downloading. ZergVOD restarts by itself in a few seconds.' : 'Updating takes a few seconds. Your settings and recordings stay as they are.';
+  $('#updGo').disabled = updating || u.status === 'downloading';
+}
+$('#updGo').onclick = async () => { const r = await api('/api/update', {method: 'POST'}); if (r !== 'ok') { toast(r); return; } updating = true; showUpdate(); };
+$('#updLater').onclick = () => { skipUpd = state.update && state.update.version; $('#upd').hidden = true; };
 async function poll() {
   try {
     state = await api('/api/state');
+    if (appVer && state.app !== appVer) { location.reload(); return; } // updated: load the new page
+    appVer = state.app; showUpdate();
     if (offline) { offline = false; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
     document.documentElement.style.setProperty('--accent', state.accent);
     $('#status').textContent = state.status;

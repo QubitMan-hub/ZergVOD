@@ -35,6 +35,8 @@ namespace ZergVOD
 
         readonly Action<Action> onUi;
         public Action OpenSettings = delegate { };
+        public Func<bool> Recording = () => false;
+        public Action Quit = delegate { };
         public Library(Config cfg, Func<string> status, Action<Action> onUi) { this.cfg = cfg; this.status = status; this.onUi = onUi; }
 
         /// Puts a file on the clipboard the way Explorer does, so Ctrl+V in Discord attaches it.
@@ -66,11 +68,14 @@ namespace ZergVOD
             if (string.IsNullOrEmpty(token) || token.Length < 32) token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
             try
             {
+                // no ReuseAddress: on Windows it would let us bind on top of a socket that is still listening
                 listener = new TcpListener(IPAddress.Loopback, want);
-                if (want > 0) listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); // our old connections may sit in TIME_WAIT
                 listener.Start();
             }
             catch (SocketException) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
+            // Not inheritable: otherwise Edge and ffmpeg, started by us, keep the port open after we quit,
+            // and a restarted ZergVOD (an update) would find the page talking to a dead socket.
+            SetHandleInformation(listener.Server.Handle, 1 /* HANDLE_FLAG_INHERIT */, 0);
             port = ((IPEndPoint)listener.LocalEndpoint).Port;
             samePort = port == want;
             try { File.WriteAllText(keyFile, port + "|" + token); } catch { }
@@ -97,6 +102,7 @@ namespace ZergVOD
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr h, int mask, int flags);
 
         static IntPtr FindViewer()
         {
@@ -362,7 +368,8 @@ namespace ZergVOD
                         { "accent", "#" + (Theme.Accent.ToArgb() & 0xFFFFFF).ToString("x6") },
                         { "hotkeys", new Dictionary<string, object> { { "clip", cfg.HotkeySaveClip }, { "session", cfg.HotkeyToggleSession }, { "marker", cfg.HotkeyMarker } } },
                         { "features", new Dictionary<string, object> { { "review", cfg.FeatReview }, { "draw", cfg.FeatDraw }, { "stats", cfg.FeatStats }, { "battles", cfg.FeatBattles }, { "comms", cfg.FeatComms }, { "silver", cfg.FeatSilver } } },
-                        { "storage", StorageInfo() }
+                        { "storage", StorageInfo() }, { "app", Program.Version },
+                        { "update", Updater.Latest == null ? null : new Dictionary<string, object> { { "version", Updater.Latest }, { "status", Updater.Status } } }
                     });
                     return;
                 case "/api/list":
@@ -417,6 +424,13 @@ namespace ZergVOD
                         { "state", job.State }, { "progress", job.Progress }, { "error", job.Error }, { "res", job.Res },
                         { "bytes", job.Bytes }, { "out", job.Output != null ? Id(job.Output) : null }, { "name", job.Output != null ? Path.GetFileName(job.Output) : null }
                     });
+                    return;
+                case "/api/update":
+                    if (method != "POST") { SendJson(s, "ok"); return; }
+                    if (Updater.Latest == null) { SendJson(s, "You already have the latest version."); return; }
+                    if (Recording()) { SendJson(s, "Stop recording first (" + cfg.HotkeyToggleSession + "), then update."); return; }
+                    Updater.Install(cfg, Quit);
+                    SendJson(s, "ok");
                     return;
                 case "/api/settings":
                     if (method == "POST") onUi(OpenSettings);

@@ -47,6 +47,7 @@ namespace ZergVOD
         public string GameExe { get; set; }
         public string CaptureWindowExe { get; set; }
         public bool AutoArm { get; set; }
+        public bool CheckUpdates { get; set; }
         public string HotkeySaveClip { get; set; }
         public string HotkeyToggleSession { get; set; }
         public string HotkeyMarker { get; set; }
@@ -100,6 +101,7 @@ namespace ZergVOD
             GameExe = "Albion-Online.exe";
             CaptureWindowExe = "";
             AutoArm = false; // nothing records until the hotkey
+            CheckUpdates = true;
             HotkeySaveClip = "Alt+F10";
             HotkeyToggleSession = "Alt+F9";
             HotkeyMarker = "Alt+F8";

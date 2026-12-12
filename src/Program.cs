@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.5.2";
+        public const string Version = "1.6.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -88,6 +88,7 @@ namespace ZergVOD
             if (args.Length >= 1 && args[0] == "--test-fallback") return SelfTest.RunFallback(cfg, args);
             if (args.Length >= 1 && args[0] == "--test-replay") return SelfTest.RunReplay(cfg, args);
 
+            Updater.AfterUpdate(args);
             bool created;
             using (var mutex = new Mutex(true, "ZergVOD.SingleInstance", out created))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "ZergVOD.Show"))
@@ -188,6 +189,9 @@ namespace ZergVOD
             rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
             lib = new Library(cfg, StatusText, a => ui.Post(_ => a(), null));
             lib.OpenSettings = () => ShowSettings();
+            lib.Recording = () => rec.InSession || rec.Armed;
+            lib.Quit = () => ui.Post(_ => Quit(), null);
+            Updater.Start(cfg);
             kb = new Killboard(cfg, rec);
             rec.AfterSession = AfterSession;
             Ff.Locate(cfg);
@@ -421,7 +425,7 @@ namespace ZergVOD
         {
             if (rec.Armed) return (rec.InSession ? "Recording session" : "Keeping the last " + Clip(cfg.BufferSeconds)) + "  ·  " + Friendly(rec.EncoderName);
             if (Ff.Ffmpeg == null) return "FFmpeg missing - open Settings";
-            return "Waiting for Albion";
+            return cfg.AutoArm ? "Waiting for Albion" : "Ready. Press " + cfg.HotkeyToggleSession + " to record";
         }
 
         static string Clip(int s) { return s % 60 == 0 ? (s / 60) + (s == 60 ? " minute" : " minutes") : s + " seconds"; }
