@@ -1,4 +1,4 @@
-﻿<p align="center">
+<p align="center">
   <img src="docs/brand/banner.webp" alt="ZergVOD: every fight on tape, every death a lesson. A featherweight recorder and VOD reviewer for Albion Online." width="880">
 </p>
 
@@ -8,7 +8,6 @@
 
 Press a key and ZergVOD records your Albion fights, lets you clip the last 2 minutes, and turns the session into a
 VOD review built from the public killboard: every kill and death becomes a chapter, a clip and a short lesson.
-*Formerly GankCam: updating keeps your settings and recordings.*
 
 ## Your loadout
 
