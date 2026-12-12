@@ -42,6 +42,8 @@ namespace GankCam
         public string Encoder { get; set; }
         public int Quality { get; set; }
         public int AudioBitrateKbps { get; set; }
+        public int SystemAudioAdvanceMs { get; set; }
+        public int GameAudioAdvanceMs { get; set; }
         public string GameExe { get; set; }
         public string CaptureWindowExe { get; set; }
         public bool AutoArm { get; set; }
@@ -91,7 +93,7 @@ namespace GankCam
             BufferDir = "";
             BufferSeconds = 120;
             SegmentSeconds = 10;
-            Fps = 60;
+            Fps = 30;
             Encoder = "auto";
             Quality = 20;
             AudioBitrateKbps = 160;

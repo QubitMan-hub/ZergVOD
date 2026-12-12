@@ -192,7 +192,7 @@ namespace GankCam
             }
             foreach (var p in all)
             {
-                string chain = "gfxcapture=monitor_idx=0:max_framerate=30:width=-16:height=-16" + (p.Chain.Length > 0 ? "," + p.Chain : "");
+                string chain = "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2" + (p.Chain.Length > 0 ? "," + p.Chain : "");
                 string o;
                 int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 20 " + p.Encoder + " -f null -", out o, 20000);
                 Log.Info("encoder probe " + p.Name + ": " + (rc == 0 ? "ok" : "fail " + o.Trim().Replace(Environment.NewLine, " | ")));
@@ -245,6 +245,19 @@ namespace GankCam
         }
 
         /// Free space on the drive that holds a path, in bytes (0 if unknown).
+        // File.Move claims the final name atomically, even when two exports finish together.
+        public static string Publish(string staged, string preferred)
+        {
+            string target = preferred;
+            for (int suffix = 2; ; suffix++)
+            {
+                try { File.Move(staged, target); return target; }
+                catch (IOException) { if (!File.Exists(target) || !File.Exists(staged)) throw; }
+                target = Path.Combine(Path.GetDirectoryName(preferred),
+                    Path.GetFileNameWithoutExtension(preferred) + "_" + suffix + Path.GetExtension(preferred));
+            }
+        }
+
         public static long FreeBytes(string path)
         {
             try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))).AvailableFreeSpace; } catch { return 0; }
@@ -260,7 +273,6 @@ namespace GankCam
         AudioEngine audio;
         Pipeline pipeline;
         DateTime armedUtc;
-        bool clockSynced;
         string bufDir, listPath;
         int wrap;
         readonly LinkedList<string> tail = new LinkedList<string>();
@@ -293,7 +305,7 @@ namespace GankCam
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
 
         /// Screen mode only: cover the picture whenever Albion is not the window in front, so alt-tabbed
-        /// windows (Discord, browser) never end up in a clip. Checked 5 times a second; costs nothing measurable.
+        /// windows are masked after a focus change is detected.
         void UpdateMask()
         {
             try
@@ -308,20 +320,24 @@ namespace GankCam
                     catch { }
                 }
                 bool want = !front;
-                if (want == masked) return;
-                masked = want;
-                lock (lk) { if (ff == p && !p.HasExited) { p.StandardInput.Write("cdrawbox@mask -1 enable " + (want ? "1" : "0") + "\n"); p.StandardInput.Flush(); } }
+                lock (lk)
+                {
+                    if (ff != p || p.HasExited || want == masked) return;
+                    p.StandardInput.Write("cdrawbox@mask -1 enable " + (want ? "1" : "0") + "\n");
+                    p.StandardInput.Flush();
+                    masked = want;
+                }
             }
             catch { }
         }
 
         const int MaxSide = 4096;
-        /// gfxcapture size options: native size rounded to 16, or scaled to fit MaxSide.
+        /// gfxcapture size options: native size rounded to even dimensions, or scaled to fit MaxSide.
         static string FitSize(System.Drawing.Size s)
         {
-            if (s.IsEmpty || (s.Width <= MaxSide && s.Height <= MaxSide)) return ":width=-16:height=-16";
+            if (s.IsEmpty || (s.Width <= MaxSide && s.Height <= MaxSide)) return ":width=-2:height=-2";
             double k = Math.Min(MaxSide / (double)s.Width, MaxSide / (double)s.Height);
-            int w = (int)(s.Width * k) / 16 * 16, h = (int)(s.Height * k) / 16 * 16;
+            int w = (int)(s.Width * k) / 2 * 2, h = (int)(s.Height * k) / 2 * 2;
             Log.Info("capture " + s.Width + "x" + s.Height + " is larger than " + MaxSide + ", recording at " + w + "x" + h);
             return ":width=" + w + ":height=" + h;
         }
@@ -367,6 +383,11 @@ namespace GankCam
         public double StreamTime(DateTime utc) { return (utc - armedUtc).TotalSeconds; }
         public DateTime UtcAt(double stream) { return armedUtc.AddSeconds(stream); }
 
+        internal static string VideoClock(DateTime origin)
+        {
+            string epoch = Ff.F((origin - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+            return ",select='gte(t,1)',setpts='if(eq(N,0),(time(0)-" + epoch + ")/TB,PREV_OUTPTS+PTS-PREV_INPTS)'";
+        }
         public bool Arm()
         {
             lock (lk)
@@ -395,16 +416,20 @@ namespace GankCam
                     // exclusive fullscreen hands window capture a black picture: record the monitor Albion is on instead,
                     // with a black cover (drawbox@mask) GankCam switches on whenever Albion is not in front
                     video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
-                        + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12") + "[v]";
+                        + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12");
                 }
                 else
                     video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + cfg.Fps + fit + ":resize_mode=scale_aspect"
-                        + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "") + "[v]";
+                        + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "");
 
                 audio = new AudioEngine(cfg);
+                DateTime audioOrigin = audio.Start();
+                video += VideoClock(audioOrigin) + "[v]";
                 var a = new StringBuilder();
-                a.Append("-hide_banner -nostats -loglevel warning -progress pipe:1 -stats_period 1 -filter_complex \"" + video + "\"");
-                foreach (var p in audio.Pipes) a.Append(" -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
+                a.Append("-hide_banner -nostats -loglevel warning -filter_complex \"" + video + "\"");
+                // These pipes carry known raw PCM. Probing them sequentially delays video startup
+                // while already-connected audio tracks accumulate samples from before the first frame.
+                foreach (var p in audio.Pipes) a.Append(" -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
                 a.Append(" -map [v]");
                 for (int i = 0; i < AudioEngine.Tracks; i++) a.Append(" -map " + i + ":a");
                 a.Append(" " + pipeline.Encoder + " -g " + (cfg.Fps * 2) + " -force_key_frames \"expr:gte(t,n_forced*2)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
@@ -419,33 +444,21 @@ namespace GankCam
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, a.ToString())
                 {
                     UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true
+                    RedirectStandardInput = true, RedirectStandardError = true
                 };
                 Log.Info("arm: " + pipeline.Name + " | ffmpeg " + a);
-                audio.Start();
-                ff = Process.Start(psi);
+                try { ff = Process.Start(psi); }
+                catch { audio.Stop(); audio = null; throw; }
                 Job.Assign(ff);
+                try { ff.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                 lock (tail) tail.Clear();
                 ff.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
                     lock (tail) { tail.AddLast(e.Data); if (tail.Count > 30) tail.RemoveFirst(); }
                 };
-                armedUtc = DateTime.UtcNow;
-                clockSynced = false;
-                var started = DateTime.UtcNow;
-                // the stream clock: t=0 is ffmpeg's first frame, not when the process started
-                ff.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
-                {
-                    if (e.Data == null || !e.Data.StartsWith("out_time_us=")) return;
-                    long us;
-                    if (!long.TryParse(e.Data.Substring(12), out us) || us <= 0) return;
-                    var est = DateTime.UtcNow.AddTicks(-us * 10);
-                    if ((DateTime.UtcNow - started).TotalSeconds > 30) return; // settled
-                    if (!clockSynced || est < armedUtc) { armedUtc = est; clockSynced = true; }
-                };
+                armedUtc = audioOrigin;
                 ff.BeginErrorReadLine();
-                ff.BeginOutputReadLine();
                 lock (Markers) Markers.Clear();
                 nextEntry = 0;
                 armedSize = GameWindowSize();
@@ -559,7 +572,7 @@ namespace GankCam
                     {
                         Log.Info("low disk space (" + (free >> 20) + " MB), stopping session");
                         StopSessionLocked();
-                        Notify("Disk almost full: the session was stopped and saved.", true);
+                        Notify("Disk almost full: session recording stopped.", true);
                     }
                 }
                 if (!ff.HasExited) return true;
@@ -572,7 +585,7 @@ namespace GankCam
 
         void Cleanup()
         {
-            if (InSession) { CopyNewParts(); FinishSession(); }
+            if (InSession) { if (CopyNewParts()) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
             if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
             if (ff != null) { ff.Dispose(); ff = null; }
@@ -683,8 +696,9 @@ namespace GankCam
                 chosen = all.Where(s => s.End > start && s.Start < end).ToList();
                 from = start; to = end;
             }
+            string staged = null;
             // copy the files out first: the ring keeps rotating underneath us
-            string tmp = Path.Combine(bufDir, "clip_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string tmp = Path.Combine(bufDir, "clip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
             try
             {
@@ -704,15 +718,17 @@ namespace GankCam
                 string dir = Path.Combine(cfg.ResolvedOutputDir, "Clips");
                 Directory.CreateDirectory(dir);
                 string outp = Path.Combine(dir, (name ?? "Albion_" + UtcAt(from).ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss")) + ".mp4");
+                staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
                 string o;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + Tag + Ff.TrackTitles() + " -movflags +faststart \"" + outp + "\"", out o, 60000);
+                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + Tag + Ff.TrackTitles() + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
+                outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
                 LastSaved = outp;
                 return outp;
             }
-            finally { try { Directory.Delete(tmp, true); } catch { } }
+            finally { try { if (staged != null) File.Delete(staged); } catch { } try { Directory.Delete(tmp, true); } catch { } }
         }
 
         static void CopyShared(string src, string dst)
@@ -722,39 +738,62 @@ namespace GankCam
         }
 
         // ---------- session recording ----------
-        public void StartSession()
+        public bool StartSession()
         {
             lock (lk)
             {
-                if (ff == null || InSession) return;
+                if (ff == null || ff.HasExited || InSession) return false;
                 long free = Ff.FreeBytes(cfg.ResolvedOutputDir);
-                if (free > 0 && free < (long)cfg.MinFreeGB << 30) { Notify("Not enough free disk space to record a session.", true); return; }
-                InSession = true;
+                if (free > 0 && free < (long)cfg.MinFreeGB << 30) { Notify("Not enough free disk space to record a session.", true); return false; }
+
                 sessionStartUtc = DateTime.UtcNow;
                 sessionStartStream = StreamNow;
-                partsDir = Path.Combine(cfg.ResolvedOutputDir, "Sessions", ".parts_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
-                Directory.CreateDirectory(partsDir);
+                partsDir = Path.Combine(cfg.ResolvedOutputDir, "Sessions", ".parts_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N"));
+                try { Directory.CreateDirectory(partsDir); }
+                catch (Exception e) { Notify("Cannot start session: " + e.Message, true); return false; }
                 parts.Clear();
                 nextEntry = ReadList().Count;
                 if (audio != null) audio.ResetTalk();
                 SaveSessionState();
+                InSession = true;
                 Log.Info("session started");
+                return true;
             }
         }
 
-        void CopyNewParts()
+        bool CopyNewParts()
         {
             var list = ReadList();
-            for (int i = nextEntry; i < list.Count; i++)
+            while (nextEntry < list.Count)
             {
-                if (list[i].End <= sessionStartStream) continue;
-                string dst = Path.Combine(partsDir, "part_" + i.ToString("000000") + ".ts");
-                try { CopyShared(list[i].File, dst); parts.Add(new SegEntry { File = dst, Start = list[i].Start, End = list[i].End }); }
-                catch (Exception e) { Log.Info("session copy: " + e.Message); }
+                if (nextEntry <= list.Count - wrap)
+                {
+                    KeepInterruptedSession("A segment expired from the recording buffer.");
+                    return false;
+                }
+                var entry = list[nextEntry];
+                if (entry.End > sessionStartStream)
+                {
+                    string dst = Path.Combine(partsDir, "part_" + nextEntry.ToString("000000") + ".ts");
+                    try
+                    {
+                        CopyShared(entry.File, dst + ".tmp");
+                        File.Move(dst + ".tmp", dst);
+                        parts.Add(new SegEntry { File = dst, Start = entry.Start, End = entry.End });
+                    }
+                    catch (Exception e) { Log.Info("session copy: " + e.Message); return false; }
+                }
+                nextEntry++;
             }
-            nextEntry = Math.Max(nextEntry, list.Count);
+            return true;
         }
 
+        void KeepInterruptedSession(string reason)
+        {
+            if (!InSession) return;
+            InSession = false;
+            Notify(reason + " Completed session parts are in " + partsDir, true);
+        }
         /// What a crash would need to rebuild the session: start time, markers, talk spans.
         void SaveSessionState()
         {
@@ -774,14 +813,15 @@ namespace GankCam
         void StopSessionLocked()
         {
             if (!InSession) return;
-            CopyNewParts();
+            if (!CopyNewParts()) { KeepInterruptedSession("Could not save the final segments."); return; }
             if (ff != null)
             {
                 var cur = InProgress(ReadList());
                 if (cur.End > cur.Start && File.Exists(cur.File))
                 {
                     string dst = Path.Combine(partsDir, "part_999999.ts");
-                    CopyShared(cur.File, dst);
+                    try { CopyShared(cur.File, dst + ".tmp"); File.Move(dst + ".tmp", dst); }
+                    catch (Exception e) { KeepInterruptedSession("Could not save the final segment: " + e.Message); return; }
                     parts.Add(new SegEntry { File = dst, Start = cur.Start, End = cur.End, Partial = true });
                 }
             }
@@ -837,12 +877,17 @@ namespace GankCam
                 string sessions = Path.GetDirectoryName(dir);
                 string outp = Path.Combine(sessions, name + ".mp4");
                 string building = Path.Combine(dir, "building.mp4"); // inside the parts folder, so a crash leaves it with the rest
+                // InProgress measured a safe endpoint before the live segment was copied.
+                // The copy can end inside a later AAC packet.
+                bool partialTail = parts[parts.Count - 1].Partial;
+                string durationLimit = partialTail ? " -t " + Ff.F(total) : "";
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -nostats -progress pipe:1 -y -f mpegts -i pipe:0 -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + tag + Ff.TrackTitles() + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
+                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + tag + Ff.TrackTitles() + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
                 int deleted = 0;
                 int rc;
+                Exception feedError = null;
                 using (var p = Process.Start(psi))
                 {
                     Job.Assign(p);
@@ -852,8 +897,21 @@ namespace GankCam
                     var feed = p.StandardInput.BaseStream;
                     var writer = new Thread(() =>
                     {
-                        try { foreach (var part in parts) using (var fs = new FileStream(part.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) fs.CopyTo(feed); }
-                        catch (Exception e) { Log.Info("session feed: " + e.Message); }
+                        try
+                        {
+                            foreach (var part in parts)
+                                using (var fs = new FileStream(part.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                                {
+                                    try { fs.CopyTo(feed); }
+                                    catch (IOException e)
+                                    {
+                                        // FFmpeg may finish at the requested endpoint before consuming the tail.
+                                        int code = e.HResult & 0xffff;
+                                        if (part != parts[parts.Count - 1] || !partialTail || (code != 109 && code != 232)) throw;
+                                    }
+                                }
+                        }
+                        catch (Exception e) { feedError = e; }
                         finally { try { feed.Close(); } catch { } }
                     }) { IsBackground = true };
                     writer.Start();
@@ -869,18 +927,18 @@ namespace GankCam
                         }
                     }
                     p.WaitForExit();
-                    writer.Join(5000);
+                    writer.Join();
                     rc = p.ExitCode;
                 }
-                if (rc != 0 || !File.Exists(building))
+                if (feedError != null || rc != 0 || !File.Exists(building))
                 {
+                    if (feedError != null) Log.Info("session feed: " + feedError.Message);
                     Log.Info("session build failed: " + err);
                     try { if (File.Exists(building) && new FileInfo(building).Length < 4096) File.Delete(building); } catch { } // a partial build is kept: recovery saves it as part 1
                     notify("Session save failed. Its parts are kept in " + dir, true);
                     return null;
                 }
-                if (File.Exists(outp)) outp = Path.Combine(sessions, name + "_" + DateTime.Now.ToString("HHmmss") + ".mp4");
-                File.Move(building, outp);
+                outp = Ff.Publish(building, outp);
                 var side = new Dictionary<string, object>();
                 side["video"] = Path.GetFileName(outp);
                 side["startUtc"] = fileStartUtc.ToString("o");
@@ -910,14 +968,14 @@ namespace GankCam
                     var files = Directory.GetFiles(dir, "part_*.ts").OrderBy(f => f).ToList();
                     string building = Path.Combine(dir, "building.mp4");
                     DateTime start;
-                    if (!DateTime.TryParseExact(Path.GetFileName(dir).Substring(7), "yyyyMMdd_HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out start)) start = Directory.GetCreationTime(dir);
+                    if (!DateTime.TryParseExact(string.Join("_", Path.GetFileName(dir).Substring(7).Split('_').Take(2).ToArray()), "yyyyMMdd_HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out start)) start = Directory.GetCreationTime(dir);
                     var startUtc = start.ToUniversalTime();
                     string name = "Albion_" + start.ToString("yyyy-MM-dd_HH-mm-ss");
                     if (File.Exists(building) && new FileInfo(building).Length > 0)
                     {
                         // interrupted while building: what was built so far is a valid file; the rest becomes part 2
                         string p1 = Path.Combine(root, name + "_part1.mp4");
-                        File.Move(building, p1);
+                        p1 = Ff.Publish(building, p1);
                         name += "_part2";
                         startUtc = startUtc.AddSeconds(Ff.Duration(p1));
                     }
@@ -932,6 +990,11 @@ namespace GankCam
                         if (c.Length < 2 || !double.TryParse(c[1], NumberStyles.Float, CultureInfo.InvariantCulture, out d) || d <= 0) continue;
                         if (!double.TryParse(c[0], NumberStyles.Float, CultureInfo.InvariantCulture, out st)) st = t;
                         parts.Add(new SegEntry { File = f, Start = st, End = st + d }); t = st + d;
+                    }
+                    if (parts.Count != files.Count)
+                    {
+                        notify("Recovery found an unreadable segment. Session parts are kept in " + dir, true);
+                        continue;
                     }
                     var marks = new List<KeyValuePair<double, string>>();
                     try
