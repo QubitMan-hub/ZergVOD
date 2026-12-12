@@ -48,6 +48,7 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 | **Alt+F9** | Start/stop recording the whole session |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
+- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for GankCam. In exclusive **Fullscreen** it records the screen instead and blacks out anything that isn't Albion; that costs more CPU (see [Measured cost](#measured-cost)).
 - **Tray icon:** grey means waiting for Albion, green means buffering, red means recording a session. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\GankCam\Clips` and `Videos\GankCam\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
@@ -192,6 +193,7 @@ Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 15
 | Recording, default settings | 1.2–1.5% CPU, 42 MB | 6.2–6.7% CPU, ~190 MB |
 | Recording, every feature on | 1.2% CPU, 42 MB | 6.4% CPU, ~191 MB |
 | Saving a 2-minute clip | | under 1 s of stream copy, no re-encode |
+| Recording, Albion in exclusive fullscreen | 1.8% CPU, 46 MB | 22% CPU, ~215 MB (the picture has to pass through the CPU to be blacked out on alt-tab) |
 | Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
 
 The previous version, measured the same way on the same day, used 6.2–6.5% CPU and 202–211 MB for ffmpeg, so the new features cost nothing measurable. The first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. The clip buffer is stored in `%TEMP%\GankCam-buffer` and is a few hundred MB at most (about 0.75 GB with automatic clips on).
@@ -230,7 +232,7 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 - **Session recording** moves each finished segment out of the ring into a parts folder. When the session ends, the parts are streamed into one fragmented MP4 (readable even if it's cut off) and each part is deleted once it's in. There's no second encode.
 - **Marker times** come from ffmpeg's own clock (its first frame), not from when GankCam started it, so chapters land on the right frame.
 - **When the game window changes size**, the recorder restarts on the new size (never during a session). When it's minimized, audio is held in memory for up to 90 s so the tracks stay in step with the video when it comes back.
-- **Exclusive fullscreen** can hand Windows a black picture. GankCam checks for that and tells you to use Fullscreen Window or Windowed.
+- **Exclusive fullscreen** can hand window capture a black picture. If GankCam sees two 10 s stretches of pure black, it switches to recording the monitor Albion is on, and blacks out the picture whenever Albion isn't the window in front (checked 5 times a second), so alt-tabbed windows like Discord or a browser never end up in a clip. If Albion goes back to windowed, so does GankCam.
 - ffmpeg runs inside a Windows job object, so it never outlives GankCam.
 
 ## Building and testing
