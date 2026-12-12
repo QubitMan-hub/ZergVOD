@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.6.0";
+        public const string Version = "1.7.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -63,6 +63,9 @@ namespace ZergVOD
         [STAThread]
         static int Main(string[] args)
         {
+            // CI and release checks: no settings, no window, nothing written outside the given files
+            if (args.Length >= 2 && args[0] == "--unit") return UnitTests.Run(args[1]);
+            if (args.Length >= 3 && args[0] == "--verify-signature") return Signature.VerifyFile(args[1], args[2]) ? 0 : 1;
             Mutex older;
             bool oldRunning = Mutex.TryOpenExisting(OldName + ".SingleInstance", out older);
             if (older != null) older.Dispose();
@@ -242,7 +245,15 @@ namespace ZergVOD
             nextHousekeeping = Environment.TickCount + 10 * 60000;
             if (!cfg.FirstRunDone) ShowSettings(true);
             else if (firstRun || Ff.Ffmpeg == null) ShowSettings();
-            else Toast("Running in the tray. It starts recording when Albion opens.\n" + cfg.HotkeySaveClip + " saves the last " + cfg.BufferSeconds + " s.", false);
+            else Toast(StartHint(), false);
+        }
+
+        /// What starts a recording, in words that match the current setting.
+        string StartHint()
+        {
+            return cfg.AutoArm
+                ? "While Albion is open, ZergVOD keeps the last " + Clip(cfg.BufferSeconds) + ": " + cfg.HotkeySaveClip + " saves it, " + cfg.HotkeyToggleSession + " records a session."
+                : "Nothing records until you press " + cfg.HotkeyToggleSession + ". While recording, " + cfg.HotkeySaveClip + " saves the last " + Clip(cfg.BufferSeconds) + ".";
         }
 
         public void PreviewMenu()
@@ -286,7 +297,7 @@ namespace ZergVOD
             var old = tray.Icon;
             tray.Icon = MakeIcon(state, SystemInformation.SmallIconSize.Width);
             if (old != null) old.Dispose();
-            tray.Text = state == 2 ? "ZergVOD - recording session" : state == 1 ? "ZergVOD - buffer on" : "ZergVOD - waiting for Albion";
+            tray.Text = state == 2 ? "ZergVOD - recording" : state == 1 ? "ZergVOD - keeping the last " + Clip(cfg.BufferSeconds) : cfg.AutoArm ? "ZergVOD - waiting for Albion" : "ZergVOD - press " + cfg.HotkeyToggleSession + " to record";
         }
 
         /// The ZergVOD mark: crossed swords (ZvZ) with a camera lens where they cross. In the tray the mark takes the
@@ -440,7 +451,7 @@ namespace ZergVOD
             miMarker.ShortcutKeyDisplayString = cfg.HotkeyMarker;
             miClip.Enabled = miMarker.Enabled = rec.Armed;
             miArm.Text = rec.Armed ? "Stop buffer" : "Start buffer now";
-            miArm.Visible = !(rec.Armed && gameSeen); // only offer manual control when Albion isn't driving it
+            miArm.Visible = cfg.AutoArm && !(rec.Armed && gameSeen); // hotkey mode: "Record session" is the only switch
         }
 
         void Background(Action a)
@@ -572,7 +583,13 @@ namespace ZergVOD
 
         void SaveClip()
         {
-            if (!rec.Armed) { Toast("Not recording. Press " + cfg.HotkeyToggleSession + " to start.", true); return; }
+            if (!rec.Armed)
+            {
+                Toast(cfg.AutoArm
+                    ? "Albion isn't open yet, so nothing is kept. " + cfg.HotkeySaveClip + " works once it is."
+                    : "Not recording yet. Press " + cfg.HotkeyToggleSession + " to start, then " + cfg.HotkeySaveClip + " saves the last " + Clip(cfg.BufferSeconds) + ". To clip without recording, turn on \"Always keep the last " + Clip(cfg.BufferSeconds) + "\" in Settings.", true);
+                return;
+            }
             Background(() =>
             {
                 string p = rec.SaveClip(Activities.ClipSeconds(cfg));
@@ -680,7 +697,7 @@ namespace ZergVOD
                     finally { busy = false; }
                 });
                 }
-                Toast(welcome ? "All set. ZergVOD starts recording when Albion opens." : "Settings saved", false);
+                Toast(welcome ? "All set. " + StartHint() : "Settings saved", false);
             };
             open.Show();
         }

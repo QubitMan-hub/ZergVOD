@@ -14,7 +14,7 @@ VOD review built from the public killboard: every kill and death becomes a chapt
 | Slot | Item | Effect |
 |---|---|---|
 | Main hand | **War Journal** | **Alt+F9** starts recording, **Alt+F9** again stops and saves it. Nothing records until you press it |
-| Off-hand | **Replay Buffer** | While recording, **Alt+F10** saves the last 2 minutes as a clip; **Alt+F8** drops a marker |
+| Off-hand | **Replay Buffer** | **Alt+F10** saves the last 2 minutes as a clip while recording, or any time if you turn on "Always keep the last 2 minutes"; **Alt+F8** drops a marker |
 | Head | **Killboard Sight** | Clips every kill and death by itself, 25 s before to 8 s after |
 | Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
 | Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
@@ -41,4 +41,4 @@ Windows may warn that the exe is unsigned: **More info > Run anyway**, or check 
 
 [Field guide](docs/GUIDE.md): every setting, the review, sharing, storage, measured cost, building from source.
 
-<p align="center"><sub>Banner art and sounds made with <a href="https://elevenlabs.io">ElevenLabs</a>. Not affiliated with Sandbox Interactive.</sub></p>
+<p align="center"><sub>Code under the <a href="LICENSE">MIT License</a>. Banner art and sounds made with <a href="https://elevenlabs.io">ElevenLabs</a> and used under ElevenLabs' terms, not the MIT License. Not affiliated with Sandbox Interactive.</sub></p>

@@ -1,11 +1,11 @@
-# Builds ZergVOD.exe on a clean Windows runner whenever a version tag (v1.2.3) is pushed,
-# and publishes it as a GitHub Release with its SHA-256, so friends can check the file they got.
+# Builds ZergVOD.exe on a clean Windows runner when a version tag (v1.2.3) on main is pushed, runs the
+# self-tests, signs the exe with the release key and publishes it with its SHA-256 and signature.
+# ZergVOD's updater installs only files signed by the key whose public half is pinned in src/Updater.cs.
 name: release
 
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,30 +15,55 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Only release commits that are on main
+        shell: powershell
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { Write-Error "$env:GITHUB_REF_NAME is not on main: not releasing"; exit 1 }
 
       - name: Build
-        shell: pwsh
+        shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+
+      - name: Self-tests (no GPU needed)
+        shell: powershell
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'unit.txt'
+          $p = Start-Process bin\ZergVOD.exe -ArgumentList "--unit `"$out`"" -Wait -PassThru
+          Get-Content $out
+          if ($p.ExitCode -ne 0) { Write-Error "self-tests failed: not releasing"; exit 1 }
+
+      - name: Sign
+        shell: powershell
+        env:
+          ZERGVOD_SIGNING_KEY: ${{ secrets.ZERGVOD_SIGNING_KEY }}
+        run: |
+          if (-not $env:ZERGVOD_SIGNING_KEY) { Write-Error "the ZERGVOD_SIGNING_KEY secret is missing: not releasing"; exit 1 }
+          $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+          $rsa.PersistKeyInCsp = $false
+          $rsa.FromXmlString($env:ZERGVOD_SIGNING_KEY)
+          $sig = $rsa.SignData([IO.File]::ReadAllBytes("$pwd\bin\ZergVOD.exe"), 'SHA256')
+          [IO.File]::WriteAllText("$pwd\bin\ZergVOD.exe.sig", [Convert]::ToBase64String($sig))
+          $rsa.Dispose()
+          # the exe checks it against its own pinned key: catches a secret that doesn't match the app
+          $p = Start-Process bin\ZergVOD.exe -ArgumentList '--verify-signature bin\ZergVOD.exe bin\ZergVOD.exe.sig' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "signature doesn't match the key pinned in the app: not releasing"; exit 1 }
 
       - name: Checksum
         id: sum
-        shell: pwsh
+        shell: powershell
         run: |
           $h = (Get-FileHash bin\ZergVOD.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  ZergVOD.exe" | Set-Content -Encoding ascii bin\ZergVOD.exe.sha256
-          "sha=$h" >> $env:GITHUB_OUTPUT
+          "sha=$h" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
           $kb = [math]::Round((Get-Item bin\ZergVOD.exe).Length / 1KB)
-          "size=$kb" >> $env:GITHUB_OUTPUT
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ZergVOD
-          path: |
-            bin/ZergVOD.exe
-            bin/ZergVOD.exe.sha256
+          "size=$kb" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.sum.outputs.sha }}
@@ -50,9 +75,10 @@ jobs:
 
           SHA-256: ``$env:SHA``
 
-          Check your copy in PowerShell: ``Get-FileHash ZergVOD.exe``
+          Check your copy in PowerShell: ``Get-FileHash ZergVOD.exe``. ZergVOD.exe.sig is the release signature
+          the app's updater checks before installing.
 
           Windows may show "Windows protected your PC" the first time, because the exe isn't code-signed.
           Click **More info**, then **Run anyway**. See the README for why.
           "@
-          gh release create $env:GITHUB_REF_NAME bin/ZergVOD.exe bin/ZergVOD.exe.sha256 --title "ZergVOD $env:GITHUB_REF_NAME" --notes $notes
+          gh release create $env:GITHUB_REF_NAME bin/ZergVOD.exe bin/ZergVOD.exe.sha256 bin/ZergVOD.exe.sig --title "ZergVOD $env:GITHUB_REF_NAME" --notes $notes
