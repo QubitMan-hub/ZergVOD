@@ -59,6 +59,16 @@ All your clips and sessions in one place, newest first, grouped by day. Pick one
 
 The window opens in Microsoft Edge's app mode, which ships with Windows, so GankCam itself stays a 100 KB exe with no browser engine bundled. It is served by a tiny server inside GankCam that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
 
+### Sharing to Discord
+
+Press **Share** (or **S**) under any video. Pick the part with **Start**/**End** (I and O set them to where the video is), or use **This fight** or **Around here**. Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB** or **Nitro 500 MB**. GankCam then:
+
+- re-encodes only that part on your GPU encoder, picking resolution and bitrate so it stays under the limit (it checks the result and redoes it once if it's over)
+- freezes for 3 s on each callout you drew in that part, with the drawing on screen, so people can read it
+- copies the finished file, so you press **Ctrl+V** in Discord to attach it
+
+A 30 s part with two drawings took about 10 s on the test laptop and came out at 2.6 MB, 720p30. Shared files are kept in `Videos\GankCam\Shared`. Nothing is uploaded anywhere by GankCam.
+
 ### Drawing on the video (for callers)
 
 Press **Draw** (or **D**) to pause and draw on the frame, so you can explain a fight to your guild:

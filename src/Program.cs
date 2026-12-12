@@ -119,7 +119,7 @@ namespace GankCam
             ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             rec = new Recorder(cfg);
             rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
-            lib = new Library(cfg, StatusText);
+            lib = new Library(cfg, StatusText, a => ui.Post(_ => a(), null));
             Ff.Locate(cfg);
 
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
