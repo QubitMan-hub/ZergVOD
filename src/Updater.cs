@@ -1,0 +1,129 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ZergVOD
+{
+    /// Looks for a newer release on GitHub (public API, honest User-Agent, nothing about the user is sent)
+    /// and installs it on request: download, check its SHA-256, swap the exe, restart.
+    static class Updater
+    {
+        static string Api
+        {
+            get
+            {
+                string test = Environment.GetEnvironmentVariable("ZERGVOD_UPDATE_API"); // test hook
+                return string.IsNullOrEmpty(test) ? "https://api.github.com/repos/QubitMan-hub/ZergVOD/releases/latest" : test;
+            }
+        }
+
+        public static string Latest;   // newer version on GitHub, or null
+        public static string Status = ""; // "", "downloading", "error: ..."
+        static string exeUrl, shaUrl;
+        static int installing;
+
+        public static void Start(Config cfg)
+        {
+            new Thread(() =>
+            {
+                Thread.Sleep(15000); // let the app settle first
+                while (true)
+                {
+                    if (cfg.CheckUpdates) Check(cfg);
+                    Thread.Sleep(TimeSpan.FromHours(6));
+                }
+            }) { IsBackground = true, Name = "updates", Priority = ThreadPriority.BelowNormal }.Start();
+        }
+
+        static void Check(Config cfg)
+        {
+            try
+            {
+                var req = Http.Request(cfg, Api);
+                req.Accept = "application/vnd.github+json";
+                object j;
+                using (var resp = req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream()))
+                    j = Json.Parse(sr.ReadToEnd());
+                var d = j as Dictionary<string, object>;
+                if (d == null) return;
+                string tag = (Json.Get(d, "tag_name") as string ?? "").TrimStart('v', 'V');
+                Version remote, local;
+                if (!Version.TryParse(tag, out remote) || !Version.TryParse(Program.Version, out local) || remote <= local) return;
+                string exe = null, sha = null;
+                var assets = Json.Get(d, "assets") as System.Collections.IEnumerable; // object[] from the parser
+                if (assets != null)
+                    foreach (var a in assets)
+                    {
+                        string name = Json.Get(a, "name") as string, url = Json.Get(a, "browser_download_url") as string;
+                        if (name == "ZergVOD.exe") exe = url;
+                        else if (name == "ZergVOD.exe.sha256") sha = url;
+                    }
+                if (exe == null || sha == null) { Log.Info("update " + tag + " has no ZergVOD.exe yet"); return; }
+                exeUrl = exe; shaUrl = sha; Latest = tag;
+                Log.Info("update available: " + tag);
+            }
+            catch (Exception e) { Log.Info("update check: " + e.Message); }
+        }
+
+        /// Downloads and installs in the background; quit is called on success so the new copy can take over.
+        public static void Install(Config cfg, Action quit)
+        {
+            if (Latest == null || Interlocked.Exchange(ref installing, 1) == 1) return;
+            Status = "downloading";
+            new Thread(() =>
+            {
+                string exe = Application.ExecutablePath, old = exe + ".old";
+                try
+                {
+                    string dir = Path.Combine(Program.DataDir, "update");
+                    Directory.CreateDirectory(dir);
+                    string file = Path.Combine(dir, "ZergVOD.exe");
+                    string want;
+                    using (var resp = Http.Request(cfg, shaUrl).GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream()))
+                        want = sr.ReadToEnd().Trim().Split(' ', '\t')[0].ToLowerInvariant();
+                    using (var resp = Http.Request(cfg, exeUrl).GetResponse())
+                    using (var rs = resp.GetResponseStream())
+                    using (var fs = File.Create(file))
+                        rs.CopyTo(fs);
+                    string got;
+                    using (var sha = SHA256.Create()) using (var fs = File.OpenRead(file))
+                        got = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                    if (got != want) throw new Exception("the download didn't match its checksum");
+                    if (AssemblyName.GetAssemblyName(file).Version < Version.Parse(Latest)) throw new Exception("the download is an older version");
+
+                    // a running exe can be renamed but not overwritten: move it aside, put the new one in its place
+                    try { File.Delete(old); } catch { }
+                    File.Move(exe, old);
+                    try { File.Copy(file, exe, true); }
+                    catch { File.Move(old, exe); throw; }
+                    try { File.Delete(file); } catch { }
+                    Log.Info("updated to " + Latest + ", restarting");
+                    Process.Start(exe, "--after-update " + Process.GetCurrentProcess().Id);
+                    quit();
+                }
+                catch (Exception e)
+                {
+                    Log.Info("update failed: " + e);
+                    Status = "error: Couldn't update (" + e.Message + "). You can download it from GitHub instead.";
+                    installing = 0;
+                }
+            }) { IsBackground = true, Name = "update" }.Start();
+        }
+
+        /// Called at startup: wait for the old copy to quit, then remove it.
+        public static void AfterUpdate(string[] args)
+        {
+            int ai = Array.IndexOf(args, "--after-update"), pid;
+            if (ai >= 0 && ai + 1 < args.Length && int.TryParse(args[ai + 1], out pid))
+                try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(320000); } catch { }
+            try { File.Delete(Application.ExecutablePath + ".old"); } catch { }
+        }
+    }
+}
