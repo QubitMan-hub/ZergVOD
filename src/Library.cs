@@ -453,6 +453,11 @@ namespace ZergVOD
                     if (q.TryGetValue("a", out a) && int.TryParse(a, out ai) && ai > 0) { SendFile(s, TrackCopy(file, ai), "video/mp4", hdr, method); return; }
                     SendFile(s, file, file != null && file.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
                     return;
+                case "/audio":
+                    string aa; int aai;
+                    if (q.TryGetValue("a", out aa) && int.TryParse(aa, out aai) && aai >= 0) { SendFile(s, AudioTrack(file, aai), "audio/mp4", hdr, method); return; }
+                    Send(s, 404, "text/plain", new byte[0], null, method);
+                    return;
                 case "/asset": // a file inside a review folder, e.g. thumbnails and fight clips
                     string name; q.TryGetValue("f", out name);
                     string dir = id != null ? FromId(id) : null;
@@ -560,7 +565,36 @@ namespace ZergVOD
                 return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(s))).Replace("-", "").Substring(0, chars);
         }
 
-        /// Video + one chosen audio track, stream-copied once and cached (only the newest one is kept).
+        /// Audio-only stream copy (.m4a) for instant track switching without copying gigabytes of video.
+        /// Keeps the last 12 tracks cached so toggling Mix / Albion / Discord / Mic is instantaneous.
+        string AudioTrack(string video, int track)
+        {
+            if (video == null || !File.Exists(video)) return null;
+            if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return null;
+            var fi = new FileInfo(video);
+            string dir = Path.Combine(Program.DataDir, "tracks");
+            string key = CacheHash(video + fi.LastWriteTimeUtc.Ticks, 16);
+            string outp = Path.Combine(dir, key + "_a" + track + ".m4a");
+            lock (trackLock)
+            {
+                if (File.Exists(outp))
+                {
+                    try { File.SetLastWriteTimeUtc(outp, DateTime.UtcNow); } catch { }
+                    return outp;
+                }
+                Directory.CreateDirectory(dir);
+                // Clean up old legacy video copies and keep only the 12 newest lightweight .m4a tracks
+                foreach (var old in Directory.GetFiles(dir, "*.mp4")) try { File.Delete(old); } catch { }
+                var cached = new DirectoryInfo(dir).GetFiles("*.m4a").OrderByDescending(x => x.LastWriteTimeUtc).Skip(11).ToList();
+                foreach (var old in cached) try { old.Delete(); } catch { }
+                string tmp = outp + ".tmp.m4a", o;
+                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -vn -map 0:a:" + track + " -c:a copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 60000);
+                if (File.Exists(tmp)) File.Move(tmp, outp);
+            }
+            return File.Exists(outp) ? outp : null;
+        }
+
+        /// Video + one chosen audio track, stream-copied once and cached (fallback for /media?a=N).
         string TrackCopy(string video, int track)
         {
             if (video == null || !File.Exists(video)) return null;

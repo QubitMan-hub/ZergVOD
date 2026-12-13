@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v2.0.0</a></b> &middot; Windows 10/11 (64-bit) &middot; 421 KB single exe &middot; Steam, Native &amp; Epic Games</sub>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v2.0.1</a></b> &middot; Windows 10/11 (64-bit) &middot; 430 KB single exe &middot; Steam, Native &amp; Epic Games</sub>
 </p>
 
 Press a key and ZergVOD records your Albion fights, lets you clip the last 2 minutes, and turns the session into a
@@ -19,8 +19,8 @@ VOD review built from the public killboard: every kill and death becomes a chapt
 | Head | **Killboard Sight** | Clips every kill and death by itself, 25 s before to 8 s after |
 | Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
 | Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
-| Cape | **Discord Herald** | Share any fight to Discord (10 / 50 / 500 MB) on your GPU, or auto-post kill cards via webhook |
-| Mount | **Featherweight** | 0.01% CPU while waiting, ~4–5% while recording (even in exclusive fullscreen), a single 421 KB exe |
+| Cape | **Discord Herald** | Share any fight to Discord (10 / 50 / 500 MB or instant Original full-quality copy) on your GPU, or auto-post kill cards via webhook |
+| Mount | **Featherweight** | 0.01% CPU while waiting, ~4–5% while recording (even in exclusive fullscreen), a single 430 KB exe |
 
 - **Zero-copy 60 fps GPU capture** (NVIDIA NVENC, Intel Quick Sync, AMD AMF) in Windowed, Borderless, and **Exclusive Fullscreen** across Steam, the native client, and Epic Games.
 - **Up to 5 isolated audio tracks** (Mix, Albion, Discord, TeamSpeak, Mic — prune unused tracks any time in Settings) with near-zero A/V sync latency and instant-start playback.

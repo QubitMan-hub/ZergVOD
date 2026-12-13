@@ -31,17 +31,24 @@ namespace ZergVOD
 
         public static ShareJob Get(string id) { var j = current; return j != null && j.Id == id ? j : null; }
 
-        /// Picks resolution, fps and video bitrate for a size budget. Returns null when it can't fit.
+        /// Picks resolution, fps and video bitrate for a size budget (limitMB == 0 means full Original quality).
+        /// Returns null when a finite budget cannot fit even at minimum readable bitrate.
         public static Dictionary<string, object> Plan(double seconds, int limitMB, int srcH)
         {
-            int audioK = limitMB <= 10 ? 96 : 128;
-            double totalK = limitMB * 8.0 * 1024 * 0.9 / Math.Max(1, seconds);
-            int videoK = (int)Math.Min(12000, totalK - audioK);
+            if (limitMB <= 0)
+            {
+                int oh = srcH > 0 ? (srcH - srcH % 2) : 1080;
+                return new Dictionary<string, object> { { "videoK", 10000 }, { "audioK", 160 }, { "h", oh }, { "fps", 60 } };
+            }
+            double totalK = limitMB * 8.0 * 1024 * 0.92 / Math.Max(1, seconds);
+            int audioK = totalK < 1100 ? 64 : limitMB <= 10 ? 96 : 128;
+            int videoK = (int)Math.Min(14000, totalK - audioK);
             if (videoK < 250) return null;
-            int h = videoK >= 3500 ? 1080 : videoK >= 1600 ? 720 : videoK >= 800 ? 540 : 480;
+            int h = videoK >= 3000 ? 1080 : videoK >= 1100 ? 720 : videoK >= 550 ? 540 : 480;
             h = Math.Min(h, srcH > 0 ? srcH : h);
             h -= h % 2;
-            int fps = videoK >= 3000 ? 60 : 30;
+            // Spend bits on per-frame sharpness first: 30 fps below 4.5 Mbps gives 2x bits/frame for Discord 10 MB clips.
+            int fps = videoK >= 4500 ? 60 : 30;
             return new Dictionary<string, object> { { "videoK", videoK }, { "audioK", audioK }, { "h", h }, { "fps", fps } };
         }
 
@@ -76,7 +83,9 @@ namespace ZergVOD
         static void Run(Config cfg, ShareJob job, string video, object req, string work, string outDir)
         {
             double s = Json.Num(req, "start"), e = Json.Num(req, "end");
-            int limit = (int)Json.Num(req, "limitMB"); if (limit <= 0) limit = 10;
+            int limit = Json.Get(req, "limitMB") != null ? (int)Json.Num(req, "limitMB") : 10;
+            if (limit < 0) limit = 0;
+            bool original = limit == 0;
             bool freeze = Json.Get(req, "freeze") is bool && (bool)Json.Get(req, "freeze");
             var tracks = ((Json.Get(req, "tracks") as System.Collections.IEnumerable) ?? new object[0]).Cast<object>().Select(t => Convert.ToInt32(t, Inv)).ToList();
             if (tracks.Count == 0) tracks.Add(0);
@@ -103,65 +112,134 @@ namespace ZergVOD
             var plan = Plan(outDur, limit, srcH);
             if (plan == null) throw new Exception("Too long for " + limit + " MB. Shorten it or pick a bigger size.");
             int fps = (int)plan["fps"], h = (int)plan["h"], videoK = (int)plan["videoK"], audioK = (int)plan["audioK"];
-            job.Res = h + "p" + fps;
+            job.Res = original ? (srcH > 0 ? srcH + "p" : "Original") : (h + "p" + fps);
 
-            // ---- filter graph ----
-            var fc = new StringBuilder();
-            int parts = shots.Count * 2 + 1;
-            fc.Append("[0:v]fps=" + fps + ",format=yuv420p,split=" + parts + string.Concat(Enumerable.Range(0, parts).Select(i => "[s" + i + "]")) + ";");
-            if (tracks.Count == 1) fc.Append("[0:a:" + tracks[0] + "]anull[am];");
-            else fc.Append(string.Concat(tracks.Select(t => "[0:a:" + t + "]")) + "amix=inputs=" + tracks.Count + ":normalize=0:duration=longest[am];");
-            fc.Append("[am]aresample=48000,asplit=" + (shots.Count + 1) + string.Concat(Enumerable.Range(0, shots.Count + 1).Select(i => "[a" + i + "]")) + ";");
-            var concat = new StringBuilder();
-            double prev = 0; int si = 0;
-            for (int i = 0; i <= shots.Count; i++)
-            {
-                double end = i < shots.Count ? shots[i].Key : dur;
-                fc.Append("[s" + si++ + "]trim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 1.0 / fps, end)) + ",setpts=PTS-STARTPTS[v" + i + "];");
-                fc.Append("[a" + i + "]atrim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 0.02, end)) + ",asetpts=PTS-STARTPTS[x" + i + "];");
-                concat.Append("[v" + i + "][x" + i + "]");
-                if (i < shots.Count)
-                {
-                    int frames = (int)(Freeze * fps);
-                    fc.Append("[s" + si++ + "]trim=start=" + F(end) + ":duration=" + F(1.0 / fps) + ",setpts=PTS-STARTPTS,loop=loop=" + (frames - 1) + ":size=1:start=0,setpts=N/" + fps + "/TB[fz" + i + "];");
-                    fc.Append("[" + (i + 1) + ":v]format=rgba[ovs" + i + "];");
-                    fc.Append("[fz" + i + "][ovs" + i + "]overlay=0:0:format=auto,format=yuv420p[f" + i + "];");
-                    fc.Append("aevalsrc=exprs=0|0:channel_layout=stereo:sample_rate=48000:duration=" + F(Freeze) + "[z" + i + "];");
-                    concat.Append("[f" + i + "][z" + i + "]");
-                    prev = end;
-                }
-            }
-            int n = shots.Count * 2 + 1;
-            fc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]scale=-2:" + h + ":flags=lanczos,format={FMT}[vout]");
-
-            string inputs = "-ss " + F(s) + " -t " + F(dur) + " -i \"" + video + "\"" + string.Concat(shots.Select(x => " -i \"" + x.Value + "\""));
             Directory.CreateDirectory(outDir);
             string outp = Path.Combine(outDir, Path.GetFileNameWithoutExtension(video) + "_" + Clock(s) + "-" + Clock(e) + ".mp4");
             string tmp = Path.Combine(work, "out.mp4");
+            long max = (long)limit * 1024 * 1024;
+
+            // ---- Fast path 1: instant video stream copy (no re-encode!) ----
+            // Always used for "Original" without drawings, and also for Discord/Nitro budgets when the source H.264
+            // already fits under the size limit (0.2-1 s, 100% lossless original quality!).
+            if (shots.Count == 0 && (original || FitsForStreamCopy(video, dur, max)))
+            {
+                string copyArgs;
+                if (tracks.Count == 1)
+                {
+                    copyArgs = "-hide_banner -loglevel error -y -nostats -progress pipe:1 -ss " + F(s) + " -t " + F(dur)
+                        + " -i \"" + video + "\" -map 0:v:0 -map 0:a:" + tracks[0]
+                        + " -c copy -avoid_negative_ts make_zero -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
+                }
+                else
+                {
+                    string amix = string.Concat(tracks.Select(t => "[0:a:" + t + "]")) + "amix=inputs=" + tracks.Count + ":normalize=0:duration=longest[am]";
+                    copyArgs = "-hide_banner -loglevel error -y -nostats -progress pipe:1 -ss " + F(s) + " -t " + F(dur)
+                        + " -i \"" + video + "\" -filter_complex \"" + amix + "\" -map 0:v:0 -map [am]"
+                        + " -c:v copy -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2 -avoid_negative_ts make_zero -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
+                }
+                string cerr;
+                if (Encode(copyArgs, dur, job, out cerr) == 0 && File.Exists(tmp))
+                {
+                    long csize = new FileInfo(tmp).Length;
+                    if (csize > 0 && (original || csize <= max * 0.98))
+                    {
+                        PublishResult(tmp, outp, job);
+                        return;
+                    }
+                }
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+
+            // ---- Filter graphs ----
+            string audioGraph = tracks.Count == 1
+                ? "[0:a:" + tracks[0] + "]anull[am]"
+                : string.Concat(tracks.Select(t => "[0:a:" + t + "]")) + "amix=inputs=" + tracks.Count + ":normalize=0:duration=longest[am]";
+
+            string simpleFc = null, qsvFc = null;
+            StringBuilder drawFc = null;
+            bool needScale = srcH <= 0 || h < srcH;
+            if (shots.Count == 0)
+            {
+                // Clean, direct filtergraph: zero split/trim/concat overhead and fast bicubic or GPU vpp_qsv scaling.
+                string sc = needScale ? ",scale=-2:" + h + ":flags=bicubic" : "";
+                simpleFc = "[0:v]fps=" + fps + sc + ",format={FMT}[vout];" + audioGraph;
+                string qsvVpp = needScale ? "vpp_qsv=w=-2:h=" + h + ":framerate=" + fps : "vpp_qsv=framerate=" + fps;
+                qsvFc = "[0:v]" + qsvVpp + "[vout];" + audioGraph;
+            }
+            else
+            {
+                drawFc = new StringBuilder();
+                int parts = shots.Count * 2 + 1;
+                drawFc.Append("[0:v]fps=" + fps + ",format=yuv420p,split=" + parts + string.Concat(Enumerable.Range(0, parts).Select(i => "[s" + i + "]")) + ";");
+                drawFc.Append(audioGraph + ";[am]aresample=48000,asplit=" + (shots.Count + 1) + string.Concat(Enumerable.Range(0, shots.Count + 1).Select(i => "[a" + i + "]")) + ";");
+                var concat = new StringBuilder();
+                double prev = 0; int si = 0;
+                for (int i = 0; i <= shots.Count; i++)
+                {
+                    double end = i < shots.Count ? shots[i].Key : dur;
+                    drawFc.Append("[s" + si++ + "]trim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 1.0 / fps, end)) + ",setpts=PTS-STARTPTS[v" + i + "];");
+                    drawFc.Append("[a" + i + "]atrim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 0.02, end)) + ",asetpts=PTS-STARTPTS[x" + i + "];");
+                    concat.Append("[v" + i + "][x" + i + "]");
+                    if (i < shots.Count)
+                    {
+                        int frames = (int)(Freeze * fps);
+                        drawFc.Append("[s" + si++ + "]trim=start=" + F(end) + ":duration=" + F(1.0 / fps) + ",setpts=PTS-STARTPTS,loop=loop=" + (frames - 1) + ":size=1:start=0,setpts=N/" + fps + "/TB[fz" + i + "];");
+                        drawFc.Append("[" + (i + 1) + ":v]format=rgba[ovs" + i + "];");
+                        drawFc.Append("[fz" + i + "][ovs" + i + "]overlay=0:0:format=auto,format=yuv420p[f" + i + "];");
+                        drawFc.Append("aevalsrc=exprs=0|0:channel_layout=stereo:sample_rate=48000:duration=" + F(Freeze) + "[z" + i + "];");
+                        concat.Append("[f" + i + "][z" + i + "]");
+                        prev = end;
+                    }
+                }
+                int n = shots.Count * 2 + 1;
+                string sc = needScale ? "scale=-2:" + h + ":flags=bicubic," : "";
+                drawFc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]" + sc + "format={FMT}[vout]");
+            }
+
+            string baseInputs = "-ss " + F(s) + " -t " + F(dur) + " -i \"" + video + "\"" + string.Concat(shots.Select(x => " -i \"" + x.Value + "\""));
 
             string family = "x264";
             try { var p = Ff.PickEncoder(cfg, false); if (p != null) family = Ff.EncoderFamily(p); } catch { }
-            long max = (long)limit * 1024 * 1024;
-            for (int attempt = 0; attempt < 3; attempt++)
+            bool tryQsvFullGpu = family == "qsv" && shots.Count == 0;
+            string audioMap = shots.Count == 0 ? "[am]" : "[ca]";
+
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                string enc, fmt;
-                Encoder(family, videoK, out enc, out fmt);
-                string args = "-hide_banner -loglevel error -y -nostats -progress pipe:1 " + inputs
-                    + " -filter_complex \"" + fc.ToString().Replace("{FMT}", fmt) + "\" -map [vout] -map [ca] " + enc
-                    + " -c:a aac -b:a " + audioK + "k -ac 2 -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
+                string enc, fmt, hwIn = "", fc;
+                Encoder(family, videoK, fps, out enc, out fmt);
+                if (tryQsvFullGpu)
+                {
+                    hwIn = "-hwaccel qsv -hwaccel_output_format qsv ";
+                    fc = qsvFc;
+                }
+                else
+                {
+                    hwIn = family != "x264" ? "-hwaccel auto " : "";
+                    fc = (shots.Count == 0 ? simpleFc : drawFc.ToString()).Replace("{FMT}", fmt);
+                }
+                string args = "-hide_banner -loglevel error -y -nostats -progress pipe:1 " + hwIn + baseInputs
+                    + " -filter_complex \"" + fc + "\" -map [vout] -map " + audioMap + " " + enc
+                    + " -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2 -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
                 string err;
                 int rc = Encode(args, outDur, job, out err);
                 if (rc != 0)
                 {
-                    if (family != "x264") { Log.Info("share: " + family + " failed, using x264: " + err); family = "x264"; continue; }
+                    if (tryQsvFullGpu) { Log.Info("share: full-gpu qsv decode/vpp failed, retrying standard qsv: " + err.Trim()); tryQsvFullGpu = false; continue; }
+                    if (family != "x264") { Log.Info("share: " + family + " failed, using x264: " + err.Trim()); family = "x264"; continue; }
                     throw new Exception("FFmpeg failed: " + err.Split('\n').FirstOrDefault(l => l.Trim().Length > 0));
                 }
                 long size = new FileInfo(tmp).Length;
-                if (size <= max * 0.98) break;
-                if (attempt == 2) throw new Exception("Couldn't get it under " + limit + " MB. Try a shorter part.");
-                videoK = (int)((videoK + audioK) * (max * 0.85 / size)) - audioK; // over budget: scale the bitrate down and redo once
+                if (original || size <= max * 0.98) break;
+                if (attempt == 3) throw new Exception("Couldn't get it under " + limit + " MB. Try a shorter part.");
+                videoK = (int)((videoK + audioK) * (max * 0.88 / size)) - audioK; // over budget: scale bitrate down and redo once
                 if (videoK < 200) throw new Exception("Too long for " + limit + " MB. Shorten it or pick a bigger size.");
             }
+            PublishResult(tmp, outp, job);
+        }
+
+        static void PublishResult(string tmp, string outp, ShareJob job)
+        {
             try { if (File.Exists(outp)) File.Delete(outp); } catch { }
             outp = Ff.Publish(tmp, outp);
             job.Output = outp;
@@ -169,17 +247,36 @@ namespace ZergVOD
             job.Progress = 1;
         }
 
-        static void Encoder(string family, int k, out string enc, out string fmt)
+        static bool FitsForStreamCopy(string video, double dur, long maxBytes)
         {
-            string rate = " -b:v " + k + "k -maxrate " + (k * 3 / 2) + "k -bufsize " + (k * 2) + "k";
+            try
+            {
+                if (string.IsNullOrEmpty(Ff.Ffprobe)) return false;
+                string o;
+                Ff.Run(Ff.Ffprobe, "-v error -select_streams v:0 -show_entries stream=codec_name:format=duration -of csv=p=0 \"" + video + "\"", out o, 10000);
+                var lines = (o ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                if (lines.Length < 2 || !string.Equals(lines[0].Trim(), "h264", StringComparison.OrdinalIgnoreCase)) return false;
+                double totalDur;
+                if (!double.TryParse(lines[1].Trim(), NumberStyles.Float, Inv, out totalDur) || totalDur <= 0) return false;
+                long fileLen = new FileInfo(video).Length;
+                double est = (fileLen / totalDur) * dur;
+                return est <= maxBytes * 0.92;
+            }
+            catch { return false; }
+        }
+
+        static void Encoder(string family, int k, int fps, out string enc, out string fmt)
+        {
+            int maxK = Math.Max(k + 100, k * 135 / 100);
+            string rate = " -b:v " + k + "k -maxrate " + maxK + "k -bufsize " + (k * 2) + "k -g " + (fps * 2);
             fmt = "nv12";
             switch (family)
             {
-                case "nvenc": enc = "-c:v h264_nvenc -preset p5 -tune hq -rc vbr" + rate; fmt = "yuv420p"; break;
-                case "qsv": enc = "-c:v h264_qsv -preset medium" + rate; break;
-                case "amf": enc = "-c:v h264_amf -quality quality -rc vbr_peak" + rate; break;
-                case "mf": enc = "-c:v h264_mf -hw_encoding 1 -b:v " + k + "k"; break;
-                default: enc = "-c:v libx264 -preset faster" + rate; fmt = "yuv420p"; break;
+                case "nvenc": enc = "-c:v h264_nvenc -preset p4 -tune hq -rc vbr -spatial-aq 1 -bf 2" + rate; fmt = "yuv420p"; break;
+                case "qsv": enc = "-c:v h264_qsv -preset faster -bf 2" + rate; break;
+                case "amf": enc = "-c:v h264_amf -quality balanced -rc vbr_peak" + rate; break;
+                case "mf": enc = "-c:v h264_mf -hw_encoding 1 -b:v " + k + "k -g " + (fps * 2); break;
+                default: enc = "-c:v libx264 -preset superfast -tune fastdecode" + rate; fmt = "yuv420p"; break;
             }
         }
 

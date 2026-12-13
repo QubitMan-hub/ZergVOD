@@ -25,6 +25,9 @@ namespace ZergVOD
         Label ffStatus;
         LinkLabel ffInstall, ffLocate;
         TableLayoutPanel rootLayout;
+        Panel pageHost;
+        Control[] pageList;
+        Size baseHostSize;
         readonly float dpi;
         public bool NeedsRestart;
         public bool InstallToApps { get { return installApps != null && installApps.Checked; } }
@@ -106,13 +109,14 @@ namespace ZergVOD
                 Add(o, body);
                 var nav = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, S(8), S(20), 0), BackColor = Theme.Bg };
                 body.Controls.Add(nav, 0, 0);
-                var host = new Panel { Margin = new Padding(0), BackColor = Theme.Bg, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+                var host = pageHost = new Panel { Margin = new Padding(0), BackColor = Theme.Bg };
                 body.Controls.Add(host, 1, 0);
-                var pages = new Control[] { RecordingPage(), HotkeysPage(), FeaturesPage(), StoragePage() };
+                var pages = pageList = new Control[] { RecordingPage(), HotkeysPage(), FeaturesPage(), StoragePage() };
                 var names = new[] { "Recording", "Hotkeys", "Albion features", "Storage" };
                 Size max = Size.Empty;
                 foreach (var p in pages) { var sz = p.GetPreferredSize(Size.Empty); max = new Size(Math.Max(max.Width, sz.Width), Math.Max(max.Height, sz.Height)); }
-                host.MinimumSize = max;
+                baseHostSize = max;
+                host.Size = max;
                 var buttons = new List<NavButton>();
                 for (int i = 0; i < pages.Length; i++)
                 {
@@ -122,6 +126,7 @@ namespace ZergVOD
                     {
                         foreach (var x in buttons) { x.Selected = x == s; x.Invalidate(); }
                         foreach (var x in pages) x.Visible = x == pages[buttons.IndexOf((NavButton)s)];
+                        host.AutoScrollPosition = Point.Empty;
                         Refit();
                     };
                     buttons.Add(b); nav.Controls.Add(b);
@@ -164,8 +169,37 @@ namespace ZergVOD
         {
             if (rootLayout == null) return;
             int pad = S(24);
+            var wa = (IsHandleCreated ? Screen.FromControl(this) : Screen.FromPoint(Cursor.Position)).WorkingArea;
+            int frameH = IsHandleCreated ? (Height - ClientSize.Height) : S(38);
+            if (pageHost != null && pageList != null)
+            {
+                Control active = pageList.FirstOrDefault(p => p.Visible) ?? pageList[0];
+                Size pgSz = active.GetPreferredSize(Size.Empty);
+                int maxHostH = Math.Max(S(260), wa.Height - frameH - S(190));
+                int wantW = Math.Max(baseHostSize.Width, pgSz.Width);
+                int wantH = Math.Max(baseHostSize.Height, pgSz.Height);
+                if (wantH > maxHostH)
+                {
+                    pageHost.AutoScroll = true;
+                    pageHost.Size = new Size(wantW + SystemInformation.VerticalScrollBarWidth + S(8), maxHostH);
+                }
+                else
+                {
+                    pageHost.AutoScroll = false;
+                    pageHost.AutoScrollPosition = Point.Empty;
+                    pageHost.Size = new Size(wantW, wantH);
+                }
+            }
             var size = rootLayout.GetPreferredSize(Size.Empty);
-            ClientSize = new Size(size.Width + 2 * pad, size.Height + S(20) + S(18));
+            int cw = Math.Min(size.Width + 2 * pad, wa.Width - S(24));
+            int ch = Math.Min(size.Height + S(20) + S(18), wa.Height - frameH - S(16));
+            ClientSize = new Size(cw, ch);
+            if (IsHandleCreated)
+            {
+                int nx = Math.Max(wa.Left, Math.Min(Left, wa.Right - Width));
+                int ny = Math.Max(wa.Top, Math.Min(Top, wa.Bottom - Height));
+                Location = new Point(nx, ny);
+            }
         }
 
         static string Minutes(int s) { return s % 60 == 0 ? (s / 60) + (s == 60 ? " minute" : " minutes") : s + " seconds"; }
@@ -192,10 +226,17 @@ namespace ZergVOD
             outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds, false);
             micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds, true);
             HintIn(adv, "USB/Bluetooth headsets (Plantronics, AirPods, etc.) can switch to call mode when their mic is opened. Pick your PC mic or None if game audio sounds different while recording.");
-            trGame = ToggleRow(adv, "Isolated Albion track", cfg.TrackGame);
-            trDis = ToggleRow(adv, "Isolated Discord track", cfg.TrackDiscord);
-            trTs = ToggleRow(adv, "Isolated TeamSpeak track", cfg.TrackTeamSpeak);
-            trMic = ToggleRow(adv, "Isolated Mic track", cfg.TrackMic);
+            var trGrid = new TableLayoutPanel { ColumnCount = 5, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(4), 0, S(2)), BackColor = Theme.Bg };
+            trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(140)));
+            trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(44)));
+            trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(24)));
+            trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(140)));
+            trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(44)));
+            trGame = CompactToggle(trGrid, 0, 0, "Albion track", cfg.TrackGame);
+            trDis = CompactToggle(trGrid, 3, 0, "Discord track", cfg.TrackDiscord);
+            trTs = CompactToggle(trGrid, 0, 1, "TeamSpeak track", cfg.TrackTeamSpeak);
+            trMic = CompactToggle(trGrid, 3, 1, "Mic track", cfg.TrackMic);
+            Span(adv, trGrid);
             HintIn(adv, "Mix is always recorded. Turn off isolated tracks you don't use (such as TeamSpeak) to lower CPU usage and file size.");
             screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
             HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out on the GPU when you alt-tab, at the same low CPU cost as Windowed Fullscreen.");
@@ -641,6 +682,18 @@ namespace ZergVOD
             Row(t, label, Frame(b));
             b.BackColor = Theme.Surface; // read-only boxes default to grey
             return b;
+        }
+
+        Toggle CompactToggle(TableLayoutPanel grid, int col, int row, string label, bool value)
+        {
+            var tg = new Toggle { Checked = value, Size = new Size(S(40), S(20)), Anchor = AnchorStyles.Right, AccessibleName = label, Margin = new Padding(0, S(4), 0, S(4)) };
+            var l = RowLabel(label);
+            l.Margin = new Padding(0, S(4), S(6), S(4));
+            l.Click += (s, e) => tg.Checked = !tg.Checked;
+            while (grid.RowCount <= row) grid.RowCount++;
+            grid.Controls.Add(l, col, row);
+            grid.Controls.Add(tg, col + 1, row);
+            return tg;
         }
 
         Toggle ToggleRow(TableLayoutPanel t, string label, bool value)

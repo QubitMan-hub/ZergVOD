@@ -216,7 +216,7 @@ async function select(id, keepTime) {
   if (!same) {
     if (Ink.on) Ink.exit();
     Shr.reset();
-    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div>
+    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><audio id="aud" preload="auto"></audio><canvas id="ink"></canvas></div>
       <div class="titlebar"><div><h2>${meta.kind === 'session' ? 'Session' : 'Clip'} &middot; ${esc(when(meta.name, meta.when))}</h2>
       <p class="meta">${mins(meta.dur)} &middot; ${size(meta.size)} &middot; ${esc(meta.name)}.mp4</p></div>
       <div class="actions" id="acts"></div></div><div class="tracks" id="tracks"></div><div class="drawbar" id="drawbar" hidden></div><div class="drawbar" id="sharebar" hidden></div>
@@ -241,19 +241,87 @@ function actions(confirming) {
   else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { cur.star = !cur.star; await api('/api/star?id=' + cur.id + '&on=' + (cur.star ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === cur.id); if (it) it.star = cur.star; renderList(); actions(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
 
+let audCtx = null, audGain = null, audTrack = 0, audVideoEl = null;
+function ensureVideoGain(v) {
+  if (audVideoEl === v && audGain) return true;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    if (!audCtx) audCtx = new AC();
+    if (audCtx.state === 'suspended') audCtx.resume().catch(() => {});
+    const src = audCtx.createMediaElementSource(v);
+    audGain = audCtx.createGain();
+    src.connect(audGain);
+    audGain.connect(audCtx.destination);
+    audVideoEl = v;
+    return true;
+  } catch (e) { audGain = null; audVideoEl = null; return false; }
+}
+
 function tracks() {
-  const box = $('#tracks'), names = cur.tracks || [];
+  const box = $('#tracks'), names = cur.tracks || [], v = $('#v'), aud = $('#aud');
+  audTrack = 0; audGain = null; audVideoEl = null;
   if (!box) return;
   const hint = '<span class="keys-hint">J/K/L seek &middot; ,/. frame &middot; [/] speed &middot; D draw &middot; S share</span>';
   if (names.length < 2) { box.innerHTML = hint; return; }
   box.innerHTML = `<span>Audio</span><div class="seg" role="group" aria-label="Audio track">` +
     names.map((n, i) => `<button data-t="${i}" aria-pressed="${i === 0}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('') + '</div><span id="tstat"></span>' + hint;
+
+  let switchGen = 0;
+  const syncAud = force => {
+    if (audTrack <= 0 || !aud || !v) return;
+    aud.playbackRate = v.playbackRate;
+    aud.volume = v.volume;
+    if (audGain) aud.muted = v.muted;
+    if (aud.readyState >= 1 && (force || Math.abs(aud.currentTime - v.currentTime) > 0.08)) {
+      try { aud.currentTime = v.currentTime; } catch (e) {}
+    }
+  };
+  v.addEventListener('play', () => {
+    if (audCtx && audCtx.state === 'suspended') audCtx.resume().catch(() => {});
+    if (audTrack > 0 && aud && aud.src) { syncAud(true); aud.play().catch(() => {}); }
+  });
+  v.addEventListener('pause', () => { if (aud) aud.pause(); });
+  v.addEventListener('seeking', () => syncAud(true));
+  v.addEventListener('seeked', () => syncAud(true));
+  v.addEventListener('ratechange', () => { if (aud) aud.playbackRate = v.playbackRate; });
+  v.addEventListener('volumechange', () => {
+    if (!aud) return;
+    aud.volume = v.volume;
+    if (audGain) aud.muted = v.muted;
+    else if (audTrack > 0 && !v.muted) v.muted = true;
+  });
+  v.addEventListener('timeupdate', () => { if (audTrack > 0 && !v.paused) syncAud(false); });
+
   box.querySelectorAll('button').forEach(b => b.onclick = () => {
-    const v = $('#v'), t = v.currentTime, playing = !v.paused, n = +b.dataset.t;
+    const n = +b.dataset.t, gen = ++switchGen;
     box.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
-    $('#tstat').innerHTML = n ? '<span class="spin"></span>' : '';
-    v.src = n ? url('/media', {id: cur.id, a: n}) : url('/media', {id: cur.id});
-    v.addEventListener('loadedmetadata', () => { v.currentTime = t; if (playing) v.play(); $('#tstat').innerHTML = ''; }, {once: true});
+    audTrack = n;
+    if (n === 0) {
+      $('#tstat').innerHTML = '';
+      if (aud) { aud.pause(); aud.removeAttribute('src'); aud.load(); }
+      if (audGain) audGain.gain.value = 1;
+      else v.muted = false;
+      return;
+    }
+    const useGain = ensureVideoGain(v);
+    if (useGain) { audGain.gain.value = 0; } else { v.muted = true; }
+    if (audCtx && audCtx.state === 'suspended') audCtx.resume().catch(() => {});
+    $('#tstat').innerHTML = '<span class="spin"></span>';
+    aud.pause();
+    aud.src = url('/audio', {id: cur.id, a: n});
+    aud.playbackRate = v.playbackRate;
+    aud.volume = v.volume;
+    aud.muted = useGain ? v.muted : false;
+    const ready = () => {
+      if (gen !== switchGen || audTrack !== n) return;
+      $('#tstat').innerHTML = '';
+      try { aud.currentTime = v.currentTime; } catch (e) {}
+      if (!v.paused) aud.play().catch(() => {});
+    };
+    aud.addEventListener('canplay', ready, {once: true});
+    aud.addEventListener('error', () => { if (gen === switchGen) $('#tstat').textContent = 'Track unavailable'; }, {once: true});
+    aud.load();
   });
 }
 function seek(t) { const v = $('#v'); if (!v) return; v.currentTime = Math.max(0, t - 3); v.play(); v.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
@@ -795,7 +863,7 @@ const Ink = (() => {
 
 // ---------- share: a small, Discord-ready clip on the clipboard ----------
 const Shr = (() => {
-  const SIZES = [[10, 'Discord', 'Free Discord upload limit'], [50, 'Nitro Basic', 'Nitro Basic upload limit'], [500, 'Nitro', 'Nitro upload limit']];
+  const SIZES = [[10, 'Discord', 'Free Discord upload limit'], [50, 'Nitro Basic', 'Nitro Basic upload limit'], [500, 'Nitro', 'Nitro upload limit'], [0, 'Original', 'Full original quality (instant copy, no size cap)']];
   let on = false, a = 0, b = 0, tracks = null, limit = 10, freeze = true, job = null, done = null, previewing = false;
   const v = () => $('#v');
   const dur = () => (v() && v().duration) || (cur && cur.dur) || 0;
@@ -815,12 +883,15 @@ const Shr = (() => {
   }
 
   function plan(seconds) { // mirrors Share.Plan on the server
-    const audioK = limit <= 10 ? 96 : 128, videoK = Math.min(12000, limit * 8 * 1024 * .9 / Math.max(1, seconds) - audioK);
+    if (limit <= 0) return {h: v().videoHeight || 1080, fps: 60, videoK: 10000, original: true};
+    const totalK = limit * 8 * 1024 * .92 / Math.max(1, seconds);
+    const audioK = totalK < 1100 ? 64 : limit <= 10 ? 96 : 128;
+    const videoK = Math.min(14000, totalK - audioK);
     if (videoK < 250) return null;
-    const h = Math.min(videoK >= 3500 ? 1080 : videoK >= 1600 ? 720 : videoK >= 800 ? 540 : 480, v().videoHeight || 1080);
-    return {h, fps: videoK >= 3000 ? 60 : 30};
+    const h = Math.min(videoK >= 3000 ? 1080 : videoK >= 1100 ? 720 : videoK >= 550 ? 540 : 480, v().videoHeight || 1080);
+    return {h, fps: videoK >= 4500 ? 60 : 30, videoK: Math.round(videoK)};
   }
-  function maxFor() { const audioK = limit <= 10 ? 96 : 128; return Math.floor(limit * 8 * 1024 * .9 / (250 + audioK)); }
+  function maxFor() { return Math.floor(limit * 8 * 1024 * .92 / (250 + 64)); }
 
   function open() {
     if (!v() || !v().videoWidth) return;
@@ -858,7 +929,7 @@ const Shr = (() => {
     if (names.length > 1) h += `<div class="drow"><span class="lab">Audio</span>` + (hasGame ? names.slice(1).map((n, i) =>
       `<button class="chip" data-tr="${i + 1}" aria-pressed="${tracks.includes(i + 1)}">${esc(n)}</button>`).join('') : names.map((n, i) =>
       `<button class="chip" data-tr="${i}" aria-pressed="${tracks.includes(i)}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('')) + '</div>';
-    h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[1]} &middot; ${z[0]} MB</button>`).join('');
+    h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[0] ? `${z[1]} &middot; ${z[0]} MB` : `${z[1]} &middot; full quality`}</button>`).join('');
     if (nCall) h += `<span class="sep"></span><button class="chip" id="sFz" aria-pressed="${freeze}" title="Freeze 3 s on each drawing so people can read it">Pause on drawings (${nCall})</button>`;
     h += '</div>';
     const busy = job && job.state === 'running';
@@ -869,6 +940,8 @@ const Shr = (() => {
     else if (job && job.error) msg = `<b>Couldn't make it.</b> ${esc(job.error)}`;
     else if (!p) msg = `<b>Too long for ${limit} MB.</b> Keep it under ${mins(maxFor())} or pick a bigger size.`;
     else if (!tracks.length) msg = '<b>Pick at least one audio track.</b>';
+    else if (p.original) msg = `Original ${p.h}p &middot; ${mins(outLen)}${nCall && freeze ? ' with drawings' : ' &middot; instant full-quality copy'}`;
+    else if (p.videoK < 900) msg = `<b>Low quality (${p.h}p, ~${p.videoK} kbps)</b> for ${mins(outLen)} in ${limit} MB &middot; shorten under 1 min, or pick Nitro / Original.`;
     else msg = `${p.h}p &middot; ${p.fps} fps &middot; ${mins(outLen)}${nCall && freeze ? ' with drawings' : ''} &middot; under ${limit} MB`;
     h += `<div class="drow" style="margin-top:10px"><p class="hint" style="margin:0;flex:1;max-width:none">${msg}</p>`;
     if (done) h += `<button class="btn" id="sAgain">Copy again</button><button class="btn" id="sShow">Show in folder</button>`;

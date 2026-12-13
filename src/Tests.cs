@@ -158,7 +158,9 @@ namespace ZergVOD
             string notes = Updater.SummarizeNotes("## What's new\n- **Zero-copy GPU** mask\n- `Audio` picker\n\nSHA-256: deadbeef\nWindows may show...");
             Check("update notes strip sha & smartscreen", notes.Contains("Zero-copy GPU mask") && !notes.Contains("deadbeef") && !notes.Contains("Windows may show"), notes);
             var plan = Share.Plan(30, 10, 1080);
-            Check("share plan 30s 10MB", plan != null && (int)plan["h"] == 720 && (int)plan["videoK"] > 2000);
+            Check("share plan 30s 10MB uses crisp 720p30", plan != null && (int)plan["h"] == 720 && (int)plan["fps"] == 30 && (int)plan["videoK"] > 2000);
+            var origPlan = Share.Plan(180, 0, 1080);
+            Check("share plan Original keeps full 1080p", origPlan != null && (int)origPlan["h"] == 1080 && (int)origPlan["videoK"] >= 10000);
             Check("share plan rejects impossible budget", Share.Plan(600, 10, 1080) == null);
         }
 
