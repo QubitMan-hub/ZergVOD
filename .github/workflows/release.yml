@@ -37,6 +37,20 @@ jobs:
           Get-Content $out
           if ($p.ExitCode -ne 0) { Write-Error "self-tests failed: not releasing"; exit 1 }
 
+      - name: Authenticode sign via SignPath (optional until SignPath secrets are configured)
+        id: signpath
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'zergvod' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ''
+          input-artifact-path: bin/ZergVOD.exe
+          output-artifact-path: bin/ZergVOD.exe
+          wait-for-completion: true
+
       - name: Sign
         shell: powershell
         env:
@@ -69,11 +83,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.sum.outputs.sha }}
           SIZE: ${{ steps.sum.outputs.size }}
+          AUTHENTICODE_SIGNED: ${{ steps.signpath.outcome == 'success' && 'true' || 'false' }}
         shell: pwsh
         run: |
           $prev = git describe --tags --abbrev=0 "$env:GITHUB_REF_NAME^" 2>$null
           $changes = if ($prev) { (git log "$prev..$env:GITHUB_REF_NAME" --no-merges --pretty=format:"- %s") -join "`n" } else { "" }
           $whatsNew = if ($changes) { "## What's new`n$changes`n`n" } else { "" }
+          $trustNote = if ($env:AUTHENTICODE_SIGNED -eq 'true') {
+            "Signed with a free open-source Authenticode certificate provided by [SignPath Foundation](https://signpath.org)."
+          } else {
+            "Windows may show ""Windows protected your PC"" the first time until Authenticode code signing via SignPath Foundation is enabled. Click **More info**, then **Run anyway**. See the README for details."
+          }
           $notes = @"
           ${whatsNew}ZergVOD.exe ($env:SIZE KB) — single portable Windows 10/11 executable. On first run, click **Install FFmpeg (one click)** if you don't already have FFmpeg (no terminal or admin prompt needed), or run ``winget install Gyan.FFmpeg``.
 
@@ -82,7 +102,6 @@ jobs:
           Check your copy in PowerShell: ``Get-FileHash ZergVOD.exe``. ZergVOD.exe.sig is the release signature
           the app's updater checks before installing.
 
-          Windows may show "Windows protected your PC" the first time, because the exe isn't code-signed.
-          Click **More info**, then **Run anyway**. See the README for why.
+          $trustNote
           "@
           gh release create $env:GITHUB_REF_NAME bin/ZergVOD.exe bin/ZergVOD.exe.sha256 bin/ZergVOD.exe.sig --title "ZergVOD $env:GITHUB_REF_NAME" --notes $notes

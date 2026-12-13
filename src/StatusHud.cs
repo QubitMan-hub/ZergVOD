@@ -94,6 +94,7 @@ namespace ZergVOD
         public void RefreshConfig()
         {
             if (disposed) return;
+            lastRendered = null;
             if (!cfg.ShowHud) Hide();
             else Refresh();
         }
@@ -143,7 +144,7 @@ namespace ZergVOD
                 bgAlpha = 180; // ~70% subtle dark glass while recording (never distracting)
             }
 
-            string key = text + "|" + dot.ToArgb() + "|" + bgAlpha;
+            string key = text + "|" + dot.ToArgb() + "|" + bgAlpha + "|" + (cfg.HudPosition ?? "top-center");
             if (key == lastRendered && visible) return;
             lastRendered = key;
             Render(text, dot, bgAlpha);
@@ -160,9 +161,21 @@ namespace ZergVOD
             return Screen.PrimaryScreen.Bounds;
         }
 
+        internal static Point ComputeLocation(Rectangle area, int w, int h, string pos)
+        {
+            switch ((pos ?? "top-center").ToLowerInvariant())
+            {
+                case "top-left":     return new Point(area.Left + 12, area.Top + 8);
+                case "top-right":    return new Point(area.Right - w - 12, area.Top + 8);
+                case "bottom-left":  return new Point(area.Left + 12, area.Bottom - h - 12);
+                case "bottom-right": return new Point(area.Right - w - 12, area.Bottom - h - 12);
+                default:             return new Point(area.Left + (area.Width - w) / 2, area.Top + 8);
+            }
+        }
+
         void Render(string text, Color dot, byte bgAlpha)
         {
-            // Whisper-small pill tucked cleanly at top-center (y=8) of Albion's monitor, well clear of game HUD elements.
+            // Whisper-small pill tucked cleanly at the chosen edge/corner of Albion's monitor.
             Rectangle area = TargetMonitorBounds();
             Size textSz;
             using (var tmp = new Bitmap(1, 1))
@@ -176,8 +189,8 @@ namespace ZergVOD
             int padL = 9, padR = 10, dotSz = 7, gap = 6;
             int w = Math.Max(64, padL + dotSz + gap + textSz.Width + padR);
             int h = Math.Max(22, textSz.Height + 6);
-            int x = area.Left + (area.Width - w) / 2;
-            int y = area.Top + 8;
+            Point loc = ComputeLocation(area, w, h, cfg.HudPosition);
+            int x = loc.X, y = loc.Y;
 
             using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
             {

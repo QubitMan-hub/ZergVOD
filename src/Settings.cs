@@ -17,7 +17,7 @@ namespace ZergVOD
         readonly Config cfg;
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
-        ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, micGain, sysGain, limit, keepDays, minFree;
+        ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, micGain, sysGain, limit, keepDays, minFree, hudPos;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
         Toggle micMix, trGame, trDis, trTs, trMic, sound, showHud, startup, shrink, screenFb, autoRec, updates, installApps;
         ComboBox whPost;
@@ -46,6 +46,7 @@ namespace ZergVOD
         static readonly int[] SysGains = { -9, -6, -3, 0, 3 };
         static readonly int[] KeepDays = { 7, 14, 30, 90, 0 };
         static readonly int[] MinFree = { 2, 5, 10, 20 };
+        static readonly string[] HudPositions = { "top-center", "top-left", "top-right", "bottom-left", "bottom-right" };
         int[] limits;
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -321,7 +322,10 @@ namespace ZergVOD
             hkMarker = Hotkey(t, "Add marker", cfg.HotkeyMarker);
             sound = ToggleRow(t, "Sound on start, stop, clip and marker", cfg.ClipSound);
             showHud = ToggleRow(t, "On-screen recording indicator", cfg.ShowHud);
-            Hint(t, "Shows a small click-through REC pill at the top of your screen while recording and brief save alerts (never hooks Albion).");
+            hudPos = Combo(t, "Indicator position", new[] { "Top center", "Top left", "Top right", "Bottom left", "Bottom right" }, Array.IndexOf(HudPositions, (cfg.HudPosition ?? "top-center").ToLowerInvariant()), 0);
+            hudPos.Enabled = showHud.Checked;
+            showHud.CheckedChanged += (s, e) => { hudPos.Enabled = showHud.Checked; hudPos.Invalidate(); };
+            Hint(t, "Shows a small click-through REC pill on Albion's monitor while recording and brief save alerts (never hooks Albion).");
             return t;
         }
 
@@ -495,6 +499,7 @@ namespace ZergVOD
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;
             cfg.ShowHud = showHud.Checked;
+            cfg.HudPosition = HudPositions[Math.Max(0, hudPos.SelectedIndex)];
             cfg.PlayerName = player.Text.Trim();
             cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
             foreach (var kv in feats) typeof(Config).GetProperty(kv.Key).SetValue(cfg, kv.Value.Checked, null);

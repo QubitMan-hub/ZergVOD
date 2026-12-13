@@ -262,6 +262,16 @@ namespace ZergVOD
             Check("VideoClock uses fast 0.25s lead-in", vc.Contains("gte(t,0.25)"), vc);
             var defCfg = new Config();
             Check("New install defaults TrackTeamSpeak off and ShowHud on", !defCfg.TrackTeamSpeak && defCfg.TrackGame && defCfg.TrackDiscord && defCfg.TrackMic && defCfg.ShowHud);
+
+            // v2.2.1: customizable StatusHud corner placement
+            var mon = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+            var pTc = StatusHud.ComputeLocation(mon, 80, 24, "top-center");
+            var pTl = StatusHud.ComputeLocation(mon, 80, 24, "top-left");
+            var pTr = StatusHud.ComputeLocation(mon, 80, 24, "top-right");
+            var pBl = StatusHud.ComputeLocation(mon, 80, 24, "bottom-left");
+            var pBr = StatusHud.ComputeLocation(mon, 80, 24, "bottom-right");
+            Check("StatusHud top-center/left/right placement", pTc.X == 920 && pTc.Y == 8 && pTl.X == 12 && pTr.X == 1828);
+            Check("StatusHud bottom-left/right placement", pBl.X == 12 && pBl.Y == 1044 && pBr.X == 1828 && pBr.Y == 1044);
         }
     }
 }

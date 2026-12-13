@@ -64,6 +64,7 @@ namespace ZergVOD
         public bool TrackMic { get; set; }
         public bool ClipSound { get; set; }
         public bool ShowHud { get; set; }
+        public string HudPosition { get; set; }
         public string PlayerName { get; set; }
         public string Server { get; set; }
         public bool AnalyzeAfterSession { get; set; }
@@ -127,6 +128,7 @@ namespace ZergVOD
             TrackMic = true;
             ClipSound = true;
             ShowHud = true;
+            HudPosition = "top-center";
             PlayerName = "";
             Server = "americas";
             AnalyzeAfterSession = true;
