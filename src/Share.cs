@@ -89,16 +89,31 @@ namespace ZergVOD
             return job;
         }
 
-        static int AudioStreamCount(string video)
+        static void ProbeVideoInfo(string video, out int audioCount, out string videoCodec, out double totalDur)
         {
+            audioCount = 1; videoCodec = ""; totalDur = 0;
             try
             {
-                if (string.IsNullOrEmpty(Ff.Ffprobe)) return 1;
+                if (string.IsNullOrEmpty(Ff.Ffprobe)) return;
                 string o;
-                if (Ff.Run(Ff.Ffprobe, "-v error -select_streams a -show_entries stream=index -of csv=p=0 \"" + video + "\"", out o, 10000) != 0) return 1;
-                return (o ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+                if (Ff.Run(Ff.Ffprobe, "-v error -show_entries stream=codec_type,codec_name:format=duration -of json \"" + video + "\"", out o, 10000, false) != 0) return;
+                var j = Json.Parse(o);
+                if (j == null) return;
+                totalDur = Json.Num(j, "format", "duration");
+                int ac = 0;
+                var streams = Json.Get(j, "streams") as System.Collections.IEnumerable;
+                if (streams != null)
+                {
+                    foreach (var st in streams)
+                    {
+                        string ct = Json.Str(st, "codec_type");
+                        if (ct == "audio") ac++;
+                        else if (ct == "video" && videoCodec.Length == 0) videoCodec = Json.Str(st, "codec_name");
+                    }
+                }
+                audioCount = ac;
             }
-            catch { return 1; }
+            catch { }
         }
 
         static void Run(Config cfg, ShareJob job, string video, object req, string work, string outDir)
@@ -109,7 +124,8 @@ namespace ZergVOD
             if (limit < 0) limit = 0;
             bool original = limit == 0;
             bool freeze = Json.Get(req, "freeze") is bool && (bool)Json.Get(req, "freeze");
-            int audioCount = AudioStreamCount(video);
+            int audioCount; string vCodec; double totalDur;
+            ProbeVideoInfo(video, out audioCount, out vCodec, out totalDur);
             var tracks = ((Json.Get(req, "tracks") as System.Collections.IEnumerable) ?? new object[0]).Cast<object>()
                 .Select(t => Convert.ToInt32(t, Inv)).Where(t => t >= 0 && t < audioCount).Distinct().OrderBy(t => t).ToList();
             if (tracks.Count == 0 && audioCount > 0) tracks.Add(0);
@@ -152,7 +168,7 @@ namespace ZergVOD
             // ---- Fast path 1: instant video stream copy (no re-encode!) ----
             // Always used for "Original" without drawings, and also for Discord/Nitro budgets when the source H.264
             // already fits under the size limit (0.2-1 s, 100% lossless original quality!).
-            if (shots.Count == 0 && (original || FitsForStreamCopy(video, dur, max)))
+            if (shots.Count == 0 && (original || FitsForStreamCopy(video, vCodec, totalDur, dur, max)))
             {
                 string copyArgs;
                 if (!hasAudio)
@@ -298,17 +314,11 @@ namespace ZergVOD
             job.Progress = 1;
         }
 
-        static bool FitsForStreamCopy(string video, double dur, long maxBytes)
+        static bool FitsForStreamCopy(string video, string videoCodec, double totalDur, double dur, long maxBytes)
         {
             try
             {
-                if (string.IsNullOrEmpty(Ff.Ffprobe)) return false;
-                string o;
-                Ff.Run(Ff.Ffprobe, "-v error -select_streams v:0 -show_entries stream=codec_name:format=duration -of csv=p=0 \"" + video + "\"", out o, 10000);
-                var lines = (o ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                if (lines.Length < 2 || !string.Equals(lines[0].Trim(), "h264", StringComparison.OrdinalIgnoreCase)) return false;
-                double totalDur;
-                if (!double.TryParse(lines[1].Trim(), NumberStyles.Float, Inv, out totalDur) || totalDur <= 0) return false;
+                if (!string.Equals(videoCodec, "h264", StringComparison.OrdinalIgnoreCase) || totalDur <= 0) return false;
                 long fileLen = new FileInfo(video).Length;
                 double est = (fileLen / totalDur) * dur;
                 return est <= maxBytes * 0.92;
@@ -339,7 +349,7 @@ namespace ZergVOD
             using (var p = Process.Start(psi))
             {
                 Job.Assign(p);
-                try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                // Interactive Share runs at Normal priority so Discord clips finish promptly even while Albion is open.
                 p.ErrorDataReceived += (o, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.BeginErrorReadLine();
                 // Safety watchdog: never allow a hung GPU encoder to zombie the Share lock forever

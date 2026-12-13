@@ -143,7 +143,9 @@ namespace ZergVOD
         }
 
         /// Runs a tool to completion, returns exit code; stdout/err collected.
-        public static int Run(string exe, string args, out string output, int timeoutMs)
+        public static int Run(string exe, string args, out string output, int timeoutMs) { return Run(exe, args, out output, timeoutMs, true); }
+
+        public static int Run(string exe, string args, out string output, int timeoutMs, bool belowNormal)
         {
             var psi = new ProcessStartInfo(exe, args)
             {
@@ -157,7 +159,7 @@ namespace ZergVOD
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.Start();
                 Job.Assign(p);
-                try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                if (belowNormal) try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
                 if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } lock (sb) output = sb.ToString(); return -1; }
                 p.WaitForExit();
@@ -170,7 +172,7 @@ namespace ZergVOD
         {
             if (string.IsNullOrEmpty(Ffprobe) || string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
             string o;
-            Run(Ffprobe, "-v error -show_entries format=duration -of default=nw=1:nk=1 \"" + file + "\"", out o, 15000);
+            Run(Ffprobe, "-v error -show_entries format=duration -of default=nw=1:nk=1 \"" + file + "\"", out o, 15000, false);
             double d;
             return double.TryParse(o.Trim(), NumberStyles.Float, Inv, out d) ? d : 0;
         }
@@ -181,7 +183,7 @@ namespace ZergVOD
         {
             if (string.IsNullOrEmpty(Ffprobe) || string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
             string o;
-            Run(Ffprobe, "-v error -show_entries stream=codec_type,start_time -of csv=p=0 \"" + file + "\"", out o, 15000);
+            Run(Ffprobe, "-v error -show_entries stream=codec_type,start_time -of csv=p=0 \"" + file + "\"", out o, 15000, false);
             double vStart = double.NaN, aStart = double.MaxValue;
             foreach (var raw in (o ?? "").Split('\n'))
             {
@@ -1129,9 +1131,9 @@ namespace ZergVOD
                 try
                 {
                     lock (maskLock) { ff.StandardInput.Write("q"); ff.StandardInput.Flush(); }
-                    if (!ff.WaitForExit(8000)) { ff.Kill(); ff.WaitForExit(2000); }
+                    if (!ff.WaitForExit(2500)) { ff.Kill(); ff.WaitForExit(1500); }
                 }
-                catch { try { ff.Kill(); ff.WaitForExit(2000); } catch { } }
+                catch { try { ff.Kill(); ff.WaitForExit(1500); } catch { } }
                 Cleanup();
                 Log.Info("disarmed" + perf + "; ffmpeg said: " + Tail());
             }
@@ -1249,6 +1251,7 @@ namespace ZergVOD
             // copy the files out first: the ring keeps rotating underneath us
             string tmp = Path.Combine(snapBufDir, "clip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
+            Interlocked.Increment(ref pendingClips);
             try
             {
                 var files = new List<string>();
@@ -1260,7 +1263,7 @@ namespace ZergVOD
                     files.Add(dst);
                 }
                 double ss = from - chosen[0].Start, len = to - from;
-                double lead = Ff.VideoLeadIn(files[0]);
+                double lead = chosen[0].Start < 2.0 ? Ff.VideoLeadIn(files[0]) : 0;
                 if (lead > ss && len - (lead - ss) >= 1.0)
                 {
                     double shift = lead - ss;
@@ -1282,14 +1285,15 @@ namespace ZergVOD
                 staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
                 string o;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
+                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000, false);
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
                 outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
                 LastSaved = outp;
+                try { OnSaved(outp, len, marks, snapTrackNames, false); } catch { }
                 return outp;
             }
-            finally { try { if (staged != null) File.Delete(staged); } catch { } try { Directory.Delete(tmp, true); } catch { } }
+            finally { Interlocked.Decrement(ref pendingClips); try { if (staged != null) File.Delete(staged); } catch { } try { Directory.Delete(tmp, true); } catch { } }
         }
 
         static void CopyShared(string src, string dst)
@@ -1407,8 +1411,13 @@ namespace ZergVOD
                 string outp = null;
                 try
                 {
-                    outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify);
-                    if (outp != null) LastSaved = outp;
+                    double builtDur;
+                    outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify, out builtDur);
+                    if (outp != null)
+                    {
+                        LastSaved = outp;
+                        try { OnSaved(outp, builtDur, marks, trackNames, true); } catch { }
+                    }
                 }
                 finally { Interlocked.Decrement(ref pendingBuilds); }
                 // Dispatch post-session review/battles/cleanup separately so Quit()/auto-update never hangs waiting on HTTP APIs.
@@ -1417,9 +1426,11 @@ namespace ZergVOD
         }
 
         public Action<string> AfterSession = delegate { };
+        public Action<string, double, List<KeyValuePair<double, string>>, string[], bool> OnSaved = delegate { };
 
-        int pendingBuilds;
-        public int PendingBuilds { get { return pendingBuilds; } }
+        int pendingBuilds, pendingClips;
+        public int PendingBuilds { get { return Volatile.Read(ref pendingBuilds); } }
+        public int PendingSaves { get { return Volatile.Read(ref pendingBuilds) + Volatile.Read(ref pendingClips); } }
         public void ResetEncoder() { lock (lk) pipeline = null; }
     }
 
@@ -1430,6 +1441,13 @@ namespace ZergVOD
         /// Each part is deleted as soon as ffmpeg has read past it, so the peak is about 1x the session, not 2x.
         public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify)
         {
+            double ignored;
+            return Build(cfg, parts, dir, fileStartUtc, marks, talk, tag, trackNames, notify, out ignored);
+        }
+
+        public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify, out double builtDuration)
+        {
+            builtDuration = 0;
             try
             {
                 if (parts.Count == 0) { notify("Session was empty", true); try { Directory.Delete(dir, true); } catch { } return null; }
@@ -1437,9 +1455,8 @@ namespace ZergVOD
                 double first = parts[0].Start;
                 var ends = parts.Select(p => p.End - first).ToList();
                 double total = ends[ends.Count - 1];
-                // Skip any audio-only startup lead-in before video frame 0 so playback starts smoothly at 0.000 s
-                // instead of holding frame 0 frozen for ~2 s.
-                double lead = Ff.VideoLeadIn(parts[0].File);
+                // Skip any audio-only startup lead-in before video frame 0 (only occurs on seg_000 right after Arm()).
+                double lead = first < 2.0 ? Ff.VideoLeadIn(parts[0].File) : 0;
                 if (lead > 0 && total - lead >= 1.0)
                 {
                     fileStartUtc = fileStartUtc.AddSeconds(lead);
@@ -1470,7 +1487,7 @@ namespace ZergVOD
                 using (var p = Process.Start(psi))
                 {
                     Job.Assign(p);
-                    try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                    // Stream-copy remux is pure I/O and finishes in <1 s at Normal priority; BelowNormal gets starved for 30-55 s while Albion runs.
                     p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (err) err.AppendLine(e.Data); };
                     p.BeginErrorReadLine();
                     var feed = p.StandardInput.BaseStream;
@@ -1479,9 +1496,9 @@ namespace ZergVOD
                         try
                         {
                             foreach (var part in parts)
-                                using (var fs = new FileStream(part.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                                using (var fs = new FileStream(part.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20))
                                 {
-                                    try { fs.CopyTo(feed); }
+                                    try { fs.CopyTo(feed, 1 << 20); }
                                     catch (IOException e)
                                     {
                                         // FFmpeg may finish at the requested endpoint before consuming the tail.
@@ -1528,6 +1545,7 @@ namespace ZergVOD
                 string sidecar = Path.Combine(sessions, Path.GetFileNameWithoutExtension(outp) + ".session.json");
                 File.WriteAllText(sidecar, Json.Pretty(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(side)));
                 try { Directory.Delete(dir, true); } catch { }
+                builtDuration = total;
                 Log.Info("session saved " + outp);
                 notify("Session saved: " + Path.GetFileName(outp), false);
                 return outp;

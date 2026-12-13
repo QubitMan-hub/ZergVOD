@@ -63,6 +63,7 @@ namespace ZergVOD
         public bool TrackTeamSpeak { get; set; }
         public bool TrackMic { get; set; }
         public bool ClipSound { get; set; }
+        public bool ShowHud { get; set; }
         public string PlayerName { get; set; }
         public string Server { get; set; }
         public bool AnalyzeAfterSession { get; set; }
@@ -125,6 +126,7 @@ namespace ZergVOD
             TrackTeamSpeak = true;
             TrackMic = true;
             ClipSound = true;
+            ShowHud = true;
             PlayerName = "";
             Server = "americas";
             AnalyzeAfterSession = true;
@@ -145,7 +147,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 8;
+        public const int CurrentVersion = 9;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -226,6 +228,12 @@ namespace ZergVOD
             {
                 // 2.1: recording mic/system gain balance defaults to 0 dB (bit-identical)
                 c.MicGainDb = 0; c.SystemGainDb = 0;
+                c.ConfigVersion = 8;
+            }
+            if (c.ConfigVersion < 9)
+            {
+                // 2.1.3: lightweight on-screen recording pill (100% Fair Play desktop window) on by default
+                c.ShowHud = true;
                 c.ConfigVersion = CurrentVersion;
             }
             if (dirty) c.Save(path); // writes new/migrated keys back without clobbering on read-only second launch

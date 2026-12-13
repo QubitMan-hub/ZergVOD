@@ -19,7 +19,7 @@ namespace ZergVOD
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, micGain, sysGain, limit, keepDays, minFree;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
-        Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates, installApps;
+        Toggle micMix, trGame, trDis, trTs, trMic, sound, showHud, startup, shrink, screenFb, autoRec, updates, installApps;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus, autoRecLabel;
@@ -316,7 +316,9 @@ namespace ZergVOD
             hkClip = Hotkey(t, "Save clip", cfg.HotkeySaveClip);
             hkSession = Hotkey(t, "Start or stop session", cfg.HotkeyToggleSession);
             hkMarker = Hotkey(t, "Add marker", cfg.HotkeyMarker);
-            sound = ToggleRow(t, "Sound on clip and marker", cfg.ClipSound);
+            sound = ToggleRow(t, "Sound on start, stop, clip and marker", cfg.ClipSound);
+            showHud = ToggleRow(t, "On-screen recording indicator", cfg.ShowHud);
+            Hint(t, "Shows a small click-through REC pill at the top of your screen while recording and brief save alerts (never hooks Albion).");
             return t;
         }
 
@@ -488,6 +490,7 @@ namespace ZergVOD
             cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;
+            cfg.ShowHud = showHud.Checked;
             cfg.PlayerName = player.Text.Trim();
             cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
             foreach (var kv in feats) typeof(Config).GetProperty(kv.Key).SetValue(cfg, kv.Value.Checked, null);

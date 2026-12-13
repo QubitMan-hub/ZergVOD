@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.1.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.3.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.1.2";
+        public const string Version = "2.1.3";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -186,27 +186,37 @@ namespace ZergVOD
         ToolStripMenuItem miStatus, miClip, miSession, miMarker, miArm;
         readonly Library lib;
         readonly Killboard kb;
+        readonly StatusHud hud;
         ToolStripMenuItem miActivity;
         readonly Font boldMenuFont;
         int nextHousekeeping;
         string toastOpens; // file to open when the current toast is clicked
         bool manualArm, gameSeen;
-        int busy;
+        int busy, pendingToggle;
         int lastIconState = -1, retryAt = Environment.TickCount;
 
         public TrayApp(Config cfg, bool firstRun, bool afterInstall)
         {
             this.cfg = cfg;
             ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            hud = new StatusHud(cfg);
             rec = new Recorder(cfg);
             rec.Notify = (msg, err) => ui.Post(_ => { Toast(msg, err); if (!err && rec.LastSaved != null) toastOpens = rec.LastSaved; }, null);
             lib = new Library(cfg, StatusText, a => ui.Post(_ => a(), null));
             lib.OpenSettings = () => ShowSettings();
             lib.Recording = () => rec.InSession || rec.Armed;
+            lib.PendingSaves = () => rec.PendingSaves;
             lib.Quit = () => ui.Post(_ => Quit(), null);
+            // Always listen on loopback while ZergVOD runs (~0 CPU, ~40 KB RAM) so open/reloaded Recordings windows never hit ERR_CONNECTION_REFUSED.
+            lib.StartListening();
             Updater.Start(cfg);
             kb = new Killboard(cfg, rec);
             rec.AfterSession = AfterSession;
+            rec.OnSaved = (path, dur, marks, trackNames, isSession) =>
+            {
+                lib.PrewarmMeta(path, dur, marks, trackNames);
+                ui.Post(_ => { hud.Flash(isSession ? "Saved" : "Clip saved", StatusHud.Green, 2200); }, null);
+            };
             Ff.Locate(cfg);
             Microsoft.Win32.SystemEvents.SessionEnding += OnSessionEnding;
 
@@ -251,6 +261,8 @@ namespace ZergVOD
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                Sfx.Preload();
+                if (Ff.Ffmpeg != null) try { Ff.PickEncoder(cfg, false); } catch { }
                 Sessions.Recover(cfg, rec.Notify, AfterSession); // a session cut short by a crash or power loss
                 Storage.Enforce(cfg, null);
             });
@@ -534,7 +546,9 @@ namespace ZergVOD
                 else if (gameSeen && Interlocked.CompareExchange(ref busy, 1, 0) == 0)
                 {
                     gameSeen = false; manualArm = false;
-                    Background(() => { try { if (rec.InSession) rec.StopSession(); rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
+                    hud.SetRecording(false);
+                    hud.Flash("Saving...", StatusHud.Amber, 5000);
+                    Background(() => { try { if (rec.InSession) rec.StopSession(); rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); } });
                     Toast("Albion closed: recording stopped and saved.", false);
                 }
             }
@@ -569,7 +583,7 @@ namespace ZergVOD
                         rec.Disarm();
                         if (rec.Arm() && resume) rec.StartSession();
                     }
-                    finally { Interlocked.Exchange(ref busy, 0); }
+                    finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
                 });
             }
             if (Environment.TickCount - nextHousekeeping >= 0)
@@ -580,6 +594,7 @@ namespace ZergVOD
                 if (!rec.Armed && Application.OpenForms.Count == 0) TrimMemory();
             }
             SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
+            hud.SetRecording(rec.InSession);
             // waiting for Albion: tick every 5 s and keep memory trimmed; recording: every 2 s
             int want = rec.Armed || Volatile.Read(ref busy) != 0 ? 2000 : 5000;
             if (!trimmedAtStart && !rec.Armed && Environment.TickCount - startedAt > 15000 && Application.OpenForms.Count == 0) { trimmedAtStart = true; TrimMemory(); }
@@ -596,14 +611,14 @@ namespace ZergVOD
                     if (!rec.Arm()) { retryAt = Environment.TickCount + 30000; ui.Post(_ => Toast(rec.LastError, true), null); }
                     else { Log.Info("armed"); if (Activities.StartsSession(cfg) && !rec.InSession) rec.StartSession(); }
                 }
-                finally { Interlocked.Exchange(ref busy, 0); }
+                finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
             });
         }
 
         void Disarm()
         {
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
-            Background(() => { try { rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
+            Background(() => { try { rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); } });
         }
 
         void ToggleArm()
@@ -613,61 +628,114 @@ namespace ZergVOD
             else { manualArm = true; Arm(); }
         }
 
+        void DrainPendingToggle()
+        {
+            if (Interlocked.Exchange(ref pendingToggle, 0) != 0)
+                ui.Post(_ => ToggleSession(), null);
+        }
+
         void SaveClip()
         {
             if (!rec.Armed)
             {
+                if (cfg.ClipSound) SystemSounds.Exclamation.Play();
+                hud.Flash("Not recording (" + cfg.HotkeyToggleSession + ")", StatusHud.Amber, 2200);
                 Toast(cfg.AutoArm
                     ? "Albion isn't open yet, so nothing is kept. " + cfg.HotkeySaveClip + " works once it is."
                     : "Not recording yet. Press " + cfg.HotkeyToggleSession + " to start, then " + cfg.HotkeySaveClip + " saves the last " + Clip(cfg.BufferSeconds) + ". To clip without recording, turn on \"Always keep the last " + Clip(cfg.BufferSeconds) + "\" in Settings.", true);
                 return;
             }
+            // Instant feedback on keypress (<5 ms RAM sound + HUD pill) instead of waiting for ffmpeg muxing.
+            if (cfg.ClipSound) Sfx.Play("clip");
+            hud.Flash("Saving clip...", StatusHud.Gold, 5000);
             Background(() =>
             {
                 string p = rec.SaveClip(Activities.ClipSeconds(cfg));
-                if (p != null && cfg.ClipSound) Sfx.Play("clip");
-                ui.Post(_ => { Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null); toastOpens = p; }, null);
+                ui.Post(_ =>
+                {
+                    if (p == null) { hud.Flash("Clip failed", StatusHud.Amber, 2200); if (cfg.ClipSound) SystemSounds.Hand.Play(); }
+                    Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null);
+                    toastOpens = p;
+                }, null);
             });
         }
 
         void ToggleSession()
         {
-            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
+            {
+                // Never silently drop Alt+F9 while stopping/restarting: queue one toggle and execute as soon as busy clears.
+                Interlocked.Exchange(ref pendingToggle, 1);
+                hud.Flash("Finishing...", StatusHud.Amber, 1800);
+                return;
+            }
             if (rec.InSession)
             {
                 bool stopAll = !cfg.AutoArm && manualArm; // hotkey mode: the same key stops everything
                 if (stopAll) { manualArm = false; gameSeen = false; }
-                Background(() => { try { rec.StopSession(); if (stopAll) rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
+                // Instant feedback on keypress (<5 ms sound, tray icon, and HUD pill)
                 if (cfg.ClipSound) Sfx.Play("stop");
+                hud.SetRecording(false);
+                hud.Flash("Saving...", StatusHud.Amber, 6000);
+                SetIcon(stopAll ? 0 : 1);
                 Toast(stopAll ? "Recording stopped - saving..." : "Session stopped - saving...", false);
+                Background(() =>
+                {
+                    try { rec.StopSession(); if (stopAll) rec.Disarm(); }
+                    finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
+                });
             }
             else
             {
+                // Instant feedback on keypress (<5 ms sound, tray icon, and HUD pill)
+                if (cfg.ClipSound) Sfx.Play("start");
+                hud.Flash("Starting...", StatusHud.Red, 4000);
+                SetIcon(2);
                 Background(() =>
                 {
                     try
                     {
                         if (!rec.Armed)
                         {
-                            if (!rec.Arm()) { ui.Post(_ => Toast(rec.LastError, true), null); return; }
+                            if (!rec.Arm())
+                            {
+                                string err = string.IsNullOrEmpty(rec.LastError) ? "Could not start recording" : rec.LastError;
+                                ui.Post(_ => { hud.SetRecording(false); hud.Flash("Rec failed", StatusHud.Amber, 2500); SetIcon(0); if (cfg.ClipSound) SystemSounds.Hand.Play(); Toast(err, true); }, null);
+                                return;
+                            }
                             manualArm = true;
                         }
-                        if (rec.StartSession()) ui.Post(_ =>
+                        if (rec.StartSession())
                         {
-                            if (cfg.ClipSound) Sfx.Play("start");
-                            Toast(cfg.AutoArm ? "Session recording started" : "Recording. " + cfg.HotkeySaveClip + " saves a clip, " + cfg.HotkeyToggleSession + " stops.", false);
-                        }, null);
+                            ui.Post(_ =>
+                            {
+                                hud.SetRecording(true);
+                                hud.Flash("Recording", StatusHud.Red, 1300);
+                                SetIcon(2);
+                                Toast(cfg.AutoArm ? "Session recording started" : "Recording. " + cfg.HotkeySaveClip + " saves a clip, " + cfg.HotkeyToggleSession + " stops.", false);
+                            }, null);
+                        }
+                        else
+                        {
+                            string err = string.IsNullOrEmpty(rec.LastError) ? "Could not start session" : rec.LastError;
+                            ui.Post(_ => { hud.SetRecording(false); hud.Flash("Rec failed", StatusHud.Amber, 2500); SetIcon(rec.Armed ? 1 : 0); if (cfg.ClipSound) SystemSounds.Hand.Play(); Toast(err, true); }, null);
+                        }
                     }
-                    finally { Interlocked.Exchange(ref busy, 0); }
+                    finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
                 });
             }
         }
 
         void Marker()
         {
-            if (!rec.Armed) return;
+            if (!rec.Armed)
+            {
+                hud.Flash("Not recording", StatusHud.Amber, 1600);
+                return;
+            }
             rec.AddMarker();
             if (cfg.ClipSound) Sfx.Play("marker");
+            hud.Flash("Marker", StatusHud.Gold, 1400);
         }
 
         void AfterSession(string video)
@@ -758,6 +826,7 @@ namespace ZergVOD
                 }
                 lastIconState = -1;
                 SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
+                hud.RefreshConfig();
                 Toast(welcome ? "All set. " + StartHint() : restart && rec.InSession ? "Settings saved (applies on your next recording)" : "Settings saved", false);
             };
             open.Show();
@@ -768,10 +837,12 @@ namespace ZergVOD
             Microsoft.Win32.SystemEvents.SessionEnding -= OnSessionEnding;
             timer.Stop();
             tray.Visible = false;
+            try { hud.Dispose(); } catch { }
+            lib.StopListening();
             if (rec.InSession) rec.StopSession();
             rec.Disarm();
             keys.Dispose();
-            for (int i = 0; i < 1200 && rec.PendingBuilds > 0; i++) Thread.Sleep(250); // let a session finish saving
+            for (int i = 0; i < 1200 && rec.PendingSaves > 0; i++) Thread.Sleep(250); // let a session finish saving
             try { if (tray.Icon != null) tray.Icon.Dispose(); } catch { }
             try { if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose(); } catch { }
             try { tray.Dispose(); } catch { }
@@ -946,23 +1017,47 @@ namespace ZergVOD
 
     /// Four light UI chimes made with ElevenLabs Sound Effects (~22 KB together, MS ADPCM): ascending glass chime on start,
     /// descending chime on stop, airy sparkle ping on saved clip, and a soft tap for a marker.
-    /// Each is read from the exe only when first played.
+    /// Preloaded into pinned RAM buffers and played via Win32 PlaySoundW (SND_MEMORY | SND_ASYNC) for <5 ms latency.
     static class Sfx
     {
-        static readonly Dictionary<string, System.Media.SoundPlayer> cache = new Dictionary<string, System.Media.SoundPlayer>();
+        const uint SND_ASYNC = 0x0001, SND_NODEFAULT = 0x0002, SND_MEMORY = 0x0004;
+        [DllImport("winmm.dll", SetLastError = false)]
+        static extern bool PlaySound(IntPtr pszSound, IntPtr hmod, uint fdwSound);
+
+        static readonly Dictionary<string, GCHandle> cache = new Dictionary<string, GCHandle>();
+
+        static IntPtr LoadPtr(string name)
+        {
+            lock (cache)
+            {
+                GCHandle h;
+                if (cache.TryGetValue(name, out h)) return h.AddrOfPinnedObject();
+                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("ZergVOD.sounds." + name + ".wav"))
+                {
+                    if (st == null) return IntPtr.Zero;
+                    var bytes = new byte[st.Length];
+                    int off = 0, n;
+                    while (off < bytes.Length && (n = st.Read(bytes, off, bytes.Length - off)) > 0) off += n;
+                    h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                    cache[name] = h;
+                    return h.AddrOfPinnedObject();
+                }
+            }
+        }
+
+        public static void Preload()
+        {
+            foreach (var name in new[] { "start", "stop", "clip", "marker" })
+                try { LoadPtr(name); } catch { }
+        }
+
         public static void Play(string name)
         {
             try
             {
-                System.Media.SoundPlayer sp;
-                lock (cache)
-                    if (!cache.TryGetValue(name, out sp))
-                    {
-                        var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("ZergVOD.sounds." + name + ".wav");
-                        if (st == null) { SystemSounds.Asterisk.Play(); return; }
-                        sp = new System.Media.SoundPlayer(st); sp.Load(); cache[name] = sp;
-                    }
-                sp.Play();
+                IntPtr ptr = LoadPtr(name);
+                if (ptr == IntPtr.Zero || !PlaySound(ptr, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT))
+                    SystemSounds.Asterisk.Play();
             }
             catch (Exception e) { Log.Info("sound " + name + ": " + e.Message); SystemSounds.Asterisk.Play(); }
         }
