@@ -14,8 +14,30 @@ namespace ZergVOD
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDeviceEnumerator
     {
-        void EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        void EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
         IMMDevice GetDefaultAudioEndpoint(int dataFlow, int role);
+        IMMDevice GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        void GetCount(out uint count);
+        void Item(uint index, out IMMDevice device);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPVARIANT { public short vt, r1, r2, r3; public IntPtr p, p2; }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PROPERTYKEY key);
+        void GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
     }
 
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
@@ -26,7 +48,7 @@ namespace ZergVOD
     {
         [return: MarshalAs(UnmanagedType.IUnknown)]
         object Activate(ref Guid iid, int clsCtx, IntPtr activationParams);
-        void OpenPropertyStore(int access, out IntPtr store);
+        void OpenPropertyStore(int access, out IPropertyStore store);
         void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
 
@@ -136,16 +158,18 @@ namespace ZergVOD
         }
 
         /// The caller supplies a zeroed block; missing or silent devices stay silent.
-        public void Read(byte[] dst, long start)
+        /// Returns true if any samples were copied into dst.
+        public bool Read(byte[] dst, long start)
         {
             lock (lk)
             {
                 long from = Math.Max(start, oldest), to = Math.Min(start + dst.Length / Bpf, end);
-                if (to <= from) return;
+                if (to <= from) return false;
                 int bytes = (int)(to - from) * Bpf, offset = (int)(from % Capacity) * Bpf;
                 int dstOffset = (int)(from - start) * Bpf, first = Math.Min(bytes, ring.Length - offset);
                 Buffer.BlockCopy(ring, offset, dst, dstOffset, first);
                 if (bytes > first) Buffer.BlockCopy(ring, 0, dst, dstOffset + first, bytes - first);
+                return true;
             }
         }
 
@@ -159,12 +183,14 @@ namespace ZergVOD
         public readonly PcmBuffer Buffer = new PcmBuffer();
         readonly SourceKind kind;
         readonly Func<int> findPid;
+        readonly string preferredDeviceId;
         Thread thread;
         volatile bool stop;
         public volatile string Status = "idle";
 
         static Guid IID_IAudioClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
         static Guid IID_IAudioCaptureClient = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
+        static PROPERTYKEY PKEY_Device_FriendlyName = new PROPERTYKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
 
         const int AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
         const int AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000;
@@ -175,10 +201,56 @@ namespace ZergVOD
         static extern void ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path,
             [MarshalAs(UnmanagedType.LPStruct)] Guid riid, IntPtr activationParams,
             IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
 
-        public CaptureSource(string name, SourceKind kind, Func<int> findPid)
+        public CaptureSource(string name, SourceKind kind, Func<int> findPid) : this(name, kind, findPid, null) { }
+
+        public CaptureSource(string name, SourceKind kind, Func<int> findPid, string preferredDeviceId)
         {
             Name = name; this.kind = kind; this.findPid = findPid;
+            this.preferredDeviceId = string.IsNullOrEmpty(preferredDeviceId) ? null : preferredDeviceId;
+        }
+
+        /// Active Windows audio endpoints: dataFlow 0 = speakers/headset (render), 1 = microphone (capture).
+        public static List<KeyValuePair<string, string>> ListDevices(int dataFlow)
+        {
+            var list = new List<KeyValuePair<string, string>>();
+            IMMDeviceEnumerator en = null; IMMDeviceCollection col = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                en.EnumAudioEndpoints(dataFlow, 1 /* DEVICE_STATE_ACTIVE */, out col);
+                uint count; col.GetCount(out count);
+                for (uint i = 0; i < count; i++)
+                {
+                    IMMDevice dev = null; IPropertyStore ps = null;
+                    try
+                    {
+                        col.Item(i, out dev);
+                        string id; dev.GetId(out id);
+                        dev.OpenPropertyStore(0 /* STGM_READ */, out ps);
+                        var key = PKEY_Device_FriendlyName;
+                        PROPVARIANT pv;
+                        ps.GetValue(ref key, out pv);
+                        string name = pv.vt == 31 && pv.p != IntPtr.Zero ? Marshal.PtrToStringUni(pv.p) : id;
+                        PropVariantClear(ref pv);
+                        if (!string.IsNullOrEmpty(id)) list.Add(new KeyValuePair<string, string>(id, name ?? id));
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (ps != null) Marshal.ReleaseComObject(ps);
+                        if (dev != null) Marshal.ReleaseComObject(dev);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (col != null) Marshal.ReleaseComObject(col);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+            return list;
         }
 
         public void Start()
@@ -209,8 +281,15 @@ namespace ZergVOD
         }
 
         /// The current default device's id, so a switch (headset plugged in, speakers chosen) is followed.
-        internal static string DefaultId(int dataFlow)
+        internal static string DefaultId(int dataFlow) { return ResolvedDeviceId(dataFlow, null); }
+
+        internal static string ResolvedDeviceId(int dataFlow, string preferredId)
         {
+            if (!string.IsNullOrEmpty(preferredId))
+            {
+                foreach (var d in ListDevices(dataFlow))
+                    if (string.Equals(d.Key, preferredId, StringComparison.OrdinalIgnoreCase)) return d.Key;
+            }
             try
             {
                 var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
@@ -222,10 +301,10 @@ namespace ZergVOD
             catch { return null; } // no device at all right now
         }
 
-        static IAudioClient ActivateDevice(int dataFlow)
+        static IAudioClient ActivateDevice(int dataFlow, string deviceId)
         {
             var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-            IMMDevice dev = en.GetDefaultAudioEndpoint(dataFlow, 0);
+            IMMDevice dev = !string.IsNullOrEmpty(deviceId) ? en.GetDevice(deviceId) : en.GetDefaultAudioEndpoint(dataFlow, 0);
             Guid iid = IID_IAudioClient;
             object o = dev.Activate(ref iid, 23, IntPtr.Zero);
             Marshal.ReleaseComObject(dev);
@@ -264,6 +343,7 @@ namespace ZergVOD
 
         void Run()
         {
+            string lastErr = null;
             while (!stop)
             {
                 int pid = 0; string devId = null;
@@ -278,8 +358,18 @@ namespace ZergVOD
                         ac = ActivateProcess(pid);
                         flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
                     }
-                    else if (kind == SourceKind.SystemLoopback) { devId = DefaultId(0); ac = ActivateDevice(0); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK; }
-                    else { devId = DefaultId(1); ac = ActivateDevice(1); }
+                    else if (kind == SourceKind.SystemLoopback)
+                    {
+                        devId = ResolvedDeviceId(0, preferredDeviceId);
+                        if (devId == null) { Status = "no device"; Buffer.Clear(); Sleep(5000); continue; }
+                        ac = ActivateDevice(0, devId); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+                    }
+                    else
+                    {
+                        devId = ResolvedDeviceId(1, preferredDeviceId);
+                        if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
+                        ac = ActivateDevice(1, devId);
+                    }
 
                     fmt = MakeFormat();
                     ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
@@ -289,6 +379,7 @@ namespace ZergVOD
                         Guid iid = IID_IAudioCaptureClient;
                         cc = (IAudioCaptureClient)ac.GetService(ref iid);
                         ac.Start();
+                        lastErr = null;
                         Status = pid != 0 ? "capturing pid " + pid : "capturing";
                         Log.Info("audio " + Name + ": " + Status);
                         int nextCheck = Environment.TickCount + 2000;
@@ -309,17 +400,30 @@ namespace ZergVOD
                             {
                                 nextCheck = Environment.TickCount + 2000;
                                 if (kind == SourceKind.Process) { if (findPid() != pid) break; } // app restarted or closed
-                                else if (DefaultId(kind == SourceKind.SystemLoopback ? 0 : 1) != devId) { Log.Info("audio " + Name + ": default device changed, switching"); break; }
+                                else if (ResolvedDeviceId(kind == SourceKind.SystemLoopback ? 0 : 1, preferredDeviceId) != devId) { Log.Info("audio " + Name + ": device changed, switching"); break; }
                             }
                         }
                         ac.Stop();
                     }
                 }
+                catch (COMException ce)
+                {
+                    if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80004001) || ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))
+                    {
+                        // Windows 10 builds older than 2004 do not support VAD\Process_Loopback: keep recording cleanly with system mix + mic.
+                        Status = "unsupported";
+                        Log.Info("audio " + Name + ": per-app audio requires Windows 10 2004+ (" + ce.Message + "), continuing with system mix");
+                        return;
+                    }
+                    Status = "error";
+                    if (ce.Message != lastErr) { lastErr = ce.Message; Log.Info("audio " + Name + " error: " + ce.Message); }
+                    Sleep(5000);
+                }
                 catch (Exception e)
                 {
                     Status = "error";
-                    Log.Info("audio " + Name + " error: " + e.Message);
-                    Sleep(2000);
+                    if (e.Message != lastErr) { lastErr = e.Message; Log.Info("audio " + Name + " error: " + e.Message); }
+                    Sleep(5000);
                 }
                 finally
                 {
@@ -341,7 +445,8 @@ namespace ZergVOD
         readonly NamedPipeServerStream pipe;
         readonly Queue<byte[]> q = new Queue<byte[]>();
         readonly Stack<byte[]> spare = new Stack<byte[]>(4);
-        public const int BlockFrames = 480; // 10 ms at 48 kHz
+        public const int BlockFrames = 960; // 20 ms at 48 kHz (matches AAC frame cadence; halves pipe syscalls & wakeups)
+        const int MaxQueueBlocks = 4500;    // 90 s of buffered audio while minimized
         readonly Thread thread;
         volatile bool connected, closed;
 
@@ -397,7 +502,7 @@ namespace ZergVOD
                 if (closed) return;
                 // ffmpeg stops reading audio while the game is minimized (no video to keep it in step with).
                 // Hold up to 90 s so nothing is lost and A/V stay in sync; beyond that, drop the oldest.
-                if (q.Count >= 9000) q.Dequeue();
+                if (q.Count >= MaxQueueBlocks) q.Dequeue();
                 q.Enqueue(b);
                 Monitor.Pulse(q);
             }
@@ -443,11 +548,11 @@ namespace ZergVOD
             systemAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, systemMs));
             gameAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, gameMs));
             vad = cfg.FeatComms;
-            sys = new CaptureSource("system", SourceKind.SystemLoopback, null);
+            sys = new CaptureSource("system", SourceKind.SystemLoopback, null, cfg.OutputDeviceId);
             game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
             discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
             ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
-            mic = new CaptureSource("mic", SourceKind.Microphone, null);
+            mic = new CaptureSource("mic", SourceKind.Microphone, null, cfg.MicDeviceId);
             string tag = "zergvod_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
             for (int i = 0; i < Tracks; i++) Pipes[i] = new PipeOut(tag + "_" + (i + 1));
         }
@@ -456,7 +561,7 @@ namespace ZergVOD
         {
             sys.Start(); game.Start(); discord.Start(); ts.Start(); mic.Start();
             stop = false;
-            DateTime origin = DateTime.UtcNow;
+            DateTime origin = ProcessScan.PreciseUtcNow();
             originFrame = PcmBuffer.NowFrame();
             pump = new Thread(Pump) { IsBackground = true, Name = "audio-pump", Priority = ThreadPriority.AboveNormal };
             pump.Start();
@@ -485,9 +590,10 @@ namespace ZergVOD
                 var bDis = Pipes[2].RentBlock(); var bTs = Pipes[3].RentBlock(); var bMic = Pipes[4].RentBlock();
                 sys.Buffer.Read(bSys, written + systemAdvanceFrames);
                 game.Buffer.Read(bGame, written + gameAdvanceFrames);
-                discord.Buffer.Read(bDis, written);
-                ts.Buffer.Read(bTs, written); mic.Buffer.Read(bMic, written);
-                if (micInMix)
+                bool gotDis = discord.Buffer.Read(bDis, written);
+                bool gotTs = ts.Buffer.Read(bTs, written);
+                bool gotMic = mic.Buffer.Read(bMic, written);
+                if (micInMix && gotMic)
                 {
                     for (int i = 0; i < bytes; i += 2)
                     {
@@ -496,22 +602,25 @@ namespace ZergVOD
                         bSys[i] = (byte)s; bSys[i + 1] = (byte)(s >> 8);
                     }
                 }
-                if (vad) { Detect(0, bDis, bytes); Detect(1, bTs, bytes); Detect(2, bMic, bytes); }
+                if (vad) { Detect(0, bDis, bytes, gotDis); Detect(1, bTs, bytes, gotTs); Detect(2, bMic, bytes, gotMic); }
                 Pipes[0].Push(bSys); Pipes[1].Push(bGame); Pipes[2].Push(bDis); Pipes[3].Push(bTs); Pipes[4].Push(bMic);
                 written += PipeOut.BlockFrames;
             }
         }
 
         /// Level-based voice activity: RMS over 10 ms frames above about -42 dBFS, held for 400 ms.
-        void Detect(int k, byte[] b, int bytes)
+        void Detect(int k, byte[] b, int bytes, bool hasAudio)
         {
             long now = Environment.TickCount;
             bool loud = false;
-            for (int off = 0; off + 1920 <= bytes && !loud; off += 1920)
+            if (hasAudio)
             {
-                double sum = 0;
-                for (int i = off; i < off + 1920; i += 4) { int v = (short)(b[i] | b[i + 1] << 8); sum += (double)v * v; }
-                if (sum / 480 > 260 * 260) loud = true;
+                for (int off = 0; off + 1920 <= bytes && !loud; off += 1920)
+                {
+                    double sum = 0;
+                    for (int i = off; i < off + 1920; i += 4) { int v = (short)(b[i] | b[i + 1] << 8); sum += (double)v * v; }
+                    if (sum / 480 > 260 * 260) loud = true;
+                }
             }
             lock (talk)
             {
@@ -547,6 +656,53 @@ namespace ZergVOD
             if (pump != null) pump.Join(1000);
             sys.Stop(); game.Stop(); discord.Stop(); ts.Stop(); mic.Stop();
             foreach (var p in Pipes) p.Close();
+        }
+
+        /// Quick 1.5-second live audio diagnostic for Settings: checks output, microphone (with live peak dB),
+        /// and per-app capture status for Albion, Discord, and TeamSpeak.
+        public static string ProbeLive(Config cfg, string outputId, string micId)
+        {
+            var sSys = new CaptureSource("system", SourceKind.SystemLoopback, null, outputId);
+            var sMic = new CaptureSource("mic", SourceKind.Microphone, null, micId);
+            var sGame = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
+            var sDis = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
+            var sTs = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
+            sSys.Start(); sMic.Start(); sGame.Start(); sDis.Start(); sTs.Start();
+            try
+            {
+                long start = PcmBuffer.NowFrame();
+                Thread.Sleep(1500);
+                Func<CaptureSource, string, string> describe = (src, label) =>
+                {
+                    string st = src.Status;
+                    if (!st.StartsWith("capturing")) return label + ": " + st;
+                    var pcm = new byte[48000 * 4]; // 1 s sample window
+                    double peak = 0;
+                    if (src.Buffer.Read(pcm, start + 14400))
+                    {
+                        for (int i = 0; i + 1 < pcm.Length; i += 2)
+                        {
+                            double v = Math.Abs((short)(pcm[i] | (pcm[i + 1] << 8))) / 32768.0;
+                            if (v > peak) peak = v;
+                        }
+                    }
+                    if (peak > 0.002)
+                    {
+                        int db = (int)Math.Round(20.0 * Math.Log10(peak));
+                        return label + ": capturing (signal " + db + " dB)";
+                    }
+                    return label + ": capturing (quiet right now)";
+                };
+                return string.Join("\n", new[]
+                {
+                    describe(sSys, "Output audio"),
+                    describe(sMic, "Microphone"),
+                    describe(sGame, "Albion"),
+                    describe(sDis, "Discord"),
+                    describe(sTs, "TeamSpeak")
+                });
+            }
+            finally { sSys.Stop(); sMic.Stop(); sGame.Stop(); sDis.Stop(); sTs.Stop(); }
         }
     }
 }

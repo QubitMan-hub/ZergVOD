@@ -19,10 +19,28 @@ namespace ZergVOD
     static class Ff
     {
         public static string Ffmpeg, Ffprobe;
+        public static bool TooOld;
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        static readonly Dictionary<string, bool> gfxCapCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        static bool HasGfxCapture(string ffmpegExe)
+        {
+            lock (gfxCapCache)
+            {
+                bool ok;
+                if (gfxCapCache.TryGetValue(ffmpegExe, out ok)) return ok;
+            }
+            string o;
+            int rc = Run(ffmpegExe, "-hide_banner -h filter=gfxcapture", out o, 8000);
+            bool has = rc == 0 && o.IndexOf("window_exe", StringComparison.OrdinalIgnoreCase) >= 0;
+            lock (gfxCapCache) gfxCapCache[ffmpegExe] = has;
+            if (!has) Log.Info("ffmpeg at " + ffmpegExe + " does not support gfxcapture (needs FFmpeg 8.1+)");
+            return has;
+        }
 
         public static bool Locate(Config cfg)
         {
+            TooOld = false;
             var cands = new List<string>();
             if (!string.IsNullOrEmpty(cfg.FfmpegPath))
             {
@@ -31,6 +49,8 @@ namespace ZergVOD
             }
             cands.Add(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe"));
             cands.Add(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg", "bin", "ffmpeg.exe"));
+            cands.Add(Path.Combine(Program.DataDir, "ffmpeg", "bin", "ffmpeg.exe"));
+            cands.Add(Path.Combine(Program.DataDir, "ffmpeg", "ffmpeg.exe"));
             foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
                 if (dir.Trim().Length > 0) { try { cands.Add(Path.Combine(dir.Trim(), "ffmpeg.exe")); } catch { } }
             string winget = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet");
@@ -43,17 +63,83 @@ namespace ZergVOD
                         foreach (var f in Directory.GetFiles(d, "ffmpeg.exe", SearchOption.AllDirectories)) cands.Add(f);
             }
             catch { }
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool foundOld = false;
             foreach (var c in cands)
             {
-                if (!File.Exists(c)) continue;
+                if (!File.Exists(c) || !seen.Add(c)) continue;
                 string probe = Path.Combine(Path.GetDirectoryName(c), "ffprobe.exe");
                 // winget "Links" are symlinks; resolve siblings through the real package folder if needed
                 if (!File.Exists(probe)) continue;
+                if (!HasGfxCapture(c)) { foundOld = true; continue; }
                 Ffmpeg = c; Ffprobe = probe;
                 return true;
             }
             Ffmpeg = Ffprobe = null;
+            TooOld = foundOld;
             return false;
+        }
+
+        /// Direct fallback when winget is missing or fails: downloads the official Gyan.FFmpeg essentials zip
+        /// into %LOCALAPPDATA%\ZergVOD\ffmpeg\bin and extracts only ffmpeg.exe + ffprobe.exe.
+        public static bool DownloadOfficial(Config cfg, Action<string> progress)
+        {
+            const string url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+            string root = Path.Combine(Program.DataDir, "ffmpeg");
+            string binDir = Path.Combine(root, "bin");
+            string zipPath = Path.Combine(root, "download.zip");
+            Directory.CreateDirectory(binDir);
+            try
+            {
+                if (progress != null) progress("Downloading FFmpeg...");
+                var req = Http.Request(cfg, url);
+                req.Timeout = 120000; req.ReadWriteTimeout = 120000;
+                using (var resp = req.GetResponse())
+                using (var rs = resp.GetResponseStream())
+                using (var fs = File.Create(zipPath))
+                {
+                    long total = resp.ContentLength, done = 0;
+                    var buf = new byte[65536];
+                    int lastPct = -1, n;
+                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        done += n;
+                        if (total > 0 && progress != null)
+                        {
+                            int pct = (int)(done * 100 / total);
+                            if (pct != lastPct) { lastPct = pct; progress("Downloading FFmpeg... " + pct + "%"); }
+                        }
+                    }
+                }
+                if (progress != null) progress("Extracting FFmpeg...");
+                int extracted = 0;
+                using (var fs = File.OpenRead(zipPath))
+                using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Read))
+                {
+                    foreach (var entry in zip.Entries)
+                    {
+                        string name = Path.GetFileName(entry.FullName);
+                        if (!string.Equals(name, "ffmpeg.exe", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(name, "ffprobe.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                        string dst = Path.Combine(binDir, name);
+                        string tmp = dst + ".tmp";
+                        using (var es = entry.Open())
+                        using (var os = File.Create(tmp)) es.CopyTo(os);
+                        if (File.Exists(dst)) File.Delete(dst);
+                        File.Move(tmp, dst);
+                        extracted++;
+                    }
+                }
+                Log.Info("ffmpeg direct install extracted " + extracted + " binaries into " + binDir);
+                return extracted >= 2 && Locate(cfg);
+            }
+            catch (Exception e)
+            {
+                Log.Info("ffmpeg direct download failed: " + e.Message);
+                return false;
+            }
+            finally { try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { } }
         }
 
         /// Runs a tool to completion, returns exit code; stdout/err collected.
@@ -235,7 +321,9 @@ namespace ZergVOD
             {
                 string chain = "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2" + (p.Chain.Length > 0 ? "," + p.Chain : "");
                 string o;
-                int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 3 " + p.Encoder + " -f null -", out o, 20000);
+                // -frames:v 1: WGC always emits the initial frame immediately even on a completely static desktop,
+                // preventing 20s false timeouts that would downgrade a zero-copy GPU encoder.
+                int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 1 " + p.Encoder + " -fps_mode:v vfr -f null -", out o, 20000);
                 Log.Info("encoder probe " + p.Name + ": " + (rc == 0 ? "ok" : "fail " + o.Trim().Replace(Environment.NewLine, " | ")));
                 if (rc == 0)
                 {
@@ -255,6 +343,72 @@ namespace ZergVOD
 
         /// The codec a pipeline produces: "h264", "hevc" or "av1".
         public static string CodecOf(Pipeline p) { return p == null ? "h264" : p.Name.Split('-')[0]; }
+
+        /// The encoder family of a pipeline: "nvenc", "qsv", "amf", "mf" or "x264".
+        public static string EncoderFamily(Pipeline p)
+        {
+            if (p == null || string.IsNullOrEmpty(p.Name)) return "x264";
+            var parts = p.Name.Split('-');
+            return parts.Length > 1 ? parts[1] : parts[0];
+        }
+
+        /// Human-friendly label for a pipeline name like "h264-qsv-zerocopy".
+        public static string FriendlyName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name == "?") return "?";
+            var parts = name.Split('-');
+            string cod = parts.Length > 1 ? parts[0].ToLowerInvariant() : "";
+            string enc = parts.Length > 1 ? parts[1].ToLowerInvariant() : parts[0].ToLowerInvariant();
+            string label = enc == "qsv" ? "Intel Quick Sync"
+                : enc == "nvenc" ? "NVIDIA NVENC"
+                : enc == "amf" ? "AMD AMF"
+                : enc == "mf" ? "Media Foundation"
+                : enc == "x264" ? "CPU (x264)"
+                : name;
+            string codLabel = cod == "hevc" ? "HEVC" : cod == "av1" ? "AV1" : cod == "h264" ? "H.264" : "";
+            return codLabel.Length > 0 && enc != "x264" ? label + " · " + codLabel : label;
+        }
+
+        /// Whether a zero-copy GPU pipeline can switch between live capture and a GPU-resident black frame
+        /// via streamselect@mask without downloading frames to the CPU. Probed once and cached in encoder.txt.
+        public static bool SupportsGpuScreenMask(Pipeline p)
+        {
+            if (p == null || !p.Name.EndsWith("-zerocopy")) return false;
+            string key = "screenmask/" + p.Name;
+            try
+            {
+                if (File.Exists(CachePath))
+                    foreach (var line in File.ReadAllLines(CachePath))
+                    {
+                        var kv = line.Split('|');
+                        if (kv.Length == 2 && kv[0] == key) return kv[1] == "1";
+                    }
+            }
+            catch { }
+            string map = p.Chain.Length > 0 ? "," + p.Chain : "";
+            string fc = "gfxcapture=monitor_idx=0:max_framerate=30:width=640:height=360:resize_mode=scale_aspect" + map + ",settb=1/10000[live];"
+                + "color=c=black:s=640x360:r=30,trim=end_frame=1,format=bgra,hwupload" + map + ",loop=loop=-1:size=1:start=0,setpts=N/30/TB,settb=1/10000[blk];"
+                + "[live][blk]streamselect@mask=inputs=2:map=1,sendcmd=c='0.05 streamselect@mask map 0; 0.15 streamselect@mask map 1'[v]";
+            string o;
+            int rc = Run(Ffmpeg, "-hide_banner -loglevel error -init_hw_device d3d11va=d3d -filter_hw_device d3d -filter_complex \"" + fc + "\" -map [v] -frames:v 8 " + p.Encoder + " -fps_mode:v vfr -f null -", out o, 20000);
+            bool ok = rc == 0;
+            Log.Info("screen mask probe " + p.Name + ": " + (ok ? "gpu zero-copy ok" : "fallback to cpu (" + o.Trim().Replace(Environment.NewLine, " | ") + ")"));
+            SaveGpuScreenMask(p, ok);
+            return ok;
+        }
+
+        public static void SaveGpuScreenMask(Pipeline p, bool ok)
+        {
+            if (p == null) return;
+            try
+            {
+                string key = "screenmask/" + p.Name;
+                var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
+                keep.Add(key + "|" + (ok ? "1" : "0"));
+                File.WriteAllLines(CachePath, keep);
+            }
+            catch { }
+        }
 
         public static string Escape(string s)
         {
@@ -332,7 +486,7 @@ namespace ZergVOD
 
         // capture health
         System.Drawing.Size armedSize;
-        int sizeChangedTicks, ticks, minimizedTicks;
+        int sizeChangedTicks, ticks, minimizedTicks, armGen;
         bool blackChecked;
         public bool RestartWanted { get; private set; }
         /// Set when a restart should carry on the session that was running (switching to screen capture).
@@ -341,32 +495,162 @@ namespace ZergVOD
         /// or Albion stops covering the screen.
         static bool toldScreen; // say it once per run, quietly
         public static bool ScreenMode = Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") == "1";
+        static string ScreenModePath { get { return Path.Combine(Program.DataDir, "screenmode.txt"); } }
+        static bool LoadRememberedScreenMode()
+        {
+            try { return File.Exists(ScreenModePath) && File.ReadAllText(ScreenModePath).Trim() == "1"; }
+            catch { return false; }
+        }
+        static void SaveRememberedScreenMode(bool on)
+        {
+            if (FakeBlack || StressRestart || Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") == "1") return;
+            try
+            {
+                if (on) File.WriteAllText(ScreenModePath, "1");
+                else if (File.Exists(ScreenModePath)) File.Delete(ScreenModePath);
+            }
+            catch { }
+        }
         Timer maskTimer;
         volatile bool masked;
+        bool gpuMask, gpuMaskBlocked; // gpuMask: zero-copy GPU streamselect@mask; gpuMaskBlocked: runtime fallback if driver rejects live capture
+        IntPtr lastFgHwnd;
+        bool lastFgGame;
         int notFullscreenTicks;
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFOEX mi);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE dm);
+        delegate bool EnumWinProc(IntPtr h, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumWinProc cb, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool QueryFullProcessImageName(IntPtr hProc, int flags, StringBuilder exeName, ref int size);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor, rcWork;
+            public uint dwFlags;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szDevice;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct DEVMODE
+        {
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+            public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+
+        /// Resolves a PID's exe filename using PROCESS_QUERY_LIMITED_INFORMATION (permitted under BattlEye/EAC
+        /// and across UIPI for elevated games), falling back to a Toolhelp snapshot with zero OpenProcess calls.
+        static string ProcessExeName(int pid)
+        {
+            if (pid <= 0) return null;
+            IntPtr h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new StringBuilder(260);
+                    int sz = sb.Capacity;
+                    if (QueryFullProcessImageName(h, 0, sb, ref sz) && sz > 0)
+                        return Path.GetFileName(sb.ToString());
+                }
+                finally { CloseHandle(h); }
+            }
+            return ProcessScan.GetExeName(pid);
+        }
+
+        /// True when Albion is currently the foreground window. Caches the last HWND so steady-state polls
+        /// do zero allocations and zero process lookups.
+        bool IsGameForeground()
+        {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) { lastFgHwnd = IntPtr.Zero; lastFgGame = false; return false; }
+            if (hwnd == lastFgHwnd) return lastFgGame;
+            int pid; GetWindowThreadProcessId(hwnd, out pid);
+            string exeName = ProcessExeName(pid);
+            bool front = ProcessScan.Matches(exeName, cfg.GameExe);
+            lastFgHwnd = hwnd;
+            lastFgGame = front;
+            return front;
+        }
+
+        /// Finds the real visible game window HWND (ignoring 0x0 Win11 UAC/IME/overlay helper windows such as
+        /// UAC_InputIndicatorOverlayWnd that cause gfxcapture window_exe to fail with 0x80070057).
+        /// Works identically for Albion on Steam, Native Client, and Epic Games.
+        IntPtr FindGameWindow(out System.Drawing.Size clientSize, out bool minimized)
+        {
+            clientSize = System.Drawing.Size.Empty;
+            minimized = false;
+            var pids = ProcessScan.FindMatchingPids(cfg.GameExe);
+            if (pids.Count == 0) return IntPtr.Zero;
+            IntPtr best = IntPtr.Zero;
+            long bestScore = -1;
+            System.Drawing.Size bestSz = System.Drawing.Size.Empty;
+            bool anyMinimized = false;
+            var cls = new StringBuilder(64);
+            EnumWindows((h, l) =>
+            {
+                if (!IsWindowVisible(h)) return true;
+                int pid; GetWindowThreadProcessId(h, out pid);
+                if (!pids.Contains(pid)) return true;
+                if (IsIconic(h)) { anyMinimized = true; return true; }
+                RECT r;
+                if (!GetClientRect(h, out r) || r.R < 64 || r.B < 64) return true;
+                cls.Length = 0; GetClassName(h, cls, cls.Capacity);
+                string c = cls.ToString();
+                // Prefer Albion's Unity render window (Steam / Native / Epic); otherwise pick the largest visible window.
+                long area = (long)r.R * r.B;
+                long score = c == "UnityWndClass" ? area + (1L << 40) : area;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = h;
+                    bestSz = new System.Drawing.Size(r.R, r.B);
+                }
+                return true;
+            }, IntPtr.Zero);
+            clientSize = bestSz;
+            minimized = best == IntPtr.Zero && anyMinimized;
+            return best;
+        }
 
         /// Screen mode only: cover the picture whenever Albion is not the window in front, so alt-tabbed
-        /// windows are masked after a focus change is detected.
+        /// windows are masked within ~50 ms of a focus change.
         void UpdateMask()
         {
             try
             {
                 var p = ff;
                 if (p == null || !ScreenMode) return;
-                int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
-                bool front = false;
-                if (pid > 0)
-                {
-                    try { using (var fp = Process.GetProcessById(pid)) front = string.Equals(fp.ProcessName, Path.GetFileNameWithoutExtension(cfg.GameExe), StringComparison.OrdinalIgnoreCase); }
-                    catch { }
-                }
-                bool want = !front;
+                bool want = !IsGameForeground();
+                if (want == masked) return;
                 lock (lk)
                 {
                     if (ff != p || p.HasExited || want == masked) return;
-                    p.StandardInput.Write("cdrawbox@mask -1 enable " + (want ? "1" : "0") + "\n");
+                    string cmd = gpuMask
+                        ? "cstreamselect@mask -1 map " + (want ? "1" : "0") + "\n"
+                        : "cdrawbox@mask -1 enable " + (want ? "1" : "0") + "\n";
+                    p.StandardInput.Write(cmd);
                     p.StandardInput.Flush();
                     masked = want;
                 }
@@ -375,31 +659,73 @@ namespace ZergVOD
         }
 
         const int MaxSide = 4096;
+        /// Computes even capture dimensions <= MaxSide preserving aspect ratio.
+        internal static System.Drawing.Size FitDimensions(System.Drawing.Size s)
+        {
+            if (s.IsEmpty || s.Width < 2 || s.Height < 2) return System.Drawing.Size.Empty;
+            int w = s.Width, h = s.Height;
+            if (w > MaxSide || h > MaxSide)
+            {
+                double k = Math.Min(MaxSide / (double)w, MaxSide / (double)h);
+                w = (int)(w * k);
+                h = (int)(h * k);
+            }
+            return new System.Drawing.Size(w & ~1, h & ~1);
+        }
+
         /// gfxcapture size options: native size rounded to even dimensions, or scaled to fit MaxSide.
         static string FitSize(System.Drawing.Size s)
         {
             if (s.IsEmpty || (s.Width <= MaxSide && s.Height <= MaxSide)) return ":width=-2:height=-2";
-            double k = Math.Min(MaxSide / (double)s.Width, MaxSide / (double)s.Height);
-            int w = (int)(s.Width * k) / 2 * 2, h = (int)(s.Height * k) / 2 * 2;
-            Log.Info("capture " + s.Width + "x" + s.Height + " is larger than " + MaxSide + ", recording at " + w + "x" + h);
-            return ":width=" + w + ":height=" + h;
+            var f = FitDimensions(s);
+            Log.Info("capture " + s.Width + "x" + s.Height + " is larger than " + MaxSide + ", recording at " + f.Width + "x" + f.Height);
+            return ":width=" + f.Width + ":height=" + f.Height;
+        }
+
+        static System.Drawing.Size PhysicalMonitorSize(string deviceName)
+        {
+            try
+            {
+                var dm = new DEVMODE { dmSize = (short)System.Runtime.InteropServices.Marshal.SizeOf(typeof(DEVMODE)) };
+                if (EnumDisplaySettings(deviceName, -1 /* ENUM_CURRENT_SETTINGS */, ref dm) && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0)
+                    return new System.Drawing.Size(dm.dmPelsWidth, dm.dmPelsHeight);
+            }
+            catch { }
+            return System.Drawing.Size.Empty;
         }
 
         System.Drawing.Size ScreenSizeOfGame()
         {
             try
             {
-                foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(cfg.GameExe)))
-                    if (p.MainWindowHandle != IntPtr.Zero) return System.Windows.Forms.Screen.FromHandle(p.MainWindowHandle).Bounds.Size;
+                System.Drawing.Size sz; bool min;
+                IntPtr h = FindGameWindow(out sz, out min);
+                if (h != IntPtr.Zero)
+                {
+                    IntPtr mon = MonitorFromWindow(h, 2 /* MONITOR_DEFAULTTONEAREST */);
+                    if (mon != IntPtr.Zero)
+                    {
+                        var mi = new MONITORINFOEX { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(MONITORINFOEX)) };
+                        if (GetMonitorInfo(mon, ref mi))
+                        {
+                            var phys = PhysicalMonitorSize(mi.szDevice);
+                            if (!phys.IsEmpty) return phys;
+                        }
+                    }
+                    return System.Windows.Forms.Screen.FromHandle(h).Bounds.Size;
+                }
             }
             catch { }
-            return System.Drawing.Size.Empty;
+            var primary = PhysicalMonitorSize(null);
+            return !primary.IsEmpty ? primary : System.Windows.Forms.Screen.PrimaryScreen.Bounds.Size;
         }
 
         /// True when the game window fills its whole monitor (fullscreen of either kind).
         bool GameFillsScreen(System.Drawing.Size client)
         {
             if (client.IsEmpty) return true; // minimized: no evidence either way
+            var mon = ScreenSizeOfGame();
+            if (!mon.IsEmpty && mon.Width == client.Width && mon.Height == client.Height) return true;
             foreach (var sc in System.Windows.Forms.Screen.AllScreens)
                 if (sc.Bounds.Width == client.Width && sc.Bounds.Height == client.Height) return true;
             return false;
@@ -437,7 +763,7 @@ namespace ZergVOD
 
         internal static string VideoClock(DateTime origin)
         {
-            string epoch = Ff.F((origin - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+            string epoch = (origin - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture);
             return ",select='gte(t,1)',setpts='if(eq(N,0),(time(0)-" + epoch + ")/TB,PREV_OUTPTS+PTS-PREV_INPTS)'";
         }
         public bool Arm()
@@ -445,7 +771,11 @@ namespace ZergVOD
             lock (lk)
             {
                 if (ff != null) return true;
-                if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) { LastError = "FFmpeg not found"; return false; }
+                if (Ff.Ffmpeg == null && !Ff.Locate(cfg))
+                {
+                    LastError = Ff.TooOld ? "Your FFmpeg is too old (needs FFmpeg 8.1+ with gfxcapture). Click Install FFmpeg in Settings." : "FFmpeg not found";
+                    return false;
+                }
                 if (pipeline == null) pipeline = Ff.PickEncoder(cfg, false);
                 if (pipeline == null) { LastError = "No working video encoder"; return false; }
                 Fps = EffectiveFps(cfg, pipeline);
@@ -457,29 +787,77 @@ namespace ZergVOD
                 int seg = Math.Max(2, cfg.SegmentSeconds);
                 wrap = (int)Math.Ceiling(cfg.RingSeconds / (double)seg) + 3;
 
+                // Resolve the real visible game window HWND directly so gfxcapture never accidentally grabs a
+                // 0x0 Win11 UAC/IME/overlay helper window (e.g. UAC_InputIndicatorOverlayWnd) or BattlEye launcher.
+                System.Drawing.Size winSz; bool winMin;
+                IntPtr gameHwnd = FindGameWindow(out winSz, out winMin);
+                // If exclusive fullscreen was previously detected on this PC and Albion currently fills the screen,
+                // start directly in GPU zero-copy screen mode from second 0 (no 40 s black-frame wait).
+                if (!ScreenMode && cfg.ScreenFallback && !FakeBlack && !StressRestart
+                    && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1"
+                    && LoadRememberedScreenMode() && !winSz.IsEmpty && GameFillsScreen(winSz))
+                {
+                    ScreenMode = true;
+                    Log.Info("remembered exclusive fullscreen on this PC: starting directly in screen mode");
+                }
                 string exe = string.IsNullOrEmpty(cfg.CaptureWindowExe)
-                    ? "(?i)" + cfg.GameExe : cfg.CaptureWindowExe; // regex; '.' matching any char is harmless here
+                    ? "(?i)^(" + string.Join("|", cfg.GameExe.Split(';').Select(x => System.Text.RegularExpressions.Regex.Escape(x.Trim()).Replace("\\*", ".*").Replace("\\?", ".")).Where(x => x.Length > 0).ToArray()) + ")$"
+                    : cfg.CaptureWindowExe;
+                string winTarget = gameHwnd != IntPtr.Zero
+                    ? "hwnd=" + ((ulong)gameHwnd.ToInt64()).ToString(CultureInfo.InvariantCulture)
+                    : "window_exe=" + exe;
+                string monTarget = "window_exe=" + exe + ":monitor_idx=window";
+                if (gameHwnd != IntPtr.Zero)
+                {
+                    IntPtr hmon = MonitorFromWindow(gameHwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+                    if (hmon != IntPtr.Zero) monTarget = "hmonitor=" + ((ulong)hmon.ToInt64()).ToString(CultureInfo.InvariantCulture);
+                }
                 // scale_aspect: if the window is resized mid-recording the stream keeps its size (letterboxed) instead of breaking
                 // very wide or very large screens: hardware H.264 stops at 4096 pixels, so record those scaled to fit
                 // (5120x1440 becomes 4096x1152) instead of failing; everything up to 4K is recorded at full size
-                string fit = FitSize(ScreenMode ? ScreenSizeOfGame() : GameWindowSize());
+                string preArgs = "";
                 string video;
+                lastFgHwnd = IntPtr.Zero;
+                bool initMasked = ScreenMode && !IsGameForeground();
+                gpuMask = false;
                 if (ScreenMode)
                 {
                     // exclusive fullscreen hands window capture a black picture: record the monitor Albion is on instead,
-                    // with a black cover (drawbox@mask) ZergVOD switches on whenever Albion is not in front
-                    video = "gfxcapture=window_exe=" + exe + ":monitor_idx=window:max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
-                        + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=1,format=" + (pipeline.Name.Contains("x264") ? "yuv420p" : "nv12");
+                    // switching to a black frame whenever Albion is not in front.
+                    // On zero-copy GPU pipelines, streamselect@mask swaps between live D3D11/QSV frames and a single
+                    // GPU-resident black texture — zero CPU pixel downloads (~4% CPU instead of ~22%).
+                    var monSz = FitDimensions(ScreenSizeOfGame());
+                    if (!monSz.IsEmpty && !gpuMaskBlocked && Ff.SupportsGpuScreenMask(pipeline))
+                    {
+                        gpuMask = true;
+                        preArgs = " -init_hw_device d3d11va=d3d -filter_hw_device d3d";
+                        string map = pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "";
+                        string live = "gfxcapture=" + monTarget + ":max_framerate=" + Fps
+                            + ":width=" + monSz.Width + ":height=" + monSz.Height + ":resize_mode=scale_aspect" + map + ",settb=1/10000[live]";
+                        string blk = "color=c=black:s=" + monSz.Width + "x" + monSz.Height + ":r=" + Fps
+                            + ",trim=end_frame=1,format=bgra,hwupload" + map + ",loop=loop=-1:size=1:start=0,setpts=N/" + Fps + "/TB,settb=1/10000[blk]";
+                        video = live + ";" + blk + ";[live][blk]streamselect@mask=inputs=2:map=" + (initMasked ? "1" : "0");
+                    }
+                    else
+                    {
+                        string fit = FitSize(monSz);
+                        string cpuFmt = pipeline.Name.Contains("x264") ? "yuv420p" : pipeline.Name.Contains("nvenc") ? "bgra" : "nv12";
+                        video = "gfxcapture=" + monTarget + ":max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
+                            + ",hwdownload,format=bgra,drawbox@mask=c=black:t=fill:enable=" + (initMasked ? "1" : "0") + (cpuFmt == "bgra" ? "" : ",format=" + cpuFmt);
+                    }
                 }
                 else
-                    video = "gfxcapture=window_exe=" + exe + ":max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
+                {
+                    string fit = FitSize(winSz);
+                    video = "gfxcapture=" + winTarget + ":max_framerate=" + Fps + fit + ":resize_mode=scale_aspect"
                         + (pipeline.Chain.Length > 0 ? "," + pipeline.Chain : "");
+                }
 
                 audio = new AudioEngine(cfg, Fps);
                 DateTime audioOrigin = audio.Start();
                 video += VideoClock(audioOrigin) + "[v]";
                 var a = new StringBuilder();
-                a.Append("-hide_banner -nostats -loglevel warning -filter_complex \"" + video + "\"");
+                a.Append("-hide_banner -nostats -loglevel warning" + preArgs + " -filter_complex \"" + video + "\"");
                 // These pipes carry known raw PCM. Probing them sequentially delays video startup
                 // while already-connected audio tracks accumulate samples from before the first frame.
                 foreach (var p in audio.Pipes) a.Append(" -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
@@ -514,10 +892,11 @@ namespace ZergVOD
                 lock (Markers) Markers.Clear();
                 nextEntry = 0;
                 segmentIndex.Clear(); indexOffset = 0;
+                armGen++;
                 armedSize = GameWindowSize();
                 sizeChangedTicks = 0; ticks = 0; blackChecked = ScreenMode; blackStage = 0; RestartWanted = false; notFullscreenTicks = 0; // in screen mode the cover is black on purpose
-                masked = true;
-                if (ScreenMode) { if (maskTimer == null) maskTimer = new Timer(_ => UpdateMask(), null, 0, 200); }
+                masked = initMasked;
+                if (ScreenMode) { if (maskTimer == null) maskTimer = new Timer(_ => UpdateMask(), null, 50, 50); }
                 return true;
             }
         }
@@ -531,23 +910,12 @@ namespace ZergVOD
 
         System.Drawing.Size GameWindowSize() { bool i; return GameWindow(out i); }
 
-        /// One process lookup per tick: the game window's client size (empty if minimized) and whether it is minimized.
+        /// One window lookup per tick: the game window's client size (empty if minimized) and whether it is minimized.
         System.Drawing.Size GameWindow(out bool minimized)
         {
-            minimized = false;
-            try
-            {
-                foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(cfg.GameExe)))
-                {
-                    var h = p.MainWindowHandle;
-                    if (h == IntPtr.Zero) continue;
-                    if (IsIconic(h)) { minimized = true; continue; }
-                    RECT r;
-                    if (GetClientRect(h, out r) && r.R > 0 && r.B > 0) return new System.Drawing.Size(r.R, r.B);
-                }
-            }
-            catch { }
-            return System.Drawing.Size.Empty;
+            System.Drawing.Size sz;
+            FindGameWindow(out sz, out minimized);
+            return sz;
         }
 
         /// Exclusive fullscreen can give black frames: look at one finished segment and say so plainly.
@@ -555,30 +923,38 @@ namespace ZergVOD
         int blackStage;
         void CheckBlack(string seg, bool final)
         {
+            int myGen = armGen;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string o;
                 Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -", out o, 30000);
                 var m = System.Text.RegularExpressions.Regex.Matches(o, @"black_duration:([\d\.]+)");
                 double black = 0; foreach (System.Text.RegularExpressions.Match x in m) black += double.Parse(x.Groups[1].Value, CultureInfo.InvariantCulture);
-                if (FakeBlack && !ScreenMode) black = 10;
-                if (black >= 9 && !final) { blackStage = 2; return; }
-                if (black < 9) { blackChecked = true; return; }
+                bool fullscreen = GameFillsScreen(GameWindowSize());
+                string notifyMsg = null; bool notifyErr = false;
+                lock (lk)
                 {
+                    if (armGen != myGen || ff == null) return;
+                    if (FakeBlack && !ScreenMode) black = 10;
+                    if (black >= 9 && !final) { blackStage = 2; return; }
+                    if (black < 9) { blackChecked = true; return; }
                     Log.Info("capture looks black (" + black + " s of " + seg + ")" + (ScreenMode ? " in screen mode" : cfg.ScreenFallback ? ", switching to screen capture" : ", screen recording is off"));
                     if (ScreenMode)
-                        Notify("Albion's picture is still coming through black. In Albion set Display Mode to Windowed Fullscreen.", true);
-                    else if (!GameFillsScreen(GameWindowSize()))
+                    { notifyMsg = "Albion's picture is still coming through black. In Albion set Display Mode to Windowed Fullscreen."; notifyErr = true; }
+                    else if (!fullscreen)
                         Log.Info("black, but Albion is not fullscreen (loading or covered?): leaving capture as it is");
                     else if (cfg.ScreenFallback)
                     {
                         ScreenMode = true;
+                        SaveRememberedScreenMode(true);
                         ResumeSession = InSession;
                         RestartWanted = true;
-                        if (!toldScreen) { toldScreen = true; Notify("Albion is in exclusive fullscreen, so ZergVOD is recording the screen. Other windows are blacked out when you alt-tab.", false); }
+                        if (!toldScreen) { toldScreen = true; notifyMsg = "Albion is in exclusive fullscreen, so ZergVOD is recording the screen. Other windows are blacked out when you alt-tab."; }
                     }
-                    else if (!toldScreen) { toldScreen = true; Notify("Albion's picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen.", true); }
+                    else if (!toldScreen)
+                    { toldScreen = true; notifyMsg = "Albion's picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen."; notifyErr = true; }
                 }
+                if (notifyMsg != null) Notify(notifyMsg, notifyErr);
             });
         }
 
@@ -611,11 +987,11 @@ namespace ZergVOD
                 if (sizeChangedTicks >= 3 && !InSession) { Log.Info("window resized to " + sz + ", restarting capture"); RestartWanted = true; }
                 if (StressRestart) RestartWanted = true;
                 // screen recording switched off in Settings: back to the window (never mid-session)
-                if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1" && !InSession) { ScreenMode = false; RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
+                if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1" && !InSession) { ScreenMode = false; SaveRememberedScreenMode(false); RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
                 if (ScreenMode && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1")
                 {
                     if (!GameFillsScreen(sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
-                    if (notFullscreenTicks >= 3 && !InSession) { Log.Info("game is windowed again, back to window capture"); ScreenMode = false; RestartWanted = true; }
+                    if (notFullscreenTicks >= 3 && !InSession) { Log.Info("game is windowed again, back to window capture"); ScreenMode = false; SaveRememberedScreenMode(false); RestartWanted = true; }
                 }
                 // disk guard: never fill the drive
                 if (InSession && ticks % 5 == 0)
@@ -631,6 +1007,16 @@ namespace ZergVOD
                 if (!ff.HasExited) return true;
                 LastError = "ffmpeg exited (" + ff.ExitCode + "): " + Tail();
                 Log.Info(LastError);
+                // Safety net: if GPU zero-copy screen mask exited right after startup (e.g. unusual multi-GPU adapter),
+                // permanently fall back to CPU mask for this encoder and trigger an immediate clean re-arm.
+                if (ScreenMode && gpuMask && !gpuMaskBlocked && ticks <= 3 && ff.ExitCode != 0)
+                {
+                    gpuMaskBlocked = true;
+                    Ff.SaveGpuScreenMask(pipeline, false);
+                    Log.Info("gpu screen mask exited early: falling back to cpu mask for " + pipeline.Name);
+                    ResumeSession = InSession;
+                    RestartWanted = true;
+                }
                 Cleanup();
                 return false;
             }
@@ -638,6 +1024,7 @@ namespace ZergVOD
 
         void Cleanup()
         {
+            armGen++;
             if (InSession) { if (CopyNewParts(ReadList())) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
             if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
@@ -785,7 +1172,7 @@ namespace ZergVOD
                 staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
                 string o;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + Tag + Ff.TrackTitles() + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
+                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + Tag + Ff.TrackTitles() + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
                 outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
@@ -946,7 +1333,7 @@ namespace ZergVOD
                 bool partialTail = parts[parts.Count - 1].Partial;
                 string durationLimit = partialTail ? " -t " + Ff.F(total) : "";
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -nostats -progress pipe:1 -y -f mpegts -i pipe:0 -i \"" + meta
-                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc" + tag + Ff.TrackTitles() + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
+                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles() + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
                 int deleted = 0;

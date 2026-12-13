@@ -217,7 +217,20 @@ namespace ZergVOD
                 Ff.WriteChapters(meta, chapters, dur);
                 string o;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -i \"" + meta + "\" -map 0:v -map 0:a -map_metadata 0 -map_chapters 1 -c copy -movflags +faststart \"" + tmp + "\"", out o, 30 * 60000);
-                if (rc == 0) { File.Delete(video); File.Move(tmp, video); } else Log.Info("chapter remux failed: " + o);
+                if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                {
+                    string bak = video + ".bak";
+                    try
+                    {
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(video, bak);
+                        try { File.Move(tmp, video); }
+                        catch { File.Move(bak, video); throw; }
+                        try { File.Delete(bak); } catch { }
+                    }
+                    catch (Exception ex) { Log.Info("chapter replace failed: " + ex.Message); }
+                }
+                else Log.Info("chapter remux failed: " + o);
                 try { File.Delete(meta); if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
 

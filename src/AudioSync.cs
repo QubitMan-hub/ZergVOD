@@ -40,7 +40,7 @@ namespace ZergVOD
             {
                 try
                 {
-                    string device = CaptureSource.DefaultId(0);
+                    string device = CaptureSource.ResolvedDeviceId(0, cfg.OutputDeviceId);
                     if (string.IsNullOrEmpty(device)) return;
                     string profile = device + "|" + fps;
                     if (profile == lastDevice) { systemMs = lastSystem; gameMs = lastGame; return; }
@@ -63,7 +63,7 @@ namespace ZergVOD
         public static string Calibrate(Config cfg)
         {
             if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return "FFmpeg is needed first.";
-            string device = CaptureSource.DefaultId(0);
+            string device = CaptureSource.ResolvedDeviceId(0, cfg.OutputDeviceId);
             if (string.IsNullOrEmpty(device)) return "No sound output device found.";
             int fps = cfg.Fps > 0 ? cfg.Fps : 60;
             int mix = 0, game = 0; bool measured = false;
@@ -82,7 +82,7 @@ namespace ZergVOD
         static bool Measure(string device, int fps, out int mixMs, out int gameMs)
         {
             mixMs = gameMs = 0;
-            var mix = new CaptureSource("sync output", SourceKind.SystemLoopback, null);
+            var mix = new CaptureSource("sync output", SourceKind.SystemLoopback, null, device);
             int pid;
             using (var self = Process.GetCurrentProcess()) pid = self.Id;
             var app = new CaptureSource("sync process", SourceKind.Process, () => pid);
@@ -116,9 +116,9 @@ namespace ZergVOD
                         using (var marker = new SyncMarker())
                         {
                             marker.Show();
-                            DateTime origin = DateTime.UtcNow;
+                            DateTime origin = ProcessScan.PreciseUtcNow();
                             long originFrame = PcmBuffer.NowFrame();
-                            string filter = "gfxcapture=window_title=" + marker.Text + ":max_framerate=" + fps
+                            string filter = "gfxcapture=hwnd=" + ((ulong)marker.Handle.ToInt64()).ToString(CultureInfo.InvariantCulture) + ":max_framerate=" + fps
                                 + Recorder.VideoClock(origin) + ",hwdownload,format=bgra,format=gray,signalstats,"
 
                                 + "metadata=print:key=lavfi.signalstats.YAVG:file=-:direct=1";
@@ -161,7 +161,7 @@ namespace ZergVOD
                             int videoDelay = (int)Math.Round(1000 * videoTime - (soundFrame - originFrame) / 48.0);
                             mixMs = mixDelay - videoDelay;
                             gameMs = appDelay - videoDelay;
-                            return Math.Abs(mixMs) <= MaxMs && Math.Abs(gameMs) <= MaxMs && device == CaptureSource.DefaultId(0);
+                            return Math.Abs(mixMs) <= MaxMs && Math.Abs(gameMs) <= MaxMs && device == CaptureSource.ResolvedDeviceId(0, device);
                         }
                     }
                     finally { mix.Stop(); app.Stop(); }

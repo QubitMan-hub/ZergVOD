@@ -10,13 +10,16 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
-[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyProduct("ZergVOD")]
+[assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
+[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.7.0";
+        public const string Version = "1.8.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -422,15 +425,7 @@ namespace ZergVOD
             using (var b = DrawMark(size, Gold, Gold, false, true)) b.Save(path, System.Drawing.Imaging.ImageFormat.Png);
         }
 
-        static string Friendly(string enc)
-        {
-            if (enc.StartsWith("qsv")) return "Intel Quick Sync";
-            if (enc.StartsWith("nvenc")) return "NVIDIA NVENC";
-            if (enc.StartsWith("amf")) return "AMD AMF";
-            if (enc == "mf") return "Media Foundation";
-            if (enc == "x264") return "x264 on CPU";
-            return enc;
-        }
+        static string Friendly(string enc) { return Ff.FriendlyName(enc); }
 
         string StatusText()
         {

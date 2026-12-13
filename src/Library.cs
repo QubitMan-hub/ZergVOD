@@ -210,7 +210,9 @@ namespace ZergVOD
 
         static string Sidecar(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".session.json"); }
 
-        Dictionary<string, object> Meta(FileInfo f)
+        Dictionary<string, object> Meta(FileInfo f) { return Meta(f, true); }
+
+        Dictionary<string, object> Meta(FileInfo f, bool save)
         {
             Dictionary<string, object> m;
             string stamp = f.Length + "|" + f.LastWriteTimeUtc.Ticks;
@@ -218,7 +220,8 @@ namespace ZergVOD
             string o;
             if (Ff.Ffprobe == null) Ff.Locate(cfg);
             Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
-            var j = Json.Parse(o);
+            object j = null;
+            try { j = Json.Parse(o); } catch { }
             var chapters = new List<object>();
             var ch = Json.Get(j, "chapters") as System.Collections.IEnumerable;
             if (ch != null) foreach (var c in ch) chapters.Add(new Dictionary<string, object> { { "t", Json.Num(c, "start_time") }, { "title", Json.Str(c, "tags", "title") } });
@@ -226,8 +229,19 @@ namespace ZergVOD
             var st = Json.Get(j, "streams") as System.Collections.IEnumerable;
             if (st != null) foreach (var x in st) if (Json.Str(x, "codec_type") == "audio") audio++;
             m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Json.Num(j, "format", "duration") }, { "chapters", chapters }, { "audio", audio } };
-            lock (meta) { meta[f.FullName] = m; try { File.WriteAllText(MetaPath, Js.Serialize(meta)); } catch { } }
+            lock (meta) { meta[f.FullName] = m; if (save) SaveMetaLocked(); }
             return m;
+        }
+
+        void SaveMetaLocked()
+        {
+            try { File.WriteAllText(MetaPath, Js.Serialize(meta)); } catch { }
+        }
+
+        static object TryReadJson(string path)
+        {
+            if (!File.Exists(path)) return null;
+            try { return Json.Parse(File.ReadAllText(path)); } catch { return null; }
         }
 
         object Review(string video)
@@ -275,8 +289,8 @@ namespace ZergVOD
                     string cl;
                     if (method == "POST" && hdr.TryGetValue("Content-Length", out cl))
                     {
-                        int len = int.Parse(cl);
-                        if (len > 32 << 20) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("too large"), null, method); return; }
+                        int len;
+                        if (!int.TryParse(cl, out len) || len < 0 || len > (32 << 20)) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("invalid length"), null, method); return; }
                         body = new byte[len];
                         for (int got = 0; got < len; ) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
                     }
@@ -323,9 +337,15 @@ namespace ZergVOD
                 if (partial)
                 {
                     var r = range.Substring(6).Split(',')[0].Split('-');
-                    if (r[0].Length > 0) { start = long.Parse(r[0]); if (r.Length > 1 && r[1].Length > 0) end = Math.Min(long.Parse(r[1]), len - 1); }
-                    else if (r.Length > 1 && r[1].Length > 0) start = Math.Max(0, len - long.Parse(r[1]));
-                    if (start >= len) { Send(s, 416, "text/plain", new byte[0], "Content-Range: bytes */" + len + "\r\n", method); return; }
+                    long v0, v1;
+                    if (r[0].Length > 0 && long.TryParse(r[0], out v0) && v0 >= 0)
+                    {
+                        start = v0;
+                        if (r.Length > 1 && r[1].Length > 0 && long.TryParse(r[1], out v1) && v1 >= start) end = Math.Min(v1, len - 1);
+                    }
+                    else if (r.Length > 1 && r[1].Length > 0 && long.TryParse(r[1], out v1) && v1 > 0) start = Math.Max(0, len - v1);
+                    else partial = false;
+                    if (partial && start >= len) { Send(s, 416, "text/plain", new byte[0], "Content-Range: bytes */" + len + "\r\n", method); return; }
                 }
                 long count = end - start + 1;
                 string h = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\nContent-Type: " + type + "\r\nContent-Length: " + count
@@ -374,9 +394,11 @@ namespace ZergVOD
                     return;
                 case "/api/list":
                     var list = new List<object>();
+                    int metaBefore;
+                    lock (meta) metaBefore = meta.Count;
                     foreach (var f in Videos().OrderByDescending(v => Recorded(v)))
                     {
-                        var m = Meta(f);
+                        var m = Meta(f, false);
                         var rv = Review(f.FullName);
                         bool session = f.Directory.Name == "Sessions";
                         list.Add(new Dictionary<string, object>
@@ -387,6 +409,7 @@ namespace ZergVOD
                             { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }, { "star", Storage.IsStarred(f.FullName) }
                         });
                     }
+                    lock (meta) if (meta.Count != metaBefore) SaveMetaLocked();
                     SendJson(s, list);
                     return;
                 case "/api/item":
@@ -398,9 +421,9 @@ namespace ZergVOD
                         { "id", id }, { "chapters", Meta(fi)["chapters"] }, { "tracks", AudioEngine.TrackNames.Take(Convert.ToInt32(Meta(fi)["audio"])).ToArray() },
                         { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
                         { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
-                        { "drawings", File.Exists(DrawFile(file)) ? Json.Parse(File.ReadAllText(DrawFile(file))) : null },
-                        { "talk", cfg.FeatComms && File.Exists(Sidecar(file)) ? Json.Get(Json.Parse(File.ReadAllText(Sidecar(file))), "talk") : null },
-                        { "battles", cfg.FeatBattles && File.Exists(BattlesFile(file)) ? Json.Parse(File.ReadAllText(BattlesFile(file))) : null },
+                        { "drawings", TryReadJson(DrawFile(file)) },
+                        { "talk", cfg.FeatComms ? Json.Get(TryReadJson(Sidecar(file)), "talk") : null },
+                        { "battles", cfg.FeatBattles ? TryReadJson(BattlesFile(file)) : null },
                         { "star", Storage.IsStarred(file) }
                     });
                     return;
