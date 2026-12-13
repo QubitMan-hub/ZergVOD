@@ -29,7 +29,7 @@ namespace ZergVOD
         DateTime lastPing = DateTime.MinValue;
         readonly object startLock = new object();
         readonly object storageLock = new object();
-        readonly Semaphore thumbGate = new Semaphore(2, 2); // at most 2 ffmpeg thumbnailers at once
+        readonly Semaphore thumbGate = new Semaphore(4, 4); // up to 4 ffmpeg thumbnailers at once for snappy grid loads
         readonly Dictionary<string, Dictionary<string, object>> meta = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, Dictionary<string, string>> notes = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         static string ToJson(object o) { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(o); }
@@ -424,6 +424,7 @@ namespace ZergVOD
         {
             try
             {
+                c.NoDelay = true; // disable Nagle's algorithm on loopback: eliminates 40-200 ms stalls on small API/seek responses
                 using (c)
                 using (var ns = c.GetStream())
                 {
@@ -513,7 +514,7 @@ namespace ZergVOD
         void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method, string cacheControl)
         {
             if (path == null || !File.Exists(path)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
-            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16))
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 18, FileOptions.SequentialScan))
             {
                 long len = f.Length, start = 0, end = len - 1;
                 string range; bool partial = hdr.TryGetValue("Range", out range) && range.StartsWith("bytes=");
@@ -538,7 +539,7 @@ namespace ZergVOD
                 s.Write(hb, 0, hb.Length);
                 if (method == "HEAD") return;
                 f.Position = start;
-                var buf = new byte[1 << 16];
+                var buf = new byte[1 << 18];
                 while (count > 0)
                 {
                     int n = f.Read(buf, 0, (int)Math.Min(buf.Length, count));
@@ -671,6 +672,12 @@ namespace ZergVOD
                         : AudioEngine.TrackNames.Take(Convert.ToInt32(mi["audio"])).ToArray();
                     string itemTitle, itemNote;
                     GetUserNote(file, out itemTitle, out itemNote);
+                    // Silently pre-extract isolated .m4a tracks in a single pass on open so clicking Albion/Discord/Mic/Mixer is 0 ms.
+                    if (tracksArr.Length > 1)
+                    {
+                        string preFile = file;
+                        ThreadPool.QueueUserWorkItem(_ => { try { AudioTrack(preFile, 1); } catch { } });
+                    }
                     SendJson(s, new Dictionary<string, object>
                     {
                         { "id", id }, { "title", itemTitle }, { "note", itemNote },

@@ -265,13 +265,21 @@ const Ctx = (() => {
       `<button role="menuitem" id="ctxShow">Show in folder</button><hr>` +
       `<button role="menuitem" id="ctxDel" class="danger${armDel ? ' arm' : ''}">${armDel ? 'Confirm delete (Recycle Bin)?' : 'Delete'}</button>`;
     $('#ctxFav').onclick = async () => {
-      const target = id, next = !it.star;
+      const target = id, prev = !!it.star, next = !prev;
       close();
-      await api('/api/star?id=' + target + '&on=' + (next ? 1 : 0), {method: 'POST'});
+      // Optimistic 0 ms UI update
       it.star = next;
       if (cur && cur.id === target) { cur.star = next; actions(); }
       renderList();
       toast(next ? 'Added to favourites (never auto-deleted).' : 'Removed from favourites.');
+      try {
+        await api('/api/star?id=' + target + '&on=' + (next ? 1 : 0), {method: 'POST'});
+      } catch (e) {
+        it.star = prev;
+        if (cur && cur.id === target) { cur.star = prev; actions(); }
+        renderList();
+        toast('Could not update favourite.');
+      }
     };
     $('#ctxShow').onclick = () => { const target = id; close(); api('/api/reveal?id=' + target, {method: 'POST'}); };
     $('#ctxDel').onclick = async e => {
@@ -280,13 +288,19 @@ const Ctx = (() => {
       const target = id;
       close();
       const wasCur = cur && cur.id === target;
-      if (wasCur) unloadMedia();
+      if (wasCur) { unloadMedia(); $('#main').innerHTML = ''; cur = null; }
+      // Optimistically remove row immediately for zero perceived lag
+      const prevItems = items.slice();
+      items = items.filter(x => x.id !== target);
+      renderList();
       try {
         await api('/api/delete?id=' + target, {method: 'POST'});
-        if (wasCur) { $('#main').innerHTML = ''; cur = null; }
-        await refresh(true);
+        if (!items.length) emptyState();
+        else if (wasCur) select(items[0].id);
         toast('Moved to Recycle Bin.');
       } catch (err) {
+        items = prevItems;
+        renderList();
         toast('Couldn\'t delete (file may still be in use).');
         if (wasCur) select(target);
       }
@@ -331,19 +345,16 @@ async function select(id, keepTime) {
   const gen = ++selectGen;
   history.replaceState(null, '', location.search + '#' + id);
   document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', b.dataset.id === id));
-  const it = await api('/api/item?id=' + id).catch(() => null);
-  if (!it || gen !== selectGen) return;
   const same = cur && cur.id === id;
   if (!same) {
-    // Save any active drawings onto the PREVIOUS video before replacing cur!
+    // Save any active drawings onto the PREVIOUS video before switching!
     if (Ink.on) Ink.exit();
     Shr.reset();
     Mixer.stop();
-  }
-  cur = {...meta, ...it}; curJob = it.job;
-  if (!same) {
+    // Mount <video> IMMEDIATELY (0 ms) so Edge starts loading frame 0 in parallel with /api/item!
+    cur = {...meta, chapters: [], tracks: [], drawings: null};
     const dispTitle = cur.title || `${meta.kind === 'session' ? 'Session' : 'Clip'} \u00b7 ${when(meta.name, meta.when)}`;
-    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><audio id="aud" preload="auto"></audio><canvas id="ink"></canvas></div>
+    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="auto" src="${url('/media', {id})}"></video><audio id="aud" preload="auto"></audio><canvas id="ink"></canvas></div>
       <div class="tline" id="tline" title="Click or drag to scrub; colored ticks jump to fights, callouts, and markers"></div><div class="tline-leg" id="tleg"></div>
       <div class="titlebar"><div style="min-width:0;flex:1"><div class="title-row"><h2 id="vtitle" title="Click to rename" style="cursor:pointer">${esc(dispTitle)}</h2><button class="linkbtn" id="renameBtn" title="Rename recording">&#9998;</button></div>
       <p class="meta">${mins(meta.dur)} &middot; ${size(meta.size)} &middot; ${esc(meta.name)}.mp4</p>
@@ -351,7 +362,6 @@ async function select(id, keepTime) {
       <div class="actions" id="acts"></div></div><div class="tracks" id="tracks"></div><div class="mixbar" id="mixbar" hidden></div><div class="drawbar" id="drawbar" hidden></div><div class="drawbar" id="sharebar" hidden></div>
       <div id="callouts" class="callouts"></div><div id="analysis"></div></div>`;
     bindMetaEdit();
-    tracks();
     Timeline.attach();
     Ink.attach();
     if (openPanel) { const p = openPanel; openPanel = null; $('#v').addEventListener('loadeddata', () => p === 'share' ? Shr.open() : p === 'draw' ? Ink.toggle() : 0, {once: true}); }
@@ -359,8 +369,13 @@ async function select(id, keepTime) {
     $('#v').addEventListener('error', () => { const m = document.querySelector('.titlebar .meta'); if (m && !offline && !m.querySelector('.bad')) m.insertAdjacentHTML('beforeend', ' <span class="bad" style="color:var(--death)">&middot; Can&rsquo;t play here. If it was recorded as HEVC, install HEVC Video Extensions from the Microsoft Store, or use Show in folder.</span>'); });
     actions();
   }
+  const it = await api('/api/item?id=' + id).catch(() => null);
+  if (!it || gen !== selectGen) return;
+  cur = {...meta, ...it}; curJob = it.job;
+  if (!same) tracks();
   analysis();
   Timeline.render();
+  if (Ink.redraw) Ink.redraw();
 }
 
 function bindMetaEdit() {
@@ -421,7 +436,7 @@ function actions(confirming) {
       }
     };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { const targetId = cur.id, next = !cur.star; await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { const targetId = cur.id, prev = !!cur.star, next = !prev; const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); try { await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); } catch (e) { if (it) it.star = prev; if (cur && cur.id === targetId) { cur.star = prev; actions(); } renderList(); } }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
 
 let audCtx = null, audGain = null, audTrack = 0, audVideoEl = null;

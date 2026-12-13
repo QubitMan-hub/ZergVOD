@@ -1298,8 +1298,9 @@ namespace ZergVOD
 
         static void CopyShared(string src, string dst)
         {
-            using (var i = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var o = new FileStream(dst, FileMode.Create)) i.CopyTo(o);
+            using (var i = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
+            using (var o = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+                i.CopyTo(o, 1 << 20);
         }
 
         // ---------- session recording ----------
