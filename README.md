@@ -1,58 +1,49 @@
 <p align="center">
-  <img src="docs/brand/banner.webp" alt="ZergVOD: every fight on tape, every death a lesson. A featherweight recorder and VOD reviewer for Albion Online." width="880">
+  <img src="docs/brand/banner.webp" alt="ZergVOD: featherweight recorder and VOD reviewer for Albion Online." width="880">
 </p>
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v3.0.0</a></b> &middot; Windows 10/11 (64-bit) &middot; ~528 KB single exe &middot; Steam, Native &amp; Epic Games</sub>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v3.0.0</a></b> &middot; Windows 10/11 (64-bit) &middot; ~528 KB single exe &middot; Steam, Native &amp; Epic Games</sub><br>
+  <sub><a href="https://youtu.be/1OVthujn9Us"><b>Watch the 60s demo on YouTube</b></a> &middot; If it saves your regears, dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
-Press a key and ZergVOD records your Albion fights, lets you clip the last 2 minutes, and turns the session into a
-VOD review built from the public killboard: every kill and death becomes a chapter, a clip, and a short lesson.
+Got tired of heavy recorders turning 50-man ZvZ claps into PowerPoints and eating my SSD alive, so I built **ZergVOD**. It sits silently in your tray at ~0.01% CPU until you press **Alt+F9**, clips the last 2 minutes with **Alt+F10**, and pulls your kills and deaths straight from the public Albion killboard so you can review fights and drop regear clips into Discord in seconds.
 
-## Your loadout
+## What it does
 
-| Slot | Item | Effect |
-|---|---|---|
-| Main hand | **War Journal** | Runs silently in your tray at `0.01%` CPU — open Albion and press **Alt+F9** to start/stop with zero window needed, `<5 ms` chimes, and a whisper-light customizable `● 00:42` pill |
-| Off-hand | **RAM Replay Buffer** | Holds the rolling 2-minute replay ring **in RAM** (`0 bytes/sec` SSD wear) — **Alt+F10** dumps a clip in ~380 ms; **Alt+F8** drops a marker |
-| Head | **Killboard Sight** | Clips every kill and death by itself, 25 s before to 8 s after |
-| Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
-| Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
-| Cape | **Discord & Regear Herald** | 1-click **Regear Proof** on any death (stamped `<10 MB` clip + Discord card), `C` instant 30s clip, `S` GPU Share, or **Copy summary** |
-| Mount | **Featherweight** | 0.01% CPU while waiting, ~4–5% while recording (even in exclusive fullscreen), a single ~528 KB exe |
+- **Actually lightweight:** ~528 KB single portable `.exe`. Sits in your tray at `0.01%` CPU with no window needed, and uses ~4% CPU while recording at 60 fps on your GPU (NVENC, Intel Quick Sync, AMD AMF). Works in Windowed, Borderless, and Exclusive Fullscreen on Steam, Native, and Epic.
+- **In-RAM replay buffer (zero SSD wear):** Keeps the rolling 2-minute replay in RAM (~120 MB) instead of hammering your drive all day. Hit **Alt+F10** to dump a clip in under a second, or **Alt+F8** to drop a marker.
+- **5 separate audio tracks:** Splits Mix, Albion, Discord, TeamSpeak, and Mic. Open the live **Mixer** during review to turn your screaming shot-caller down to 20% while keeping Albion audio clean. Also includes a caller waveform on the timeline that pins loud engage calls automatically.
+- **1-click Regear Proof & Discord clips:** Click **Regear Proof** on any death in the killboard to export a `<10 MB` clip (no Nitro needed) with your character, weapon, IP, and UTC time stamped in the corner + a ready-to-paste Discord regear card. Or press **`C`** anywhere for an instant 30s Discord clip.
+- **Built-in VOD review & Multi-POV:** `Ctrl+Scroll` zoom & pan (up to 4x into a choke), `D` drawing tools (bomb zones, engage arrows, roles) with 1-click breakdown clips, `,`/`.` frame stepping, `0.25x` to `2x` speed pills, and **Compare** to play a teammate's POV side-by-side synced to the millisecond.
+- **Optional extras (off until you want them):** Silver cost per fight (Albion Data Project), ZvZ battle reports, weak-spot stats, Discord webhooks, and an idle AV1/HEVC session archiver that pauses the second Albion opens.
 
-- **Zero-copy 60 fps GPU capture + In-RAM replay ring:** NVIDIA NVENC, Intel Quick Sync, and AMD AMF in Windowed, Borderless, and **Exclusive Fullscreen** across Steam, Native, and Epic Games — with zero SSD wear during background buffering, `0.25 s` first-frame startup, and optional idle-time AV1/HEVC session archiver (auto-pauses the instant Albion opens).
-- **Up to 5 isolated audio tracks + Caller Waveform:** Mix, Albion, Discord, TeamSpeak, and Mic with recording gain balance, Bluetooth/USB headset Hi-Fi protection, instant pre-warmed **Mixer** sliders, and a lazy **shot-caller waveform** that auto-pins loud engage calls right on the timeline.
-- **Pro VOD Reviewer & Multi-POV Sync:** Lagless HTTP/1.1 Keep-Alive local player with `0 ms` video switching, **GPU Zoom & Pan (`Ctrl+Scroll`, `1×–4×`)** locked to the drawing canvas (`D`), **1-click Breakdown Clip** & **Regear Proof** packets, millisecond-synced **Compare POV** side-by-side playback (library or teammate `.mp4`), speed pills (`0.25×–2×`), frame-step (`,`/`.`), right-click Favourite/Delete, and sidebar search (`/`).
+## Is it allowed? (100% Fair Play)
 
-## Code of honour
+Yes. ZergVOD never reads game memory, never touches network packets, never injects into Albion, and never draws over the game. It only uses standard Windows capture plus the public Albion killboard API after the fight. All the code is right here in `src/` if you want to check it yourself. ([Details](docs/GUIDE.md#fair-play))
 
-ZergVOD **only looks and analyzes**, which is what Albion's developers allow. It never reads game memory or
-files, never touches network traffic, never injects or draws over the game, and never sends input. Everything
-it works out is shown **after the fight**, never during it. [The details](docs/GUIDE.md#fair-play).
+## Quick setup
 
-## Enter the zone
+1. Hit the **Download** button above (or grab [ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe)) and run it.
+   *Windows SmartScreen might pop up since it's a small indie exe. Click **More info > Run anyway**, or verify the SHA-256 on the [release page](https://github.com/QubitMan-hub/ZergVOD/releases).*
+2. On first run, click **Install FFmpeg (one click)** if you don't have FFmpeg yet (no terminal needed), type your Albion character name + server, and hit **Start**. It sets up Desktop and Start Menu shortcuts for you.
+3. Open Albion and press **Alt+F9** to start/stop recording, or **Alt+F10** to save the last 2 minutes. Open **ZergVOD** from your Desktop anytime to watch, draw callouts, and clip for Discord.
 
-1. Click the **Download** button above (or [Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe)) and run it.
-   *Windows SmartScreen may warn that the exe is unsigned — click **More info > Run anyway**, or verify its SHA-256 on the [release page](https://github.com/QubitMan-hub/ZergVOD/releases).*
-2. On first run, click **Install FFmpeg (one click)** if prompted (no terminal or admin prompt needed), enter your character name and server, and press **Start**. ZergVOD installs itself cleanly and adds **Desktop + Start Menu shortcuts** automatically.
-3. In Albion, press **Alt+F9** to start recording and **Alt+F9** again to stop. Press **Alt+F10** while recording to save the last 2 minutes, or open **ZergVOD** from your Desktop any time to review, draw callouts, and share clips to Discord.
-
-> **Headset tip:** Using a USB or Bluetooth headset (Plantronics, AirPods, etc.)? If Albion audio sounds different while recording, open **Settings > Recording > Advanced > Microphone** and pick your PC mic or **None (off - keeps headset Hi-Fi)**.
+> **Headset tip:** Using a Bluetooth or USB headset (AirPods, Plantronics, etc.) and Albion sounds muffled while recording? Go to **Settings > Recording > Advanced > Microphone** and pick your PC mic or **None (off)** so Windows keeps your headset in Hi-Fi mode.
 
 ## Code Signing Policy
 
 Free code signing is provided by [SignPath.io](https://signpath.io/), using a certificate by [SignPath Foundation](https://signpath.org/).
 
-- **Build & release:** Release binaries (`ZergVOD.exe`) are built strictly from tagged commits on `main` via GitHub Actions (`.github/workflows/release.yml`), verified by automated self-tests, and published directly to GitHub Releases with SHA-256 checksums and updater signatures (`ZergVOD.exe.sig`).
-- **Team roles:** Committers, Reviewers, and Approvers — [@QubitMan-hub](https://github.com/QubitMan-hub).
-- **Privacy:** ZergVOD collects zero telemetry, analytics, or personal data. All recordings, notes, and drawings stay strictly on your PC. The only optional outbound network calls are public Albion Online Killboard / Albion Data Project lookups, GitHub release update checks, and user-configured Discord webhooks.
+- **Build & release:** Release binaries (`ZergVOD.exe`) are built strictly from tagged commits on `main` via GitHub Actions (`.github/workflows/release.yml`), verified by automated tests, and published directly to GitHub Releases with SHA-256 checksums and updater signatures (`ZergVOD.exe.sig`).
+- **Team roles:** Committers, Reviewers, and Approvers: [@QubitMan-hub](https://github.com/QubitMan-hub).
+- **Privacy:** Zero telemetry, analytics, or tracking. All recordings, notes, and drawings stay on your PC. The only optional network calls are public Albion killboard / Albion Data Project lookups, GitHub update checks, and Discord webhooks you set up yourself.
 
-[Field guide](docs/GUIDE.md): every setting, the review, sharing, storage, measured cost, building from source.
+Need every setting or want to build from source? Check the [Field guide](docs/GUIDE.md).
 
 <p align="center">
-  Enjoying ZergVOD? <a href="https://github.com/sponsors/QubitMan-hub"><b>&#9829; Sponsor on GitHub</b></a> to support development.
+  Like ZergVOD? Drop a &#9733; Star above or <a href="https://github.com/sponsors/QubitMan-hub"><b>&#9829; Sponsor on GitHub</b></a> to support dev.
 </p>
 
-<p align="center"><sub>Code under the <a href="LICENSE">MIT License</a>. Banner art and sounds made with <a href="https://elevenlabs.io">ElevenLabs</a> and used under ElevenLabs' terms, not the MIT License. Not affiliated with Sandbox Interactive.</sub></p>
+<p align="center"><sub>MIT License (<a href="LICENSE">LICENSE</a>). Banner art and UI sounds made with <a href="https://elevenlabs.io">ElevenLabs</a> (under ElevenLabs' terms, not MIT). Not affiliated with Sandbox Interactive.</sub></p>
