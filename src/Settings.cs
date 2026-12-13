@@ -19,7 +19,7 @@ namespace ZergVOD
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, limit, keepDays, minFree;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
-        Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates;
+        Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates, installApps;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
@@ -27,6 +27,7 @@ namespace ZergVOD
         TableLayoutPanel rootLayout;
         readonly float dpi;
         public bool NeedsRestart;
+        public bool InstallToApps { get { return installApps != null && installApps.Checked; } }
         public static int StartPage; // --settings <n>: open on that page (docs and checks)
 
         static readonly string[] Servers = { "americas", "europe", "asia" };
@@ -89,6 +90,12 @@ namespace ZergVOD
                 Section(t, "Storage");
                 Hint(t, "Oldest recordings go to the Recycle Bin when ZergVOD passes this. Kept ones stay.");
                 limit = Combo(t, "Use up to", limits.Select(x => x + " GB" + (x == suggested ? " (suggested)" : "")).ToArray(), Array.IndexOf(limits, cfg.StorageLimitGB > 0 ? cfg.StorageLimitGB : suggested), 0);
+                if (!Installer.IsInstalled(Application.ExecutablePath))
+                {
+                    Section(t, "Install");
+                    installApps = ToggleRow(t, "Add Desktop shortcut & install", Installer.ShouldSuggestInstall(Application.ExecutablePath));
+                    Hint(t, "Copies ZergVOD to your Apps folder and adds Desktop + Start Menu shortcuts so you can delete the downloaded copy.");
+                }
             }
             else
             {
@@ -129,7 +136,7 @@ namespace ZergVOD
             Add(o, foot);
             var left = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Left };
             ffStatus = new Label { AutoSize = true, ForeColor = Theme.SubText, Margin = new Padding(0, S(7), S(6), 0) };
-            ffInstall = new LinkLabel { Text = "Install FFmpeg", AutoSize = true, Margin = new Padding(0, S(7), 0, 0) };
+            ffInstall = new LinkLabel { Text = "Install FFmpeg (one click)", AutoSize = true, Margin = new Padding(0, S(7), 0, 0) };
             StyleLink(ffInstall);
             ffInstall.LinkClicked += (s, e) => InstallFfmpeg();
             ffLocate = new LinkLabel { Text = "Locate...", AutoSize = true, Margin = new Padding(S(10), S(7), 0, 0) };
@@ -500,27 +507,31 @@ namespace ZergVOD
         {
             ffInstall.Enabled = false;
             ffLocate.Enabled = false;
-            ffStatus.Text = "Installing FFmpeg...";
+            ffStatus.Text = "Downloading FFmpeg...";
             ffStatus.ForeColor = Theme.SubText;
             string err = null;
             try
             {
                 bool ok = await System.Threading.Tasks.Task.Run(() =>
                 {
-                    try
-                    {
-                        using (var p = Process.Start(new ProcessStartInfo("winget.exe", "install -e --id Gyan.FFmpeg --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity") { UseShellExecute = false, CreateNoWindow = true }))
-                        {
-                            p.WaitForExit();
-                            if (p.ExitCode == 0 && Ff.Locate(cfg)) return true;
-                        }
-                    }
-                    catch (Exception we) { Log.Info("winget unavailable (" + we.Message + "), falling back to direct FFmpeg download"); }
-                    return Ff.DownloadOfficial(cfg, msg =>
+                    // Direct official download first: shows live % progress, needs no admin/UAC or winget/Store,
+                    // works identically on all Windows 10/11 PCs, and extracts cleanly into %LOCALAPPDATA%\ZergVOD\ffmpeg\bin.
+                    if (Ff.DownloadOfficial(cfg, msg =>
                     {
                         try { if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)(() => { if (!IsDisposed) ffStatus.Text = msg; })); }
                         catch { }
-                    });
+                    })) return true;
+                    try
+                    {
+                        try { if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)(() => { if (!IsDisposed) ffStatus.Text = "Trying winget..."; })); } catch { }
+                        using (var p = Process.Start(new ProcessStartInfo("winget.exe", "install -e --id Gyan.FFmpeg --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity") { UseShellExecute = false, CreateNoWindow = true }))
+                        {
+                            if (!p.WaitForExit(120000)) { try { p.Kill(); } catch { } return false; }
+                            if (p.ExitCode == 0 && Ff.Locate(cfg)) return true;
+                        }
+                    }
+                    catch (Exception we) { Log.Info("winget fallback unavailable (" + we.Message + ")"); }
+                    return false;
                 });
                 if (IsDisposed) return;
                 if (!ok) err = "Automatic install did not find a compatible FFmpeg build.";
@@ -530,6 +541,7 @@ namespace ZergVOD
             ffInstall.Enabled = true;
             ffLocate.Enabled = true;
             UpdateFf();
+            if (Ff.Ffmpeg != null && welcome) ((Control)AcceptButton).Focus();
             if (Ff.Ffmpeg == null)
             {
                 ffStatus.Text = "FFmpeg install failed. Retry or use Locate.";

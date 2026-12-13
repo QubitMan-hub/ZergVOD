@@ -4,21 +4,16 @@ Everything in detail. The short version is in the [README](../README.md).
 
 ## Setup (for friends)
 
-1. **Get FFmpeg** once. Open PowerShell and run:
-
-   ```powershell
-   winget install Gyan.FFmpeg
-   ```
-
-   Or skip this step: ZergVOD's settings window has an **Install FFmpeg** button, and a **Locate...** link if you already have FFmpeg somewhere else.
-2. **Get ZergVOD.exe.** [Download it here](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe): the link always gives the newest version. Or use the exe a friend sent you, or build it yourself (no SDK needed: it uses the C# compiler built into Windows):
+1. **Get ZergVOD.exe.** [Download it here](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe): the link always gives the newest version (or click the big Download button in the README). You can also build it yourself with no SDK needed (it uses the C# compiler built into Windows):
 
    ```powershell
    git clone https://github.com/QubitMan-hub/ZergVOD; cd ZergVOD; .\build.ps1
    ```
 
-   The exe is created at `bin\ZergVOD.exe`. Put it in any folder you like, such as `C:\Games\ZergVOD\`.
-3. **Run it.** The first time, it asks three things: your **character name**, your **server** and how much disk it may use (a suggestion is filled in). Click **Start** to finish setup. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
+2. **Run it.** The first time, it asks your **character name**, **server**, and how much disk it may use (a suggestion is filled in).
+   - **FFmpeg:** If FFmpeg isn't installed yet, click **Install FFmpeg (one click)** right in the welcome window — ZergVOD downloads the official FFmpeg essentials build automatically into `%LOCALAPPDATA%\ZergVOD\ffmpeg\bin` with live progress and no admin prompt (or run `winget install Gyan.FFmpeg` / click **Locate...** if you already have FFmpeg 8.1+).
+   - **Desktop shortcut:** When run from `Downloads`, ZergVOD offers to install itself into `%LOCALAPPDATA%\Programs\ZergVOD` and add Desktop + Start Menu shortcuts so you can delete the downloaded file safely. Uncheck it (or put `ZergVOD.exe` in your own folder) to stay 100% portable.
+3. Click **Start** to finish setup. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
 
 Windows may say **"Windows protected your PC"** the first time. That's SmartScreen: it warns about any exe that isn't code-signed and hasn't been downloaded by many people yet. Signing costs money every year, which a free hobby tool doesn't have. Click **More info**, then **Run anyway**. If you'd rather check first, compare `Get-FileHash ZergVOD.exe` with the SHA-256 on the [release page](https://github.com/QubitMan-hub/ZergVOD/releases), or build it yourself from this source.
 
@@ -188,7 +183,7 @@ Everything is set in the app: right-click the tray icon and choose **Settings**.
 
 | Page | Settings |
 |---|---|
-| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264), output & mic device pickers, live audio check, exclusive fullscreen screen mode, audio sync fine-tune |
+| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264), output & mic device pickers (including **None** to keep USB/Bluetooth headsets in Hi-Fi mode), isolated track toggles (Albion, Discord, TeamSpeak, Mic), live audio check, exclusive fullscreen screen mode, audio sync fine-tune |
 | Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
 | Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
 | Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |

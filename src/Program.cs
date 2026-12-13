@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("1.9.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.9.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.9.1";
+        public const string Version = "2.0.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -95,6 +95,7 @@ namespace ZergVOD
             if (args.Length >= 1 && args[0] == "--test-replay") return SelfTest.RunReplay(cfg, args);
 
             Updater.AfterUpdate(args);
+            Installer.AfterInstall(args);
             bool created;
             using (var mutex = new Mutex(true, "ZergVOD.SingleInstance", out created))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "ZergVOD.Show"))
@@ -110,12 +111,13 @@ namespace ZergVOD
                 Application.SetCompatibleTextRenderingDefault(false);
                 int si = Array.IndexOf(args, "--settings");
                 if (si >= 0 && si + 1 < args.Length) int.TryParse(args[si + 1], out SettingsForm.StartPage);
-                var app = new TrayApp(cfg, firstRun || si >= 0);
+                bool afterInstall = Array.IndexOf(args, "--after-install") >= 0;
+                var app = new TrayApp(cfg, firstRun || si >= 0, afterInstall);
                 if (Array.IndexOf(args, "--menu") >= 0) app.PreviewMenu(); // design check: pops the tray menu
                 int ri = Array.IndexOf(args, "--recordings");
                 if (ri >= 0) app.OpenRecordings(ri + 1 < args.Length ? args[ri + 1] : null);
                 // opened from the Desktop or Start menu (not by Windows at sign-in, not the first run): show Recordings
-                else if (!firstRun && si < 0 && Array.IndexOf(args, "--background") < 0) app.OpenRecordings(null);
+                else if (!firstRun && !afterInstall && si < 0 && Array.IndexOf(args, "--background") < 0) app.OpenRecordings(null);
                 // a second launch while running opens Recordings here instead of showing a message
                 new Thread(() => { while (show.WaitOne()) app.OpenRecordingsSoon(); }) { IsBackground = true, Name = "show" }.Start();
                 Application.Run(app);
@@ -185,9 +187,9 @@ namespace ZergVOD
         int nextHousekeeping;
         string toastOpens; // file to open when the current toast is clicked
         bool manualArm, busy, gameSeen;
-        int lastIconState = -1, retryAt;
+        int lastIconState = -1, retryAt = Environment.TickCount;
 
-        public TrayApp(Config cfg, bool firstRun)
+        public TrayApp(Config cfg, bool firstRun, bool afterInstall)
         {
             this.cfg = cfg;
             ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
@@ -201,6 +203,7 @@ namespace ZergVOD
             kb = new Killboard(cfg, rec);
             rec.AfterSession = AfterSession;
             Ff.Locate(cfg);
+            Microsoft.Win32.SystemEvents.SessionEnding += OnSessionEnding;
 
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.Body, Padding = new Padding(0, 4, 0, 4) };
             menu.HandleCreated += (s, e) => Theme.ApplyFrame(menu.Handle, true);
@@ -247,8 +250,19 @@ namespace ZergVOD
             });
             nextHousekeeping = Environment.TickCount + 10 * 60000;
             if (!cfg.FirstRunDone) ShowSettings(true);
+            else if (afterInstall) Toast("All set. " + StartHint(), false);
             else if (firstRun || Ff.Ffmpeg == null) ShowSettings();
             else Toast(StartHint(), false);
+        }
+
+        void OnSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
+        {
+            try
+            {
+                if (rec.InSession) rec.StopSession();
+                rec.Disarm();
+            }
+            catch { }
         }
 
         /// What starts a recording, in words that match the current setting.
@@ -461,7 +475,7 @@ namespace ZergVOD
         bool guardWarned;
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
         [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
-        int nextFullScan, startedAt = Environment.TickCount;
+        int nextFullScan = Environment.TickCount, startedAt = Environment.TickCount;
         bool trimmedAtStart;
 
         /// Is Albion running? While recording: an exact process check every tick (2 s), to notice it closing.
@@ -672,11 +686,31 @@ namespace ZergVOD
             {
                 bool saved = open.DialogResult == DialogResult.OK;
                 bool restart = open.NeedsRestart;
+                bool wantInstall = welcome && open.InstallToApps;
                 open = null;
                 if (!saved) { if (welcome) { cfg.FirstRunDone = true; if (cfg.StorageLimitGB == 0) cfg.StorageLimitGB = Storage.DefaultLimitGB(cfg); cfg.Save(Program.ConfigPath); } RegisterKeys(); return; }
                 cfg.Save(Program.ConfigPath);
+                if (wantInstall)
+                {
+                    string installErr;
+                    if (Installer.InstallSelf(true, out installErr))
+                    {
+                        try
+                        {
+                            Process.Start(Installer.InstallPath, "--after-install " + Process.GetCurrentProcess().Id);
+                            Quit();
+                            return;
+                        }
+                        catch (Exception ex) { Log.Info("launch installed copy: " + ex.Message); }
+                    }
+                    else if (!string.IsNullOrEmpty(installErr))
+                    {
+                        Log.Info("self-install skipped: " + installErr);
+                    }
+                }
                 RegisterKeys();
                 Ff.Locate(cfg);
+                if (!cfg.AutoArm && rec.Armed && !rec.InSession && !manualArm) Disarm();
                 if (restart) rec.ResetEncoder();
                 if (restart && rec.Armed && !rec.InSession)
                 {
@@ -692,13 +726,16 @@ namespace ZergVOD
                     finally { busy = false; }
                 });
                 }
-                Toast(welcome ? "All set. " + StartHint() : "Settings saved", false);
+                lastIconState = -1;
+                SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
+                Toast(welcome ? "All set. " + StartHint() : restart && rec.InSession ? "Settings saved (applies on your next recording)" : "Settings saved", false);
             };
             open.Show();
         }
 
         void Quit()
         {
+            Microsoft.Win32.SystemEvents.SessionEnding -= OnSessionEnding;
             timer.Stop();
             tray.Visible = false;
             if (rec.InSession) rec.StopSession();
@@ -706,6 +743,108 @@ namespace ZergVOD
             keys.Dispose();
             for (int i = 0; i < 1200 && rec.PendingBuilds > 0; i++) Thread.Sleep(250); // let a session finish saving
             ExitThread();
+        }
+    }
+
+    /// Optional one-click self-install into %LOCALAPPDATA%\Programs\ZergVOD with Desktop + Start Menu shortcuts,
+    /// so friends downloading ZergVOD.exe from the README get a clean permanent install without an installer wizard.
+    static class Installer
+    {
+        public static string InstallPath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ZergVOD", "ZergVOD.exe"); }
+        }
+
+        public static bool IsInstalled(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return false;
+            try { return string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(InstallPath), StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+
+        /// Suggest self-install when the user ran ZergVOD.exe straight from Downloads or Temp.
+        public static bool ShouldSuggestInstall(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath) || IsInstalled(exePath)) return false;
+            try
+            {
+                string dir = Path.GetFullPath(Path.GetDirectoryName(exePath)).TrimEnd('\\', '/');
+                string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads").TrimEnd('\\', '/');
+                string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
+                return string.Equals(dir, downloads, StringComparison.OrdinalIgnoreCase)
+                    || dir.StartsWith(downloads + "\\", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(dir, temp, StringComparison.OrdinalIgnoreCase)
+                    || dir.StartsWith(temp + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        public static bool InstallSelf(bool desktopShortcut, out string error)
+        {
+            error = null;
+            try
+            {
+                string src = Application.ExecutablePath, dst = InstallPath;
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                if (!IsInstalled(src))
+                {
+                    string tmp = dst + ".tmp";
+                    File.Copy(src, tmp, true);
+                    if (File.Exists(dst)) File.Delete(dst);
+                    File.Move(tmp, dst);
+                }
+                string startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ZergVOD.lnk");
+                CreateShortcut(startMenu, dst);
+                if (desktopShortcut)
+                {
+                    string desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "ZergVOD.lnk");
+                    CreateShortcut(desktop, dst);
+                }
+                // Update Windows startup path if already registered
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                        if (k != null && k.GetValue("ZergVOD") != null)
+                            k.SetValue("ZergVOD", "\"" + dst + "\" --background");
+                }
+                catch { }
+                Log.Info("installed to " + dst);
+                return true;
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                return false;
+            }
+        }
+
+        public static void CreateShortcut(string lnkPath, string targetExe)
+        {
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            if (t == null) return;
+            object shell = Activator.CreateInstance(t);
+            try
+            {
+                object sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                try
+                {
+                    Type st = sc.GetType();
+                    st.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetExe });
+                    st.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { Path.GetDirectoryName(targetExe) });
+                    st.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "ZergVOD - Albion Online recorder and VOD reviewer" });
+                    st.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetExe + ",0" });
+                    st.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+                }
+                finally { Marshal.ReleaseComObject(sc); }
+            }
+            finally { Marshal.ReleaseComObject(shell); }
+        }
+
+        public static void AfterInstall(string[] args)
+        {
+            int ai = Array.IndexOf(args, "--after-install"), pid;
+            if (ai >= 0 && ai + 1 < args.Length && int.TryParse(args[ai + 1], out pid))
+                try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(10000); } catch { }
         }
     }
 

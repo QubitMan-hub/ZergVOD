@@ -167,6 +167,7 @@ namespace ZergVOD
 
         public static double Duration(string file)
         {
+            if (string.IsNullOrEmpty(Ffprobe) || string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
             string o;
             Run(Ffprobe, "-v error -show_entries format=duration -of default=nw=1:nk=1 \"" + file + "\"", out o, 15000);
             double d;
@@ -177,7 +178,7 @@ namespace ZergVOD
         /// startup). Trimming this lead-in prevents MP4 players from freezing frame 0 for 2+ seconds at startup.
         public static double VideoLeadIn(string file)
         {
-            if (string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
+            if (string.IsNullOrEmpty(Ffprobe) || string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
             string o;
             Run(Ffprobe, "-v error -show_entries stream=codec_type,start_time -of csv=p=0 \"" + file + "\"", out o, 15000);
             double vStart = double.NaN, aStart = double.MaxValue;
@@ -191,7 +192,7 @@ namespace ZergVOD
             }
             if (double.IsNaN(vStart) || aStart == double.MaxValue) return 0;
             double lead = vStart - aStart;
-            return lead > 0.05 && lead < 10.0 ? lead : 0;
+            return lead > 0.12 && lead < 10.0 ? lead : 0;
         }
 
         public static string F(double d) { return d.ToString("0.###", Inv); }
@@ -552,6 +553,7 @@ namespace ZergVOD
         delegate bool EnumWinProc(IntPtr h, IntPtr l);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumWinProc cb, IntPtr l);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
         [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -639,6 +641,8 @@ namespace ZergVOD
                 int pid; GetWindowThreadProcessId(h, out pid);
                 if (!pids.Contains(pid)) return true;
                 if (IsIconic(h)) { anyMinimized = true; return true; }
+                int cloaked = 0;
+                if (DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0) return true;
                 RECT r;
                 if (!GetClientRect(h, out r) || r.R < 64 || r.B < 64) return true;
                 cls.Length = 0; GetClassName(h, cls, cls.Capacity);
@@ -831,7 +835,7 @@ namespace ZergVOD
                 string winTarget = gameHwnd != IntPtr.Zero
                     ? "hwnd=" + ((ulong)gameHwnd.ToInt64()).ToString(CultureInfo.InvariantCulture)
                     : "window_exe=" + exe;
-                string monTarget = "window_exe=" + exe + ":monitor_idx=window";
+                string monTarget = "monitor_idx=0";
                 if (gameHwnd != IntPtr.Zero)
                 {
                     IntPtr hmon = MonitorFromWindow(gameHwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
@@ -1078,7 +1082,7 @@ namespace ZergVOD
                     double secs = Math.Max(0.1, (DateTime.UtcNow - armedUtc).TotalSeconds);
                     double cpuPct = 100.0 * ff.TotalProcessorTime.TotalSeconds / (secs * Environment.ProcessorCount);
                     long peakMb = Math.Max(ffPeakWs, ff.WorkingSet64) >> 20;
-                    perf = string.Format(CultureInfo.InvariantCulture, " ({0:0} s, ffmpeg avg {1:0.1}% CPU, peak {2} MB)", secs, cpuPct, peakMb);
+                    perf = string.Format(CultureInfo.InvariantCulture, " ({0:0} s, ffmpeg avg {1:0.0}% CPU, peak {2} MB)", secs, cpuPct, peakMb);
                 }
                 catch { }
                 try
@@ -1382,6 +1386,7 @@ namespace ZergVOD
                 {
                     fileStartUtc = fileStartUtc.AddSeconds(lead);
                     total -= lead;
+                    for (int i = 0; i < ends.Count; i++) ends[i] = Math.Max(0, ends[i] - lead);
                     if (marks != null) marks = marks.Select(m => new KeyValuePair<double, string>(m.Key - lead, m.Value)).Where(m => m.Key >= 0).ToList();
                     if (talk != null) talk = talk.Select(t => new object[] { Math.Max(0, Math.Round((double)t[0] - lead, 1)), Math.Round((double)t[1] - lead, 1), t[2] }).Where(t => (double)t[1] > 0).ToList();
                 }

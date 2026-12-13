@@ -47,13 +47,14 @@ namespace ZergVOD
 
         public static ShareJob Start(Config cfg, string video, string json, string outDir, Action<string> copied)
         {
+            var req = Json.Parse(json);
+            if (!(req is Dictionary<string, object>)) throw new ArgumentException("invalid share request");
             lock (gate)
             {
                 if (current != null && current.State == "running") return null;
                 current = new ShareJob();
             }
             var job = current;
-            var req = Json.Parse(json);
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string work = Path.Combine(Program.DataDir, "share");
