@@ -30,7 +30,9 @@ namespace ZergVOD
         static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         readonly Semaphore thumbGate = new Semaphore(2, 2); // at most 2 ffmpeg thumbnailers at once
         readonly Dictionary<string, Dictionary<string, object>> meta = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, Dictionary<string, string>> notes = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         string MetaPath { get { return Path.Combine(Program.DataDir, "library.json"); } }
+        string NotesPath { get { return Path.Combine(Program.DataDir, "notes.json"); } }
         string ThumbDir { get { return Path.Combine(Program.DataDir, "thumbs"); } }
 
         readonly Action<Action> onUi;
@@ -60,6 +62,7 @@ namespace ZergVOD
                 if (saved != null) foreach (var kv in saved) { var d = kv.Value as Dictionary<string, object>; if (d != null) meta[kv.Key] = d; }
             }
             catch { }
+            LoadNotes();
             // Same port and secret across restarts (kept in the user's own LocalAppData), so an open
             // Recordings window simply reconnects when ZergVOD restarts.
             string keyFile = Path.Combine(Program.DataDir, "viewer.key");
@@ -254,6 +257,78 @@ namespace ZergVOD
             try { File.WriteAllText(MetaPath, Js.Serialize(meta)); } catch { }
         }
 
+        void LoadNotes()
+        {
+            try
+            {
+                if (!File.Exists(NotesPath)) return;
+                var saved = Json.Parse(File.ReadAllText(NotesPath)) as Dictionary<string, object>;
+                if (saved == null) return;
+                lock (notes)
+                    foreach (var kv in saved)
+                    {
+                        var d = kv.Value as Dictionary<string, object>;
+                        if (d == null) continue;
+                        string t = CleanNote(Json.Str(d, "title"), 80), n = CleanNote(Json.Str(d, "note"), 240);
+                        if (t.Length > 0 || n.Length > 0) notes[kv.Key] = new Dictionary<string, string> { { "title", t }, { "note", n } };
+                    }
+            }
+            catch { }
+        }
+
+        internal static string CleanNote(string s, int maxLen)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            return s.Length > maxLen ? s.Substring(0, maxLen).Trim() : s;
+        }
+
+        void GetUserNote(string file, out string title, out string note)
+        {
+            title = ""; note = "";
+            if (string.IsNullOrEmpty(file)) return;
+            lock (notes)
+            {
+                Dictionary<string, string> d;
+                if (notes.TryGetValue(Path.GetFileName(file), out d))
+                {
+                    d.TryGetValue("title", out title);
+                    d.TryGetValue("note", out note);
+                    title = title ?? ""; note = note ?? "";
+                }
+            }
+        }
+
+        void SetUserNote(string file, string title, string note)
+        {
+            if (string.IsNullOrEmpty(file)) return;
+            string key = Path.GetFileName(file);
+            title = CleanNote(title, 80);
+            note = CleanNote(note, 240);
+            lock (notes)
+            {
+                if (title.Length == 0 && note.Length == 0) notes.Remove(key);
+                else notes[key] = new Dictionary<string, string> { { "title", title }, { "note", note } };
+                try { File.WriteAllText(NotesPath, Js.Serialize(notes), new UTF8Encoding(false)); } catch { }
+            }
+        }
+
+        static string ReviewSearchText(object rv)
+        {
+            if (rv == null) return "";
+            var fights = Json.Get(rv, "fights") as System.Collections.IEnumerable;
+            if (fights == null) return "";
+            var parts = new List<string>();
+            foreach (var f in fights)
+            {
+                string who = Json.Str(f, "who"), w1 = Json.Str(f, "me", "weapon"), w2 = Json.Str(f, "them", "weapon");
+                if (who.Length > 0) parts.Add(who);
+                if (w1.Length > 0) parts.Add(w1);
+                if (w2.Length > 0) parts.Add(w2);
+            }
+            return string.Join(" ", parts.Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToArray());
+        }
+
         static object TryReadJson(string path)
         {
             if (!File.Exists(path)) return null;
@@ -417,9 +492,12 @@ namespace ZergVOD
                         var m = Meta(f, false);
                         var rv = Review(f.FullName);
                         bool session = f.Directory.Name == "Sessions";
+                        string uTitle, uNote;
+                        GetUserNote(f.FullName, out uTitle, out uNote);
                         list.Add(new Dictionary<string, object>
                         {
                             { "id", Id(f.FullName) }, { "kind", session ? "session" : "clip" }, { "name", Path.GetFileNameWithoutExtension(f.Name) },
+                            { "title", uTitle }, { "note", uNote }, { "tags", ReviewSearchText(rv) },
                             { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length },
                             { "kills", rv == null ? null : Json.Get(rv, "kills") }, { "deaths", rv == null ? null : Json.Get(rv, "deaths") },
                             { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }, { "star", Storage.IsStarred(f.FullName) }
@@ -437,9 +515,12 @@ namespace ZergVOD
                     string[] tracksArr = mi.TryGetValue("trackNames", out rawNames) && rawNames is System.Collections.IEnumerable
                         ? ((System.Collections.IEnumerable)rawNames).Cast<object>().Select(x => Convert.ToString(x)).ToArray()
                         : AudioEngine.TrackNames.Take(Convert.ToInt32(mi["audio"])).ToArray();
+                    string itemTitle, itemNote;
+                    GetUserNote(file, out itemTitle, out itemNote);
                     SendJson(s, new Dictionary<string, object>
                     {
-                        { "id", id }, { "chapters", mi["chapters"] }, { "tracks", tracksArr },
+                        { "id", id }, { "title", itemTitle }, { "note", itemNote },
+                        { "chapters", mi["chapters"] }, { "tracks", tracksArr },
                         { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
                         { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
                         { "drawings", TryReadJson(DrawFile(file)) },
@@ -541,7 +622,17 @@ namespace ZergVOD
                     File.WriteAllBytes(png, body);
                     SendJson(s, Id(png));
                     return;
+                case "/api/meta":
+                    Dictionary<string, object> mp = null;
+                    try { mp = Json.Parse(Encoding.UTF8.GetString(body)) as Dictionary<string, object>; } catch { }
+                    if (mp == null) { Send(s, 400, "text/plain", new byte[0], null, method); return; }
+                    SetUserNote(file, Json.Str(mp, "title"), Json.Str(mp, "note"));
+                    string nt, nn;
+                    GetUserNote(file, out nt, out nn);
+                    SendJson(s, new Dictionary<string, object> { { "title", nt }, { "note", nn } });
+                    return;
                 case "/api/delete": // to the Recycle Bin, never permanently
+                    SetUserNote(file, "", "");
                     Storage.Recycle(file);
                     SendJson(s, "ok");
                     return;

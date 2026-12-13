@@ -17,7 +17,7 @@ namespace ZergVOD
         readonly Config cfg;
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
-        ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, limit, keepDays, minFree;
+        ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, micGain, sysGain, limit, keepDays, minFree;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
         Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates, installApps;
         ComboBox whPost;
@@ -31,6 +31,7 @@ namespace ZergVOD
         readonly float dpi;
         public bool NeedsRestart;
         public bool InstallToApps { get { return installApps != null && installApps.Checked; } }
+        public Action RequestUninstall;
         public static int StartPage; // --settings <n>: open on that page (docs and checks)
 
         static readonly string[] Servers = { "americas", "europe", "asia" };
@@ -39,6 +40,8 @@ namespace ZergVOD
         static readonly int[] Lengths = { 30, 60, 120, 180, 300 };
         static readonly string[] Encoders = { "auto", "nvenc", "qsv", "amf", "mf", "x264" };
         static readonly string[] Codecs = { "auto", "h264", "hevc", "av1" };
+        static readonly int[] MicGains = { -6, 0, 3, 6, 9, 12 };
+        static readonly int[] SysGains = { -9, -6, -3, 0, 3 };
         static readonly int[] KeepDays = { 7, 14, 30, 90, 0 };
         static readonly int[] MinFree = { 2, 5, 10, 20 };
         int[] limits;
@@ -225,6 +228,8 @@ namespace ZergVOD
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
             outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds, false);
             micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds, true);
+            micGain = Combo(adv, "Mic boost", new[] { "-6 dB (quieter)", "0 dB (normal)", "+3 dB", "+6 dB (louder)", "+9 dB", "+12 dB (max)" }, Array.IndexOf(MicGains, cfg.MicGainDb), 1);
+            sysGain = Combo(adv, "Game/system in mix", new[] { "-9 dB (much quieter)", "-6 dB (quieter)", "-3 dB", "0 dB (normal)", "+3 dB" }, Array.IndexOf(SysGains, cfg.SystemGainDb), 3);
             HintIn(adv, "USB/Bluetooth headsets (Plantronics, AirPods, etc.) can switch to call mode when their mic is opened. Pick your PC mic or None if game audio sounds different while recording.");
             var trGrid = new TableLayoutPanel { ColumnCount = 5, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, S(4), 0, S(2)), BackColor = Theme.Bg };
             trGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(140)));
@@ -373,6 +378,19 @@ namespace ZergVOD
             minFree = Combo(adv, "Stop a session below", new[] { "2 GB free", "5 GB free", "10 GB free", "20 GB free" }, Array.IndexOf(MinFree, cfg.MinFreeGB), 1);
             shrink = ToggleRow(adv, "Shrink old sessions", cfg.ShrinkOldSessions);
             HintIn(adv, "Re-encodes sessions older than a week to HEVC while the PC is idle and plugged in. The original is replaced only after the copy checks out.");
+            var uninst = new LinkLabel { Text = "Uninstall ZergVOD...", AutoSize = true, Margin = new Padding(0, S(10), 0, 0) };
+            uninst.LinkColor = Theme.Rec; uninst.ActiveLinkColor = Theme.Rec; uninst.VisitedLinkColor = Theme.Rec;
+            uninst.LinkBehavior = LinkBehavior.HoverUnderline;
+            uninst.LinkClicked += (s, e) =>
+            {
+                if (MessageBox.Show(this, "Remove ZergVOD, its Desktop/Start Menu shortcuts, and Windows startup entry?\n\nYour recorded videos in " + cfg.ResolvedOutputDir + " will NOT be deleted.", "Uninstall ZergVOD", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                    if (RequestUninstall != null) RequestUninstall();
+                }
+            };
+            Span(adv, uninst);
             return t;
         }
 
@@ -422,12 +440,15 @@ namespace ZergVOD
             string enc = Encoders[Math.Max(0, encoder.SelectedIndex)], cod = Codecs[Math.Max(0, codec.SelectedIndex)];
             string oid = outDev.SelectedIndex >= 0 && outDev.SelectedIndex < outDevIds.Count ? outDevIds[outDev.SelectedIndex] : "";
             string mid = micDev.SelectedIndex >= 0 && micDev.SelectedIndex < micDevIds.Count ? micDevIds[micDev.SelectedIndex] : "";
+            int mg = MicGains[Math.Max(0, micGain.SelectedIndex)], sg = SysGains[Math.Max(0, sysGain.SelectedIndex)];
             bool autoClips = feats["FeatAutoClips"].Checked, comms = feats["FeatComms"].Checked;
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
                 || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
                 || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "")
+                || mg != cfg.MicGainDb || sg != cfg.SystemGainDb
                 || trGame.Checked != cfg.TrackGame || trDis.Checked != cfg.TrackDiscord || trTs.Checked != cfg.TrackTeamSpeak || trMic.Checked != cfg.TrackMic;
             cfg.Encoder = enc; cfg.Codec = cod; cfg.OutputDeviceId = oid; cfg.MicDeviceId = mid;
+            cfg.MicGainDb = mg; cfg.SystemGainDb = sg;
             cfg.TrackGame = trGame.Checked; cfg.TrackDiscord = trDis.Checked; cfg.TrackTeamSpeak = trTs.Checked; cfg.TrackMic = trMic.Checked;
             cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;

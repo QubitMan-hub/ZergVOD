@@ -115,7 +115,9 @@ namespace ZergVOD
             job.Res = original ? (srcH > 0 ? srcH + "p" : "Original") : (h + "p" + fps);
 
             Directory.CreateDirectory(outDir);
-            string outp = Path.Combine(outDir, Path.GetFileNameWithoutExtension(video) + "_" + Clock(s) + "-" + Clock(e) + ".mp4");
+            string slug = SanitizeSlug(Json.Str(req, "label"));
+            string stem = slug.Length > 0 ? slug : Path.GetFileNameWithoutExtension(video);
+            string outp = Path.Combine(outDir, stem + "_" + Clock(s) + "-" + Clock(e) + ".mp4");
             string tmp = Path.Combine(work, "out.mp4");
             long max = (long)limit * 1024 * 1024;
 
@@ -306,5 +308,19 @@ namespace ZergVOD
 
         static string F(double d) { return d.ToString("0.###", Inv); }
         static string Clock(double s) { int t = (int)s; return (t / 60).ToString("00") + "m" + (t % 60).ToString("00"); }
+
+        internal static string SanitizeSlug(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder();
+            bool prevSep = false;
+            foreach (char c in s.Trim())
+            {
+                if (char.IsLetterOrDigit(c)) { sb.Append(c); prevSep = false; }
+                else if ((c == ' ' || c == '-' || c == '_') && sb.Length > 0 && !prevSep) { sb.Append('_'); prevSep = true; }
+                if (sb.Length >= 42) break;
+            }
+            return sb.ToString().Trim('_');
+        }
     }
 }

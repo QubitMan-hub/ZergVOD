@@ -221,6 +221,28 @@ namespace ZergVOD
                 Check("pruned tracks + mic none creates 2 pipes (Mix + Albion)", ae.ActiveTrackNames.Length == 2 && ae.ActiveTrackNames[0].StartsWith("Mix") && ae.ActiveTrackNames[1] == "Albion", string.Join(",", ae.ActiveTrackNames));
             }
             finally { ae.Stop(); }
+
+            // v2.1: AudioEngine Q12 fixed-point gain & saturation clamping
+            Check("GainQ12 0 dB is exact 4096", AudioEngine.GainQ12(0) == 4096);
+            Check("GainQ12 +6 dB is ~2x", AudioEngine.GainQ12(6) > 8100 && AudioEngine.GainQ12(6) < 8300);
+            Check("GainQ12 -6 dB is ~0.5x", AudioEngine.GainQ12(-6) > 2000 && AudioEngine.GainQ12(-6) < 2100);
+            byte[] pcm = new byte[8];
+            short[] sIn = { 10000, -10000, 25000, -25000 };
+            for (int i = 0; i < 4; i++) { pcm[i * 2] = (byte)sIn[i]; pcm[i * 2 + 1] = (byte)(sIn[i] >> 8); }
+            AudioEngine.ApplyGain(pcm, pcm.Length, AudioEngine.GainQ12(6));
+            short s0 = (short)(pcm[0] | pcm[1] << 8), s1 = (short)(pcm[2] | pcm[3] << 8);
+            short s2 = (short)(pcm[4] | pcm[5] << 8), s3 = (short)(pcm[6] | pcm[7] << 8);
+            Check("ApplyGain +6 dB doubles mid-level samples", s0 > 19500 && s0 < 20500 && s1 < -19500 && s1 > -20500, s0 + "," + s1);
+            Check("ApplyGain +6 dB saturates without wraparound", s2 == 32767 && s3 == -32768, s2 + "," + s3);
+
+            // v2.1: Share filename slug sanitization
+            Check("SanitizeSlug cleans special chars & spaces", Share.SanitizeSlug("Kill: Bad*Guy / Arthur's Rest!") == "Kill_BadGuy_Arthurs_Rest", Share.SanitizeSlug("Kill: Bad*Guy / Arthur's Rest!"));
+            Check("SanitizeSlug caps length", Share.SanitizeSlug(new string('A', 80)).Length == 42);
+
+            // v2.1: Library note cleaning & KnownDownloadsPath
+            Check("CleanNote strips newlines and trims", Library.CleanNote("  Hello\r\nZvZ  ", 80) == "Hello  ZvZ" || Library.CleanNote("  Hello\nZvZ  ", 80) == "Hello ZvZ");
+            string kdl = Installer.KnownDownloadsPath();
+            Check("KnownDownloadsPath resolves", !string.IsNullOrEmpty(kdl) && Installer.ShouldSuggestInstall(Path.Combine(kdl, "ZergVOD.exe")));
         }
     }
 }

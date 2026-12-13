@@ -36,7 +36,9 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 
 All your clips and sessions in one place, newest first, grouped by day. Pick one to play it, with its analysis right underneath:
 
-- **Audio tracks:** switch between Mix, Albion, Discord, TeamSpeak and Mic while watching. The first switch copies that track out once (about a second, no re-encode), and the copy is cached.
+- **Audio tracks & live Mixer:** switch instantly between Mix, Albion, Discord, TeamSpeak and Mic while watching (audio-only `.m4a` extraction, cached per track), or click **Mixer** to mute and balance every track live (0–150%).
+- **Interactive timeline bar:** colour-coded ticks under the video for every kill (green), death (red), callout (gold), and marker (blue) — click anywhere to seek, or drag the `[a, b]` trim handles directly when **Share** is open.
+- **Search, custom titles & notes:** filter the sidebar by title, date, note, opponent, or weapon (`/` focuses search), rename any recording inline, and jot fight notes right under the video.
 - **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
 - **Markers** from Alt+F8 are listed and clickable.
 - **Show in folder**, **Keep** and **Delete**. Keep (the star) protects a video from automatic clean-up. Delete moves the video, its review and its drawings to the Recycle Bin.
@@ -46,11 +48,11 @@ The window opens in Microsoft Edge's app mode, which ships with Windows, so Zerg
 
 ### Sharing to Discord
 
-Press **Share** (or **S**) under any video. Pick the part with **Start**/**End** (I and O set them to where the video is), or use **This fight** or **Around here**. Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB** or **Nitro 500 MB**. ZergVOD then:
+Press **Share** (or **S**) under any video. Drag the trim handles on the timeline bar (or use **Start**/**End**, **I**/**O**, **This fight**, or **Around here**). Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB**, **Nitro 500 MB**, or **Original · full quality** (instant lossless stream copy when no callout freezes are needed). ZergVOD then:
 
-- re-encodes only that part on your GPU encoder, picking resolution and bitrate so it stays under the limit (it checks the result and redoes it once if it's over)
+- stream-copies instantly when the clip already fits the target size, or re-encodes only that part on your GPU encoder (full GPU decode/scale/encode when available), picking resolution and bitrate so it stays under the limit (it checks the result and redoes it once if it's over)
 - freezes for 3 s on each callout you drew in that part, with the drawing on screen, so people can read it
-- copies the finished file, so you press **Ctrl+V** in Discord to attach it
+- saves with a readable filename (using the active fight or custom title) and copies the finished file, so you press **Ctrl+V** in Discord to attach it
 
 A 30 s part with two drawings took about 10 s on the test laptop and came out at 2.6 MB, 720p30. Shared files are kept in `Videos\ZergVOD\Shared`. Nothing is uploaded anywhere by ZergVOD.
 
@@ -183,10 +185,10 @@ Everything is set in the app: right-click the tray icon and choose **Settings**.
 
 | Page | Settings |
 |---|---|
-| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264), output & mic device pickers (including **None** to keep USB/Bluetooth headsets in Hi-Fi mode), isolated track toggles (Albion, Discord, TeamSpeak, Mic), live audio check, exclusive fullscreen screen mode, audio sync fine-tune |
+| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264), output & mic device pickers (including **None** to keep USB/Bluetooth headsets in Hi-Fi mode), mic boost (+0 to +12 dB) & game/system mix balance, isolated track toggles (Albion, Discord, TeamSpeak, Mic), live audio check, exclusive fullscreen screen mode, audio sync fine-tune |
 | Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
 | Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
-| Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |
+| Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions, clean **Uninstall ZergVOD...** (removes app, shortcuts & startup entry while preserving your videos) |
 
 The bottom of the window shows whether FFmpeg was found, with **Install FFmpeg** and **Locate...** if it wasn't.
 

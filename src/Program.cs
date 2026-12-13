@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.0.1";
+        public const string Version = "2.1.0";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -681,6 +681,15 @@ namespace ZergVOD
             if (open != null) { open.Activate(); return; }
             keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
             open = new SettingsForm(cfg, StatusText(), welcome);
+            open.RequestUninstall = () =>
+            {
+                if (rec.InSession || rec.Armed)
+                {
+                    MessageBox.Show("Stop recording before uninstalling ZergVOD.", "ZergVOD");
+                    return;
+                }
+                if (Installer.UninstallSelf()) Quit();
+            };
             open.Shown += (s, e) => { open.TopMost = true; open.Activate(); open.TopMost = false; }; // in front of Recordings
             open.FormClosed += (s, e) =>
             {
@@ -750,9 +759,29 @@ namespace ZergVOD
     /// so friends downloading ZergVOD.exe from the README get a clean permanent install without an installer wizard.
     static class Installer
     {
+        [DllImport("shell32.dll")] static extern int SHGetKnownFolderPath(ref Guid rfid, uint flags, IntPtr token, out IntPtr ppszPath);
+        static readonly Guid FOLDERID_Downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+
         public static string InstallPath
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ZergVOD", "ZergVOD.exe"); }
+        }
+
+        public static string KnownDownloadsPath()
+        {
+            IntPtr p = IntPtr.Zero;
+            try
+            {
+                Guid g = FOLDERID_Downloads;
+                if (SHGetKnownFolderPath(ref g, 0, IntPtr.Zero, out p) == 0 && p != IntPtr.Zero)
+                {
+                    string s = Marshal.PtrToStringUni(p);
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+            }
+            catch { }
+            finally { if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p); }
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         }
 
         public static bool IsInstalled(string exePath)
@@ -762,21 +791,61 @@ namespace ZergVOD
             catch { return false; }
         }
 
-        /// Suggest self-install when the user ran ZergVOD.exe straight from Downloads or Temp.
+        /// Suggest self-install when the user ran ZergVOD.exe straight from Downloads (including redirected/OneDrive Downloads) or Temp.
         public static bool ShouldSuggestInstall(string exePath)
         {
             if (string.IsNullOrEmpty(exePath) || IsInstalled(exePath)) return false;
             try
             {
                 string dir = Path.GetFullPath(Path.GetDirectoryName(exePath)).TrimEnd('\\', '/');
-                string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads").TrimEnd('\\', '/');
+                string knownDl = Path.GetFullPath(KnownDownloadsPath()).TrimEnd('\\', '/');
+                string userDl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads").TrimEnd('\\', '/');
                 string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
-                return string.Equals(dir, downloads, StringComparison.OrdinalIgnoreCase)
-                    || dir.StartsWith(downloads + "\\", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(dir, temp, StringComparison.OrdinalIgnoreCase)
-                    || dir.StartsWith(temp + "\\", StringComparison.OrdinalIgnoreCase);
+                foreach (var root in new[] { knownDl, userDl, temp })
+                {
+                    if (string.IsNullOrEmpty(root)) continue;
+                    if (string.Equals(dir, root, StringComparison.OrdinalIgnoreCase)
+                        || dir.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return false;
             }
             catch { return false; }
+        }
+
+        /// Cleanly removes Desktop/Start Menu shortcuts, Windows startup entry, and schedules removal of the installed app folder.
+        /// Never deletes the user's recorded videos.
+        public static bool UninstallSelf()
+        {
+            try
+            {
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                        if (k != null && k.GetValue("ZergVOD") != null) k.DeleteValue("ZergVOD");
+                }
+                catch { }
+                foreach (var lnk in new[]
+                {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "ZergVOD.lnk"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ZergVOD.lnk")
+                })
+                {
+                    try { if (File.Exists(lnk)) File.Delete(lnk); } catch { }
+                }
+                string instDir = Path.GetDirectoryName(InstallPath);
+                if (IsInstalled(Application.ExecutablePath))
+                {
+                    string cmd = "/c timeout /t 2 /nobreak >nul & del /f /q \"" + InstallPath + "\" & rmdir \"" + instDir + "\"";
+                    Process.Start(new ProcessStartInfo("cmd.exe", cmd) { UseShellExecute = false, CreateNoWindow = true });
+                }
+                else if (File.Exists(InstallPath))
+                {
+                    try { File.Delete(InstallPath); Directory.Delete(instDir); } catch { }
+                }
+                Log.Info("uninstalled shortcuts and app binary (recordings preserved)");
+                return true;
+            }
+            catch (Exception e) { Log.Info("uninstall failed: " + e.Message); return false; }
         }
 
         public static bool InstallSelf(bool desktopShortcut, out string error)

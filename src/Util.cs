@@ -56,6 +56,8 @@ namespace ZergVOD
         public string OutputDeviceId { get; set; }
         public string MicDeviceId { get; set; }
         public bool MicInMix { get; set; }
+        public int MicGainDb { get; set; }
+        public int SystemGainDb { get; set; }
         public bool TrackGame { get; set; }
         public bool TrackDiscord { get; set; }
         public bool TrackTeamSpeak { get; set; }
@@ -116,6 +118,8 @@ namespace ZergVOD
             OutputDeviceId = "";
             MicDeviceId = "";
             MicInMix = true;
+            MicGainDb = 0;
+            SystemGainDb = 0;
             TrackGame = true;
             TrackDiscord = true;
             TrackTeamSpeak = true;
@@ -141,7 +145,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 7;
+        public const int CurrentVersion = 8;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -214,6 +218,12 @@ namespace ZergVOD
             {
                 // 1.9: isolated tracks are configurable; keep all on for existing installs
                 c.TrackGame = c.TrackDiscord = c.TrackTeamSpeak = c.TrackMic = true;
+                c.ConfigVersion = 7;
+            }
+            if (c.ConfigVersion < 8)
+            {
+                // 2.1: recording mic/system gain balance defaults to 0 dB (bit-identical)
+                c.MicGainDb = 0; c.SystemGainDb = 0;
                 c.ConfigVersion = CurrentVersion;
             }
             c.Save(path); // writes new keys back so friends can see every option

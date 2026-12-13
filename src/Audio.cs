@@ -600,6 +600,7 @@ namespace ZergVOD
         readonly PipeOut pSys, pGame, pDis, pTs, pMic;
         readonly bool micInMix, vad;
         readonly int systemAdvanceFrames, gameAdvanceFrames;
+        readonly int micScaleQ12, sysScaleQ12; // Q12 fixed-point gain (4096 = 0 dB); 0 extra CPU at default 0 dB
         // comms timing (optional): who was talking when; levels only, never words
         public class Talk { public DateTime Start, End; public string Who; }
         readonly List<Talk> talk = new List<Talk>();
@@ -617,6 +618,8 @@ namespace ZergVOD
         public AudioEngine(Config cfg, int fps)
         {
             micInMix = cfg.MicInMix;
+            micScaleQ12 = GainQ12(Math.Max(-12, Math.Min(12, cfg.MicGainDb)));
+            sysScaleQ12 = GainQ12(Math.Max(-12, Math.Min(6, cfg.SystemGainDb)));
             int systemMs, gameMs;
             AudioSync.Get(cfg, fps, out systemMs, out gameMs);
             systemAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, systemMs));
@@ -731,6 +734,8 @@ namespace ZergVOD
                     gotMic = mic.Buffer.Read(bMic, written);
                 }
 
+                if (gotMic && bMic != null && micScaleQ12 != 4096) ApplyGain(bMic, bytes, micScaleQ12);
+                if (sysScaleQ12 != 4096) ApplyGain(bSys, bytes, sysScaleQ12);
                 if (micInMix && gotMic && bMic != null)
                 {
                     for (int i = 0; i < bytes; i += 2)
@@ -752,6 +757,25 @@ namespace ZergVOD
                 if (pTs != null) pTs.Push(bTs);
                 if (pMic != null) pMic.Push(bMic);
                 written += PipeOut.BlockFrames;
+            }
+        }
+
+        internal static int GainQ12(int db)
+        {
+            if (db == 0) return 4096;
+            return (int)Math.Round(4096.0 * Math.Pow(10.0, db / 20.0));
+        }
+
+        /// In-place fixed-point gain scaling on s16le PCM with saturation clamping (zero allocations).
+        internal static void ApplyGain(byte[] buf, int len, int scaleQ12)
+        {
+            if (scaleQ12 == 4096 || buf == null) return;
+            for (int i = 0; i + 1 < len; i += 2)
+            {
+                int s = (short)(buf[i] | buf[i + 1] << 8);
+                int v = (s * scaleQ12) >> 12;
+                if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
+                buf[i] = (byte)v; buf[i + 1] = (byte)(v >> 8);
             }
         }
 

@@ -215,9 +215,11 @@ namespace ZergVOD
             Action<string> add = c =>
             {
                 int cq = QualityFor(c, cfg.Quality);
-                string cap = c == "h264" ? "50M" : "40M";
-                string nvenc = "-c:v " + c + "_nvenc -preset p5 -tune hq -rc vbr -cq " + cq + " -b:v 0 -maxrate " + cap + " -bufsize 80M -spatial-aq 1 -bf 0";
-                string qsv = "-c:v " + c + "_qsv -preset medium -global_quality " + (c == "av1" ? cq * 4 : cq) + " -bf 0";
+                // -bf 0 keeps DTS == PTS for VFR gfxcapture + mpegts segments (zero-copy safe, zero DTS jitter);
+                // 5 s GOP (-g Fps*5) cuts redundant IDR keyframes 2.5x without any visual quality loss.
+                string cap = c == "h264" ? "40M" : "30M";
+                string nvenc = "-c:v " + c + "_nvenc -preset p5 -tune hq -rc vbr -cq " + cq + " -b:v 0 -maxrate " + cap + " -bufsize 60M -spatial-aq 1 -bf 0";
+                string qsv = "-c:v " + c + "_qsv -preset slow -global_quality " + (c == "av1" ? cq * 4 : cq) + " -bf 0";
                 int aq = c == "av1" ? cq * 4 : cq; // AV1 AMF/QSV quality is on a 0-255 scale
                 string amf = c == "h264"
                     ? "-c:v h264_amf -quality quality -rc cqp -qp_i " + cq + " -qp_p " + (cq + 2) + " -bf 0"
@@ -892,7 +894,7 @@ namespace ZergVOD
                 foreach (var p in audio.Pipes) a.Append(" -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
                 a.Append(" -map [v]");
                 for (int i = 0; i < audio.Pipes.Length; i++) a.Append(" -map " + i + ":a");
-                a.Append(" " + pipeline.Encoder + " -g " + (Fps * 2) + " -force_key_frames \"expr:gte(t,n_forced*2)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
+                a.Append(" " + pipeline.Encoder + " -g " + (Fps * 5) + " -force_key_frames \"expr:gte(t,n_forced*5)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
                 // mix and game in stereo; enabled voice tracks (Discord, TeamSpeak, mic) in mono at speech bitrates
                 a.Append(" -c:a aac -aac_coder fast");
                 for (int i = 0; i < audio.Pipes.Length; i++)
