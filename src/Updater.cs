@@ -49,6 +49,7 @@ namespace ZergVOD
         }
 
         public static string Latest;   // newer version on GitHub, or null
+        public static string Notes;    // short release notes shown in the Recordings update card
         public static string Status = ""; // "", "downloading", "error: ..."
         static string exeUrl, shaUrl, sigUrl;
         static int installing;
@@ -93,9 +94,29 @@ namespace ZergVOD
                     }
                 if (exe == null || sha == null || sig == null) { Log.Info("update " + tag + " is missing ZergVOD.exe, its checksum or its signature: not offered"); return; }
                 exeUrl = exe; shaUrl = sha; sigUrl = sig; Latest = tag;
+                Notes = SummarizeNotes(Json.Get(d, "body") as string);
                 Log.Info("update available: " + tag);
             }
             catch (Exception e) { Log.Info("update check: " + e.Message); }
+        }
+
+        internal static string SummarizeNotes(string body)
+        {
+            if (string.IsNullOrEmpty(body)) return "";
+            var lines = new List<string>();
+            foreach (var raw in body.Replace("\r", "").Split('\n'))
+            {
+                string l = raw.Trim();
+                if (l.Length == 0) continue;
+                if (l.StartsWith("SHA-256", StringComparison.OrdinalIgnoreCase)
+                    || l.StartsWith("Check your copy", StringComparison.OrdinalIgnoreCase)
+                    || l.StartsWith("Windows may show", StringComparison.OrdinalIgnoreCase)
+                    || l.StartsWith("Click **More info**", StringComparison.OrdinalIgnoreCase)) break;
+                lines.Add(l.Replace("**", "").Replace("`", ""));
+                if (lines.Count >= 6) break;
+            }
+            string s = string.Join("\n", lines.ToArray());
+            return s.Length > 360 ? s.Substring(0, 357) + "..." : s;
         }
 
         /// Downloads and installs in the background; quit is called on success so the new copy can take over.

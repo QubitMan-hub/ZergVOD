@@ -56,6 +56,10 @@ namespace ZergVOD
         public string OutputDeviceId { get; set; }
         public string MicDeviceId { get; set; }
         public bool MicInMix { get; set; }
+        public bool TrackGame { get; set; }
+        public bool TrackDiscord { get; set; }
+        public bool TrackTeamSpeak { get; set; }
+        public bool TrackMic { get; set; }
         public bool ClipSound { get; set; }
         public string PlayerName { get; set; }
         public string Server { get; set; }
@@ -112,6 +116,10 @@ namespace ZergVOD
             OutputDeviceId = "";
             MicDeviceId = "";
             MicInMix = true;
+            TrackGame = true;
+            TrackDiscord = true;
+            TrackTeamSpeak = true;
+            TrackMic = true;
             ClipSound = true;
             PlayerName = "";
             Server = "americas";
@@ -133,7 +141,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 6;
+        public const int CurrentVersion = 7;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -200,6 +208,12 @@ namespace ZergVOD
             if (c.ConfigVersion < 6)
             {
                 c.AutoArm = false; // 1.5: recording starts and stops only with the hotkey (a setting turns automatic back on)
+                c.ConfigVersion = 6;
+            }
+            if (c.ConfigVersion < 7)
+            {
+                // 1.9: isolated tracks are configurable; keep all on for existing installs
+                c.TrackGame = c.TrackDiscord = c.TrackTeamSpeak = c.TrackMic = true;
                 c.ConfigVersion = CurrentVersion;
             }
             c.Save(path); // writes new keys back so friends can see every option

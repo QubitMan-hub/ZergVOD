@@ -19,7 +19,7 @@ namespace ZergVOD
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, limit, keepDays, minFree;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
-        Toggle micMix, sound, startup, shrink, screenFb, autoRec, updates;
+        Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
@@ -184,6 +184,11 @@ namespace ZergVOD
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
             outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds);
             micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds);
+            trGame = ToggleRow(adv, "Isolated Albion track", cfg.TrackGame);
+            trDis = ToggleRow(adv, "Isolated Discord track", cfg.TrackDiscord);
+            trTs = ToggleRow(adv, "Isolated TeamSpeak track", cfg.TrackTeamSpeak);
+            trMic = ToggleRow(adv, "Isolated Mic track", cfg.TrackMic);
+            HintIn(adv, "Mix is always recorded. Turn off isolated tracks you don't use (such as TeamSpeak) to lower CPU usage and file size.");
             screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
             HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out on the GPU when you alt-tab, at the same low CPU cost as Windowed Fullscreen.");
             var audioRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(10), 0, 0), BackColor = Theme.Bg };
@@ -365,8 +370,10 @@ namespace ZergVOD
             bool autoClips = feats["FeatAutoClips"].Checked, comms = feats["FeatComms"].Checked;
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
                 || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
-                || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "");
+                || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "")
+                || trGame.Checked != cfg.TrackGame || trDis.Checked != cfg.TrackDiscord || trTs.Checked != cfg.TrackTeamSpeak || trMic.Checked != cfg.TrackMic;
             cfg.Encoder = enc; cfg.Codec = cod; cfg.OutputDeviceId = oid; cfg.MicDeviceId = mid;
+            cfg.TrackGame = trGame.Checked; cfg.TrackDiscord = trDis.Checked; cfg.TrackTeamSpeak = trTs.Checked; cfg.TrackMic = trMic.Checked;
             cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;

@@ -521,12 +521,14 @@ namespace ZergVOD
         }
     }
 
-    /// Owns the five capture sources and paces them into the five ffmpeg pipes.
+    /// Owns the capture sources and paces active tracks into ffmpeg pipes.
+    /// Turning off unused isolated tracks skips both WASAPI capture and AAC encoding, cutting CPU and file size.
     class AudioEngine
     {
         public const int Tracks = 5;
         public static readonly string[] TrackNames = { "Mix (all + mic)", "Albion", "Discord", "TeamSpeak", "Mic" };
         readonly CaptureSource sys, game, discord, ts, mic;
+        readonly PipeOut pSys, pGame, pDis, pTs, pMic;
         readonly bool micInMix, vad;
         readonly int systemAdvanceFrames, gameAdvanceFrames;
         // comms timing (optional): who was talking when; levels only, never words
@@ -535,7 +537,10 @@ namespace ZergVOD
         readonly Talk[] open = new Talk[3];
         readonly long[] lastLoud = new long[3];
         static readonly string[] Talkers = { "Discord", "TeamSpeak", "You" };
-        public readonly PipeOut[] Pipes = new PipeOut[Tracks];
+        public readonly PipeOut[] Pipes;
+        public readonly string[] ActiveTrackNames;
+        public readonly bool[] ActiveTrackMono;
+        public readonly int[] ActiveTrackBitrateKbps;
         Thread pump;
         long originFrame;
         volatile bool stop;
@@ -548,18 +553,47 @@ namespace ZergVOD
             systemAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, systemMs));
             gameAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, gameMs));
             vad = cfg.FeatComms;
+
+            bool needGame = cfg.TrackGame;
+            bool needDis = cfg.TrackDiscord || vad;
+            bool needTs = cfg.TrackTeamSpeak || vad;
+            bool needMic = cfg.TrackMic || micInMix || vad;
+
             sys = new CaptureSource("system", SourceKind.SystemLoopback, null, cfg.OutputDeviceId);
-            game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
-            discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
-            ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
-            mic = new CaptureSource("mic", SourceKind.Microphone, null, cfg.MicDeviceId);
+            if (needGame) game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
+            if (needDis) discord = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
+            if (needTs) ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
+            if (needMic) mic = new CaptureSource("mic", SourceKind.Microphone, null, cfg.MicDeviceId);
+
             string tag = "zergvod_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
-            for (int i = 0; i < Tracks; i++) Pipes[i] = new PipeOut(tag + "_" + (i + 1));
+            var pipes = new List<PipeOut>();
+            var names = new List<string>();
+            var mono = new List<bool>();
+            var kbps = new List<int>();
+            Func<string, bool, int, PipeOut> addPipe = (label, isMono, br) =>
+            {
+                var p = new PipeOut(tag + "_" + (pipes.Count + 1));
+                pipes.Add(p); names.Add(label); mono.Add(isMono); kbps.Add(br);
+                return p;
+            };
+            pSys = addPipe(TrackNames[0], false, cfg.AudioBitrateKbps);
+            if (cfg.TrackGame) pGame = addPipe(TrackNames[1], false, 128);
+            if (cfg.TrackDiscord) pDis = addPipe(TrackNames[2], true, 80);
+            if (cfg.TrackTeamSpeak) pTs = addPipe(TrackNames[3], true, 80);
+            if (cfg.TrackMic) pMic = addPipe(TrackNames[4], true, 80);
+            Pipes = pipes.ToArray();
+            ActiveTrackNames = names.ToArray();
+            ActiveTrackMono = mono.ToArray();
+            ActiveTrackBitrateKbps = kbps.ToArray();
         }
 
         public DateTime Start()
         {
-            sys.Start(); game.Start(); discord.Start(); ts.Start(); mic.Start();
+            sys.Start();
+            if (game != null) game.Start();
+            if (discord != null) discord.Start();
+            if (ts != null) ts.Start();
+            if (mic != null) mic.Start();
             stop = false;
             DateTime origin = ProcessScan.PreciseUtcNow();
             originFrame = PcmBuffer.NowFrame();
@@ -570,12 +604,19 @@ namespace ZergVOD
 
         public string Describe()
         {
-            return "albion " + game.Status + ", discord " + discord.Status + ", ts " + ts.Status + ", mic " + mic.Status;
+            return "albion " + (game != null ? game.Status : "off")
+                + ", discord " + (discord != null ? discord.Status : "off")
+                + ", ts " + (ts != null ? ts.Status : "off")
+                + ", mic " + (mic != null ? mic.Status : "off");
         }
 
         void Pump()
         {
             long written = originFrame;
+            const int bytes = PipeOut.BlockFrames * 4;
+            byte[] scratchDis = discord != null && pDis == null ? new byte[bytes] : null;
+            byte[] scratchTs = ts != null && pTs == null ? new byte[bytes] : null;
+            byte[] scratchMic = mic != null && pMic == null ? new byte[bytes] : null;
             while (!stop)
             {
                 // Allow 120 ms for device packets to arrive. Their sample timestamps remain unchanged.
@@ -585,15 +626,37 @@ namespace ZergVOD
                 // history supplies recent audio; any older missing samples are emitted as silence.
                 // Beyond the pipe queue's 90-second capacity, resume at the live position.
                 if (due > 90L * 48000) written += due - PipeOut.BlockFrames;
-                const int bytes = PipeOut.BlockFrames * 4;
-                var bSys = Pipes[0].RentBlock(); var bGame = Pipes[1].RentBlock();
-                var bDis = Pipes[2].RentBlock(); var bTs = Pipes[3].RentBlock(); var bMic = Pipes[4].RentBlock();
+                var bSys = pSys.RentBlock();
                 sys.Buffer.Read(bSys, written + systemAdvanceFrames);
-                game.Buffer.Read(bGame, written + gameAdvanceFrames);
-                bool gotDis = discord.Buffer.Read(bDis, written);
-                bool gotTs = ts.Buffer.Read(bTs, written);
-                bool gotMic = mic.Buffer.Read(bMic, written);
-                if (micInMix && gotMic)
+
+                byte[] bGame = pGame != null ? pGame.RentBlock() : null;
+                if (bGame != null && game != null) game.Buffer.Read(bGame, written + gameAdvanceFrames);
+
+                byte[] bDis = pDis != null ? pDis.RentBlock() : scratchDis;
+                bool gotDis = false;
+                if (bDis != null && discord != null)
+                {
+                    if (pDis == null) Array.Clear(bDis, 0, bytes);
+                    gotDis = discord.Buffer.Read(bDis, written);
+                }
+
+                byte[] bTs = pTs != null ? pTs.RentBlock() : scratchTs;
+                bool gotTs = false;
+                if (bTs != null && ts != null)
+                {
+                    if (pTs == null) Array.Clear(bTs, 0, bytes);
+                    gotTs = ts.Buffer.Read(bTs, written);
+                }
+
+                byte[] bMic = pMic != null ? pMic.RentBlock() : scratchMic;
+                bool gotMic = false;
+                if (bMic != null && mic != null)
+                {
+                    if (pMic == null) Array.Clear(bMic, 0, bytes);
+                    gotMic = mic.Buffer.Read(bMic, written);
+                }
+
+                if (micInMix && gotMic && bMic != null)
                 {
                     for (int i = 0; i < bytes; i += 2)
                     {
@@ -602,8 +665,17 @@ namespace ZergVOD
                         bSys[i] = (byte)s; bSys[i + 1] = (byte)(s >> 8);
                     }
                 }
-                if (vad) { Detect(0, bDis, bytes, gotDis); Detect(1, bTs, bytes, gotTs); Detect(2, bMic, bytes, gotMic); }
-                Pipes[0].Push(bSys); Pipes[1].Push(bGame); Pipes[2].Push(bDis); Pipes[3].Push(bTs); Pipes[4].Push(bMic);
+                if (vad)
+                {
+                    if (bDis != null) Detect(0, bDis, bytes, gotDis);
+                    if (bTs != null) Detect(1, bTs, bytes, gotTs);
+                    if (bMic != null) Detect(2, bMic, bytes, gotMic);
+                }
+                pSys.Push(bSys);
+                if (pGame != null) pGame.Push(bGame);
+                if (pDis != null) pDis.Push(bDis);
+                if (pTs != null) pTs.Push(bTs);
+                if (pMic != null) pMic.Push(bMic);
                 written += PipeOut.BlockFrames;
             }
         }
@@ -654,7 +726,11 @@ namespace ZergVOD
         {
             stop = true;
             if (pump != null) pump.Join(1000);
-            sys.Stop(); game.Stop(); discord.Stop(); ts.Stop(); mic.Stop();
+            sys.Stop();
+            if (game != null) game.Stop();
+            if (discord != null) discord.Stop();
+            if (ts != null) ts.Stop();
+            if (mic != null) mic.Stop();
             foreach (var p in Pipes) p.Close();
         }
 

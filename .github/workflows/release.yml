@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -71,8 +71,11 @@ jobs:
           SIZE: ${{ steps.sum.outputs.size }}
         shell: pwsh
         run: |
+          $prev = git describe --tags --abbrev=0 "$env:GITHUB_REF_NAME^" 2>$null
+          $changes = if ($prev) { (git log "$prev..$env:GITHUB_REF_NAME" --no-merges --pretty=format:"- %s") -join "`n" } else { "" }
+          $whatsNew = if ($changes) { "## What's new`n$changes`n`n" } else { "" }
           $notes = @"
-          ZergVOD.exe ($env:SIZE KB). Needs FFmpeg: ``winget install Gyan.FFmpeg``.
+          ${whatsNew}ZergVOD.exe ($env:SIZE KB). Needs FFmpeg: ``winget install Gyan.FFmpeg`` (or click **Install FFmpeg** in Settings).
 
           SHA-256: ``$env:SHA``
 

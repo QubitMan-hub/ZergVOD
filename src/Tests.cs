@@ -127,6 +127,10 @@ namespace ZergVOD
             File.WriteAllText(f, "{\"ConfigVersion\":6,\"Fps\":30,\"AutoArm\":true,\"CheckUpdates\":false}");
             c = Config.Load(f);
             Check("current settings left alone", c.Fps == 30 && c.AutoArm && !c.CheckUpdates);
+            Check("v6 migrates isolated tracks to enabled", c.ConfigVersion == Config.CurrentVersion && c.TrackGame && c.TrackDiscord && c.TrackTeamSpeak && c.TrackMic);
+            File.WriteAllText(f, "{\"ConfigVersion\":7,\"TrackTeamSpeak\":false,\"TrackMic\":false}");
+            c = Config.Load(f);
+            Check("v7 keeps pruned tracks off", c.TrackGame && c.TrackDiscord && !c.TrackTeamSpeak && !c.TrackMic);
             File.WriteAllText(f, "{ not json");
             c = Config.Load(f);
             Check("broken file falls back to defaults", !c.AutoArm && c.CheckUpdates);
@@ -148,6 +152,13 @@ namespace ZergVOD
             Check("process match exact", ProcessScan.Matches("Albion-Online.exe", "Albion-Online.exe"));
             Check("process match ignores BattlEye wrapper", !ProcessScan.Matches("Albion-Online_BE.exe", "Albion-Online.exe"));
             Check("process match wildcard list", ProcessScan.Matches("DiscordPTB.exe", "Discord*.exe;ts3client_win64.exe"));
+            string titles = Ff.TrackTitles(new[] { "Mix (all + mic)", "Albion", "Discord" });
+            Check("custom track titles count", titles.Contains("-metadata:s:a:0") && titles.Contains("-metadata:s:a:2") && !titles.Contains("-metadata:s:a:3"), titles);
+            string notes = Updater.SummarizeNotes("## What's new\n- **Zero-copy GPU** mask\n- `Audio` picker\n\nSHA-256: deadbeef\nWindows may show...");
+            Check("update notes strip sha & smartscreen", notes.Contains("Zero-copy GPU mask") && !notes.Contains("deadbeef") && !notes.Contains("Windows may show"), notes);
+            var plan = Share.Plan(30, 10, 1080);
+            Check("share plan 30s 10MB", plan != null && (int)plan["h"] == 720 && (int)plan["videoK"] > 2000);
+            Check("share plan rejects impossible budget", Share.Plan(600, 10, 1080) == null);
         }
     }
 }
