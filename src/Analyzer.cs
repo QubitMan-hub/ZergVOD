@@ -174,6 +174,7 @@ namespace ZergVOD
             DateTime start = DateTime.Parse(Json.Str(side, "startUtc"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
             double dur = Json.Num(side, "durationSeconds");
             if (Ff.Ffmpeg == null) Ff.Locate(cfg);
+            if (Ff.Ffmpeg == null) { Log.Info("analyze: FFmpeg not found"); return null; }
 
             string myId = null;
             if (!string.IsNullOrEmpty(cfg.PlayerName)) { Albion.Poll(cfg); myId = Albion.PlayerId(cfg); }

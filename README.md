@@ -19,9 +19,9 @@ VOD review built from the public killboard: every kill and death becomes a chapt
 | Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
 | Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
 | Cape | **Discord Herald** | Posts a kill card and the clip to your channel |
-| Mount | **Featherweight** | 0.01% CPU while waiting, ~5% while recording (even in exclusive fullscreen), a 405 KB exe |
+| Mount | **Featherweight** | 0.01% CPU while waiting, ~4–5% while recording (even in exclusive fullscreen), a single ~420 KB exe |
 
-Five audio tracks (mix, Albion, Discord, TeamSpeak, mic), any display mode including exclusive fullscreen across Steam, the native client, and Epic Games, and zero-copy GPU encoding (NVIDIA, Intel, AMD) at 60 fps. Optional features are off until you turn them on.
+Up to five isolated audio tracks (mix, Albion, Discord, TeamSpeak, mic — prune unused tracks any time), any display mode including exclusive fullscreen across Steam, the native client, and Epic Games, headset-friendly Hi-Fi audio, instant-start playback, and zero-copy GPU encoding (NVIDIA, Intel, AMD) at 60 fps. Optional features are off until you turn them on.
 
 ## Code of honour
 
@@ -31,9 +31,9 @@ it works out is shown **after the fight**, never during it. [The details](docs/G
 
 ## Enter the zone
 
-1. [Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe) and get FFmpeg: `winget install Gyan.FFmpeg`
-2. Run it. Enter your character and server, then press **Start**.
-3. In Albion, press **Alt+F9** to start recording and **Alt+F9** to stop. Open ZergVOD any time to see your recordings.
+1. Click the **Download** button above (or [Download ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe)) and run it.
+2. On first run, click **Install FFmpeg (one click)** if prompted (no terminal or admin prompt needed), enter your character and server, and press **Start**. ZergVOD installs itself cleanly and adds Desktop + Start Menu shortcuts automatically.
+3. In Albion, press **Alt+F9** to start recording and **Alt+F9** to stop. Press **Alt+F10** while recording to save a 2-minute clip, or open ZergVOD any time to review, draw callouts, and share to Discord.
 
 Windows may warn that the exe is unsigned: **More info > Run anyway**, or check its SHA-256 on the
 [release page](https://github.com/QubitMan-hub/ZergVOD/releases).

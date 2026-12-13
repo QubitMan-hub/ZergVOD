@@ -75,7 +75,7 @@ jobs:
           $changes = if ($prev) { (git log "$prev..$env:GITHUB_REF_NAME" --no-merges --pretty=format:"- %s") -join "`n" } else { "" }
           $whatsNew = if ($changes) { "## What's new`n$changes`n`n" } else { "" }
           $notes = @"
-          ${whatsNew}ZergVOD.exe ($env:SIZE KB). Needs FFmpeg: ``winget install Gyan.FFmpeg`` (or click **Install FFmpeg** in Settings).
+          ${whatsNew}ZergVOD.exe ($env:SIZE KB) — single portable Windows 10/11 executable. On first run, click **Install FFmpeg (one click)** if you don't already have FFmpeg (no terminal or admin prompt needed), or run ``winget install Gyan.FFmpeg``.
 
           SHA-256: ``$env:SHA``
 

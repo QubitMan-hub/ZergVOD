@@ -36,6 +36,7 @@ namespace ZergVOD
                 Try("signatures", Signatures);
                 Try("settings migration", () => Migration(tmp));
                 Try("encoder & capture helpers", EncoderHelpers);
+                Try("v2 production hardening", () => ProductionChecks(tmp));
             }
             finally { try { Directory.Delete(tmp, true); } catch { } }
             log.AppendLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
@@ -159,6 +160,65 @@ namespace ZergVOD
             var plan = Share.Plan(30, 10, 1080);
             Check("share plan 30s 10MB", plan != null && (int)plan["h"] == 720 && (int)plan["videoK"] > 2000);
             Check("share plan rejects impossible budget", Share.Plan(600, 10, 1080) == null);
+        }
+
+        static void ProductionChecks(string tmp)
+        {
+            // Library.ResolveSafePath: trailing slash roots + traversal rejection
+            string relId = Convert.ToBase64String(Encoding.UTF8.GetBytes("Sessions\\test.mp4")).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            string resolved = Library.ResolveSafePath(tmp + "\\", relId);
+            Check("ResolveSafePath handles trailing backslash root", resolved != null && resolved.EndsWith("\\Sessions\\test.mp4", StringComparison.OrdinalIgnoreCase), resolved);
+            string escId = Convert.ToBase64String(Encoding.UTF8.GetBytes("..\\outside.mp4")).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            Check("ResolveSafePath blocks path traversal", Library.ResolveSafePath(tmp, escId) == null);
+            Check("ResolveSafePath handles invalid base64", Library.ResolveSafePath(tmp, "%%%") == null);
+
+            // Prices.ParseCache: JavaScriptSerializer returns object[], not ArrayList
+            var parsedPrices = Prices.ParseCache("{\"americas|T4_MAIN_SWORD|1\":[12500,1700000000]}");
+            Check("prices disk cache parses object[] entries", parsedPrices.ContainsKey("americas|T4_MAIN_SWORD|1") && parsedPrices["americas|T4_MAIN_SWORD|1"][0] == 12500);
+
+            // RestartGuard: negative TickCount (>24.8 days Windows uptime) still allows first restart, then enforces backoff & cap
+            var rg = new RestartGuard { Max = 3, WindowMs = 60000, BaseDelayMs = 5000 };
+            int t0 = -1000000;
+            Check("RestartGuard allows first restart under negative TickCount", rg.Allow(t0));
+            Check("RestartGuard backs off immediately after first restart", !rg.Allow(t0 + 1000));
+            Check("RestartGuard allows second restart after backoff", rg.Allow(t0 + 6000));
+            Check("RestartGuard allows third restart after doubled backoff", rg.Allow(t0 + 20000));
+            Check("RestartGuard trips at Max", !rg.Allow(t0 + 50000) && rg.Tripped);
+            rg.Reset();
+            Check("RestartGuard resets cleanly", !rg.Tripped && rg.Allow(t0 + 60000));
+
+            // Headset Hi-Fi detection
+            Check("SameHeadset detects USB Plantronics headset", AudioEngine.SameHeadset("Headset Earphone (Plantronics Blackwire 5220 Series)", "Headset Microphone (Plantronics Blackwire 5220 Series)"));
+            Check("SameHeadset ignores separate speakers and laptop mic", !AudioEngine.SameHeadset("Speakers (Realtek Audio)", "Microphone Array (Intel Smart Sound)"));
+
+            // Hotkey parser
+            int mods, vk;
+            Check("hotkey Alt+F9 parses", HotkeyWindow.Parse("Alt+F9", out mods, out vk) && mods == 1 && vk == (int)System.Windows.Forms.Keys.F9);
+            Check("hotkey Ctrl+Shift+A parses", HotkeyWindow.Parse("Ctrl+Shift+A", out mods, out vk) && mods == 6 && vk == (int)System.Windows.Forms.Keys.A);
+            Check("hotkey None returns false", !HotkeyWindow.Parse("None", out mods, out vk));
+
+            // Webhook validation & Activities
+            Check("webhook accepts discord.com", Webhook.Valid("https://discord.com/api/webhooks/123456789/abc_DEF-123"));
+            Check("webhook rejects arbitrary URL", !Webhook.Valid("https://example.com/api/webhooks/1/a"));
+            var cfg = new Config { FeatActivities = true, Activity = "hellgate", BufferSeconds = 120 };
+            Check("activity hellgate clip length & auto-session", Activities.ClipSeconds(cfg) == 60 && Activities.StartsSession(cfg));
+            cfg.FeatActivities = false;
+            Check("disabled activity uses BufferSeconds", Activities.ClipSeconds(cfg) == 120 && !Activities.StartsSession(cfg));
+
+            // Installer path heuristics
+            string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "ZergVOD.exe");
+            Check("Installer suggests install from Downloads", Installer.ShouldSuggestInstall(dl));
+            Check("Installer does not suggest install when already installed", !Installer.ShouldSuggestInstall(Installer.InstallPath));
+            Check("Installer respects custom portable folder", !Installer.ShouldSuggestInstall(@"C:\Games\ZergVOD\ZergVOD.exe"));
+
+            // AudioEngine track pruning (no Start() called; verify pipe layout and close cleanly)
+            var prunedCfg = new Config { TrackGame = true, TrackDiscord = false, TrackTeamSpeak = false, TrackMic = true, MicDeviceId = "none" };
+            var ae = new AudioEngine(prunedCfg, 60);
+            try
+            {
+                Check("pruned tracks + mic none creates 2 pipes (Mix + Albion)", ae.ActiveTrackNames.Length == 2 && ae.ActiveTrackNames[0].StartsWith("Mix") && ae.ActiveTrackNames[1] == "Albion", string.Join(",", ae.ActiveTrackNames));
+            }
+            finally { ae.Stop(); }
         }
     }
 }

@@ -827,7 +827,8 @@ const Shr = (() => {
     if (Ink.on) Ink.exit();
     on = true; done = null; v().pause();
     const n = (cur.tracks || []).length;
-    if (!tracks) tracks = n > 1 ? [...Array(n).keys()].slice(1) : [0];
+    const hasGame = (cur.tracks || []).some(x => /^albion/i.test(x));
+    if (!tracks) tracks = n > 1 && hasGame ? [...Array(n).keys()].slice(1) : [0];
     const t = v().currentTime, D = dur();
     if (cur.kind === 'clip' && D <= 120) set(0, D);
     else { const f = fightNear(t); if (f && t >= f.t - 25 && t <= f.t + 8) set(f.t - 25, f.t + 8); else set(t - 20, t + 10); }
@@ -853,8 +854,10 @@ const Shr = (() => {
       <button class="chip" data-p="around" title="20 s before to 10 s after where you are">Around here</button>
       ${dur() <= 600 ? '<button class="chip" data-p="all">Whole ' + (cur.kind === 'clip' ? 'clip' : 'video') + '</button>' : ''}
       <button class="tool" id="sPrev" title="Play just this part">${previewing ? 'Stop' : 'Preview'}</button></div>`;
-    if (names.length > 1) h += `<div class="drow"><span class="lab">Audio</span>` + names.slice(1).map((n, i) =>
-      `<button class="chip" data-tr="${i + 1}" aria-pressed="${tracks.includes(i + 1)}">${esc(n)}</button>`).join('') + '</div>';
+    const hasGame = names.some(x => /^albion/i.test(x));
+    if (names.length > 1) h += `<div class="drow"><span class="lab">Audio</span>` + (hasGame ? names.slice(1).map((n, i) =>
+      `<button class="chip" data-tr="${i + 1}" aria-pressed="${tracks.includes(i + 1)}">${esc(n)}</button>`).join('') : names.map((n, i) =>
+      `<button class="chip" data-tr="${i}" aria-pressed="${tracks.includes(i)}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('')) + '</div>';
     h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[1]} &middot; ${z[0]} MB</button>`).join('');
     if (nCall) h += `<span class="sep"></span><button class="chip" id="sFz" aria-pressed="${freeze}" title="Freeze 3 s on each drawing so people can read it">Pause on drawings (${nCall})</button>`;
     h += '</div>';

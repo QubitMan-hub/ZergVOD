@@ -50,6 +50,7 @@ namespace ZergVOD
         object Activate(ref Guid iid, int clsCtx, IntPtr activationParams);
         void OpenPropertyStore(int access, out IPropertyStore store);
         void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out uint state);
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -316,20 +317,45 @@ namespace ZergVOD
 
         internal static string ResolvedDeviceId(int dataFlow, string preferredId)
         {
-            if (!string.IsNullOrEmpty(preferredId))
-            {
-                foreach (var d in ListDevices(dataFlow))
-                    if (string.Equals(d.Key, preferredId, StringComparison.OrdinalIgnoreCase)) return d.Key;
-            }
+            IMMDeviceEnumerator en = null;
             try
             {
-                var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                if (!string.IsNullOrEmpty(preferredId))
+                {
+                    IMMDevice pref = null;
+                    try
+                    {
+                        pref = en.GetDevice(preferredId);
+                        uint state;
+                        if (pref != null && pref.GetState(out state) == 0 && state == 1 /* DEVICE_STATE_ACTIVE */)
+                        {
+                            string pid; pref.GetId(out pid);
+                            return pid;
+                        }
+                    }
+                    catch { }
+                    finally { if (pref != null) Marshal.ReleaseComObject(pref); }
+                }
                 IMMDevice dev = en.GetDefaultAudioEndpoint(dataFlow, 0);
-                string id; dev.GetId(out id);
-                Marshal.ReleaseComObject(dev); Marshal.ReleaseComObject(en);
-                return id;
+                try
+                {
+                    string id; dev.GetId(out id);
+                    return id;
+                }
+                finally { Marshal.ReleaseComObject(dev); }
             }
             catch { return null; } // no device at all right now
+            finally { if (en != null) Marshal.ReleaseComObject(en); }
+        }
+
+        internal static string DeviceName(int dataFlow, string deviceId)
+        {
+            string id = ResolvedDeviceId(dataFlow, deviceId);
+            if (string.IsNullOrEmpty(id)) return null;
+            foreach (var d in ListDevices(dataFlow))
+                if (string.Equals(d.Key, id, StringComparison.OrdinalIgnoreCase)) return d.Value;
+            return null;
         }
 
         static IAudioClient ActivateDevice(int dataFlow, string deviceId)
@@ -428,7 +454,7 @@ namespace ZergVOD
                         int nextCheck = Environment.TickCount + 2000;
                         while (!stop)
                         {
-                            ev.WaitOne(20);
+                            ev.WaitOne(100);
                             int frames;
                             while (cc.GetNextPacketSize(out frames) == 0 && frames > 0)
                             {
@@ -665,7 +691,12 @@ namespace ZergVOD
             {
                 // Allow 120 ms for device packets to arrive. Their sample timestamps remain unchanged.
                 long due = PcmBuffer.NowFrame() - 5760 - Math.Max(0, Math.Max(systemAdvanceFrames, gameAdvanceFrames)) - written;
-                if (due < PipeOut.BlockFrames) { Thread.Sleep(10); continue; }
+                if (due < PipeOut.BlockFrames)
+                {
+                    int waitMs = Math.Max(1, Math.Min(15, (int)((PipeOut.BlockFrames - due) / 48)));
+                    Thread.Sleep(waitMs);
+                    continue;
+                }
                 // Catch up in timestamp order after a scheduler stall. The two-second sample
                 // history supplies recent audio; any older missing samples are emitted as silence.
                 // Beyond the pipe queue's 90-second capacity, resume at the live position.
@@ -815,16 +846,38 @@ namespace ZergVOD
                     }
                     return label + ": capturing (quiet right now)";
                 };
-                return string.Join("\n", new[]
+                var lines = new List<string>
                 {
                     describe(sSys, "Output audio"),
                     describe(sMic, "Microphone"),
                     describe(sGame, "Albion"),
                     describe(sDis, "Discord"),
                     describe(sTs, "TeamSpeak")
-                });
+                };
+                if (!micOff)
+                {
+                    string outName = CaptureSource.DeviceName(0, outputId), micName = CaptureSource.DeviceName(1, micId);
+                    if (SameHeadset(outName, micName))
+                        lines.Add("\nTip: Output and Microphone are on the same headset (" + outName + "). If Albion audio changes while recording, pick your PC mic or \"None\" under Microphone.");
+                }
+                return string.Join("\n", lines.ToArray());
             }
             finally { sSys.Stop(); if (sMic != null) sMic.Stop(); sGame.Stop(); sDis.Stop(); sTs.Stop(); }
+        }
+
+        internal static bool SameHeadset(string outputName, string micName)
+        {
+            if (string.IsNullOrEmpty(outputName) || string.IsNullOrEmpty(micName)) return false;
+            int a0 = outputName.IndexOf('('), a1 = outputName.LastIndexOf(')');
+            int b0 = micName.IndexOf('('), b1 = micName.LastIndexOf(')');
+            string a = a0 >= 0 && a1 > a0 ? outputName.Substring(a0 + 1, a1 - a0 - 1).Trim() : outputName.Trim();
+            string b = b0 >= 0 && b1 > b0 ? micName.Substring(b0 + 1, b1 - b0 - 1).Trim() : micName.Trim();
+            if (a.Length < 4 || b.Length < 4) return false;
+            if (!string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return false;
+            string low = (outputName + " " + micName).ToLowerInvariant();
+            return low.Contains("headset") || low.Contains("hands-free") || low.Contains("airpods")
+                || low.Contains("bluetooth") || low.Contains("plantronics") || low.Contains("poly")
+                || low.Contains("jabra") || low.Contains("earphone") || low.Contains("buds");
         }
     }
 }

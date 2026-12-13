@@ -16,7 +16,7 @@ namespace ZergVOD
         /// True if a restart may happen now. False while backing off, or for good once tripped.
         public bool Allow(int now)
         {
-            if (Tripped || now - next < 0) return false;
+            if (Tripped || (times.Count > 0 && now - next < 0)) return false;
             times.RemoveAll(x => now - x > WindowMs);
             if (times.Count >= Max) { Tripped = true; return false; }
             times.Add(now);

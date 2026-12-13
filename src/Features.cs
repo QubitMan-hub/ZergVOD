@@ -33,7 +33,8 @@ namespace ZergVOD
 
         public static HttpWebRequest Request(Config cfg, string url)
         {
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | (SecurityProtocolType)12288; } // TLS 1.2 + 1.3
+            catch { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; }
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = cfg.UserAgent;
             req.Timeout = 60000; req.ReadWriteTimeout = 60000;
@@ -79,14 +80,27 @@ namespace ZergVOD
 
         static double Now { get { return (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds; } }
 
+        internal static Dictionary<string, double[]> ParseCache(string json)
+        {
+            var res = new Dictionary<string, double[]>();
+            var d = Json.Parse(json) as Dictionary<string, object>;
+            if (d == null) return res;
+            foreach (var kv in d)
+            {
+                var a = kv.Value as IList;
+                if (a != null && a.Count == 2)
+                    res[kv.Key] = new[] { Convert.ToDouble(a[0], CultureInfo.InvariantCulture), Convert.ToDouble(a[1], CultureInfo.InvariantCulture) };
+            }
+            return res;
+        }
+
         static void Load()
         {
             if (loaded) return;
             loaded = true;
             try
             {
-                var d = Json.Parse(File.ReadAllText(PathOf)) as Dictionary<string, object>;
-                if (d != null) foreach (var kv in d) { var a = kv.Value as ArrayList; if (a != null && a.Count == 2) cache[kv.Key] = new[] { Convert.ToDouble(a[0], CultureInfo.InvariantCulture), Convert.ToDouble(a[1], CultureInfo.InvariantCulture) }; }
+                foreach (var kv in ParseCache(File.ReadAllText(PathOf))) cache[kv.Key] = kv.Value;
             }
             catch { }
         }
@@ -262,7 +276,7 @@ namespace ZergVOD
         readonly Config cfg;
         readonly Recorder rec;
         readonly HashSet<string> done = new HashSet<string>();
-        int next, busy;
+        int next = Environment.TickCount, busy;
 
         public Killboard(Config cfg, Recorder rec) { this.cfg = cfg; this.rec = rec; }
 
@@ -593,6 +607,7 @@ namespace ZergVOD
                 try
                 {
                     if (System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online || IdleSeconds() < 600) return;
+                    if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return;
                     string enc = HevcEncoder(cfg.Quality + 2);
                     if (enc == null) return;
                     var f = Videos(cfg, "Sessions").Where(v => (DateTime.Now - v.LastWriteTime).TotalDays >= cfg.ShrinkAfterDays && !v.Name.EndsWith(".tmp.mp4")).OrderBy(v => v.LastWriteTime)
