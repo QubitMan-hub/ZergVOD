@@ -53,6 +53,8 @@ namespace ZergVOD
         public string HotkeyMarker { get; set; }
         public string DiscordExe { get; set; }
         public string TeamSpeakExe { get; set; }
+        public string OutputDeviceId { get; set; }
+        public string MicDeviceId { get; set; }
         public bool MicInMix { get; set; }
         public bool ClipSound { get; set; }
         public string PlayerName { get; set; }
@@ -107,6 +109,8 @@ namespace ZergVOD
             HotkeyMarker = "Alt+F8";
             DiscordExe = "Discord*.exe";
             TeamSpeakExe = "ts3client_win64.exe;TeamSpeak.exe";
+            OutputDeviceId = "";
+            MicDeviceId = "";
             MicInMix = true;
             ClipSound = true;
             PlayerName = "";
@@ -304,12 +308,55 @@ namespace ZergVOD
                 return recentSnapshot;
             }
         }
+        static readonly Dictionary<string, Regex> rxCache = new Dictionary<string, Regex>(StringComparer.Ordinal);
         static Regex Pattern(string patterns)
         {
-            var parts = new List<string>();
-            foreach (var p in patterns.Split(';'))
-                if (p.Trim().Length > 0) parts.Add("^" + Regex.Escape(p.Trim()).Replace("\\*", ".*").Replace("\\?", ".") + "$");
-            return new Regex(string.Join("|", parts.ToArray()), RegexOptions.IgnoreCase);
+            lock (snapshotLock)
+            {
+                Regex rx;
+                if (rxCache.TryGetValue(patterns, out rx)) return rx;
+                var parts = new List<string>();
+                foreach (var p in patterns.Split(';'))
+                    if (p.Trim().Length > 0) parts.Add("^" + Regex.Escape(p.Trim()).Replace("\\*", ".*").Replace("\\?", ".") + "$");
+                rx = new Regex(string.Join("|", parts.ToArray()), RegexOptions.IgnoreCase | RegexOptions.Compiled);
+                rxCache[patterns] = rx;
+                return rx;
+            }
+        }
+
+        /// True if an exe filename (e.g. "Albion-Online.exe") matches semicolon-separated wildcard patterns.
+        public static bool Matches(string exeName, string patterns)
+        {
+            if (string.IsNullOrEmpty(exeName) || string.IsNullOrEmpty(patterns)) return false;
+            return Pattern(patterns).IsMatch(exeName);
+        }
+
+        /// Returns all PIDs whose exe name matches the patterns (uses Toolhelp snapshot, zero OpenProcess on game).
+        public static HashSet<int> FindMatchingPids(string patterns)
+        {
+            var pids = new HashSet<int>();
+            if (string.IsNullOrEmpty(patterns)) return pids;
+            var rx = Pattern(patterns);
+            foreach (var e in CurrentSnapshot())
+                if (rx.IsMatch(e.Value.Value)) pids.Add(e.Key);
+            return pids;
+        }
+
+        /// Looks up a process's exe filename from the Toolhelp snapshot without opening a process handle.
+        public static string GetExeName(int pid)
+        {
+            if (pid <= 0) return null;
+            foreach (var e in CurrentSnapshot())
+                if (e.Key == pid) return e.Value.Value;
+            return null;
+        }
+
+        /// High-precision UTC timestamp (<1 us on Win8/10/11) so audio origin matches FFmpeg's wall clock accurately.
+        [DllImport("kernel32.dll")] static extern void GetSystemTimePreciseAsFileTime(out long fileTime);
+        public static DateTime PreciseUtcNow()
+        {
+            try { long ft; GetSystemTimePreciseAsFileTime(out ft); return DateTime.FromFileTimeUtc(ft); }
+            catch { return DateTime.UtcNow; }
         }
 
         /// Returns the top-most process of the matching tree with the most matching descendants (0 = none).

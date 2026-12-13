@@ -35,6 +35,7 @@ namespace ZergVOD
                 Try("chapters", () => Chapters(tmp));
                 Try("signatures", Signatures);
                 Try("settings migration", () => Migration(tmp));
+                Try("encoder & capture helpers", EncoderHelpers);
             }
             finally { try { Directory.Delete(tmp, true); } catch { } }
             log.AppendLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
@@ -129,6 +130,24 @@ namespace ZergVOD
             File.WriteAllText(f, "{ not json");
             c = Config.Load(f);
             Check("broken file falls back to defaults", !c.AutoArm && c.CheckUpdates);
+        }
+
+        static void EncoderHelpers()
+        {
+            Check("qsv family", Ff.EncoderFamily(new Pipeline("h264-qsv-zerocopy", "", "")) == "qsv");
+            Check("nvenc family", Ff.EncoderFamily(new Pipeline("hevc-nvenc-zerocopy", "", "")) == "nvenc");
+            Check("amf family", Ff.EncoderFamily(new Pipeline("av1-amf-zerocopy", "", "")) == "amf");
+            Check("x264 family", Ff.EncoderFamily(new Pipeline("h264-x264", "", "")) == "x264");
+            Check("friendly qsv", Ff.FriendlyName("h264-qsv-zerocopy") == "Intel Quick Sync · H.264", Ff.FriendlyName("h264-qsv-zerocopy"));
+            Check("friendly nvenc hevc", Ff.FriendlyName("hevc-nvenc-zerocopy") == "NVIDIA NVENC · HEVC", Ff.FriendlyName("hevc-nvenc-zerocopy"));
+            Check("friendly x264", Ff.FriendlyName("h264-x264") == "CPU (x264)", Ff.FriendlyName("h264-x264"));
+            var f1 = Recorder.FitDimensions(new System.Drawing.Size(1921, 1081));
+            Check("fit rounds odd down to even", f1.Width == 1920 && f1.Height == 1080, f1.ToString());
+            var f2 = Recorder.FitDimensions(new System.Drawing.Size(5120, 1440));
+            Check("fit clamps ultrawide to 4096", f2.Width == 4096 && f2.Height == 1152, f2.ToString());
+            Check("process match exact", ProcessScan.Matches("Albion-Online.exe", "Albion-Online.exe"));
+            Check("process match ignores BattlEye wrapper", !ProcessScan.Matches("Albion-Online_BE.exe", "Albion-Online.exe"));
+            Check("process match wildcard list", ProcessScan.Matches("DiscordPTB.exe", "Discord*.exe;ts3client_win64.exe"));
         }
     }
 }

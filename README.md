@@ -19,10 +19,9 @@ VOD review built from the public killboard: every kill and death becomes a chapt
 | Armor | **Silver Ledger** | Prices the gear you lost and destroyed with Albion Data Project prices |
 | Shoes | **Battle Scribe** | Links ZvZ battle reports and your guild's deaths to the session |
 | Cape | **Discord Herald** | Posts a kill card and the clip to your channel |
-| Mount | **Featherweight** | 0.01% CPU while waiting, about 6% while recording, a 370 KB exe |
+| Mount | **Featherweight** | 0.01% CPU while waiting, ~5% while recording (even in exclusive fullscreen), a 405 KB exe |
 
-Five audio tracks (mix, Albion, Discord, TeamSpeak, mic), any display mode including exclusive fullscreen, and
-GPU encoding (NVIDIA, Intel, AMD) at 60 fps. Optional features are off until you turn them on.
+Five audio tracks (mix, Albion, Discord, TeamSpeak, mic), any display mode including exclusive fullscreen across Steam, the native client, and Epic Games, and zero-copy GPU encoding (NVIDIA, Intel, AMD) at 60 fps. Optional features are off until you turn them on.
 
 ## Code of honour
 

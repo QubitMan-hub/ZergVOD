@@ -32,8 +32,8 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 | **Alt+F10** | While recording, save the last 2 minutes as a clip (you hear a short sound) |
 | **Alt+F8** | Drop a marker, which becomes a chapter in the video |
 
-- **Fullscreen** works. Albion's **Fullscreen Window** mode is the lightest for ZergVOD. In exclusive **Fullscreen** it switches to recording the screen by itself and masks the picture after it detects that Albion lost focus; that costs more CPU (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
-- **Tray icon:** grey means ready (press Alt+F9 to record), red means recording. If you turn on **Always keep the last 2 minutes while Albion is open** in Settings, green means it is keeping them: Alt+F10 then saves a clip at any time, without a session, at the cost of about 6% CPU the whole time Albion is open. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
+- **Fullscreen** works. Albion's **Fullscreen Window** mode and exclusive **Fullscreen** mode both run zero-copy on the GPU. In exclusive **Fullscreen**, ZergVOD switches to recording the monitor and swaps to a GPU-resident black frame within ~50 ms whenever Albion loses focus, keeping CPU usage just as low as Windowed Fullscreen (see [Measured cost](#measured-cost)). It can be turned off under Settings > Recording > Advanced.
+- **Tray icon:** grey means ready (press Alt+F9 to record), red means recording. If you turn on **Always keep the last 2 minutes while Albion is open** in Settings, green means it is keeping them: Alt+F10 then saves a clip at any time, without a session, at the cost of about 5% CPU the whole time Albion is open. Right-click it for every action. Double-click it (or click a "Clip saved" notification) to open **Recordings**.
 - **Output** goes to `Videos\ZergVOD\Clips` and `Videos\ZergVOD\Sessions`.
 - **Settings** in the tray menu changes everything else (see [Settings](#settings)). To set a hotkey, click its box and press the keys you want. Video is always recorded at the game window's native resolution.
 
@@ -177,7 +177,7 @@ Measured on an i5-1135G7 laptop with Intel Iris Xe and 16 GB RAM, capturing a 15
 | Recording, default settings | 1.2–1.5% CPU, 42 MB | 6.2–6.7% CPU, ~190 MB |
 | Recording, every feature on | 1.2% CPU, 42 MB | 6.4% CPU, ~191 MB |
 | Saving a 2-minute clip | | under 1 s of stream copy, no re-encode |
-| Recording, Albion in exclusive fullscreen | 1.8% CPU, 46 MB | about 6% CPU on a mostly still screen, up to 20% with constant motion, ~215 MB. The picture has to pass through the CPU to be blacked out on alt-tab; the GPU filters in FFmpeg reject these frames |
+| Recording, Albion in exclusive fullscreen | 0.6–1.0% CPU, ~40 MB | 3.8–5.0% CPU, ~202 MB (1920×1080 60 fps, all 5 audio tracks). Uses a zero-copy GPU `streamselect` mask so frames stay in VRAM; falls back to CPU masking only on drivers that reject it |
 | Recordings window open | 0.8% CPU, 39 MB | Edge app window: ~250 MB, ~0% CPU idle, all freed on close |
 
 The previous version, measured the same way on the same day, used 6.2–6.5% CPU and 202–211 MB for ffmpeg, so the new features cost nothing measurable. The first version of the pipeline (download frames to the CPU, then QSV) used about 9% CPU and 214 MB. The clip buffer is stored in `%TEMP%\ZergVOD-buffer` and is a few hundred MB at most (about 0.75 GB with automatic clips on).
@@ -188,7 +188,7 @@ Everything is set in the app: right-click the tray icon and choose **Settings**.
 
 | Page | Settings |
 |---|---|
-| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264) |
+| Recording | Quality (Balanced, **High**, Ultra), frame rate (**Automatic**: 60 fps on a graphics-card encoder, 30 fps if only the CPU can encode; or fixed 30/60), clip length (30 s to 5 min, **2 min**), format (**Automatic**, H.264, HEVC, AV1), mic in the mix, start with Windows. Advanced: encoder (**Automatic**, NVENC, Quick Sync, AMF, Media Foundation, x264), output & mic device pickers, live audio check, exclusive fullscreen screen mode, audio sync fine-tune |
 | Hotkeys | Save clip, start or stop session, add marker; sound on clip and marker |
 | Albion features | Character name, server (Americas, Europe, Asia), the [features](#albion-features) above, webhook URL and what to post |
 | Storage | Save folder, storage limit, delete sessions after. Advanced: stop a session below N GB free, shrink old sessions |

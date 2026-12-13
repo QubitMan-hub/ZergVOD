@@ -17,12 +17,14 @@ namespace ZergVOD
         readonly Config cfg;
         readonly bool welcome;
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
-        ComboBox server, quality, fps, clipLen, encoder, codec, limit, keepDays, minFree;
+        ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, limit, keepDays, minFree;
+        List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
         Toggle micMix, sound, startup, shrink, screenFb, autoRec, updates;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus;
         LinkLabel ffInstall, ffLocate;
+        TableLayoutPanel rootLayout;
         readonly float dpi;
         public bool NeedsRestart;
         public static int StartPage; // --settings <n>: open on that page (docs and checks)
@@ -67,12 +69,11 @@ namespace ZergVOD
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = MinimizeBox = false;
             StartPosition = FormStartPosition.Manual;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             int suggested = Storage.DefaultLimitGB(cfg);
             limits = new[] { 20, 50, 100, 200, 500, 1000 }.Concat(new[] { suggested, cfg.StorageLimitGB }).Where(x => x > 0).Distinct().OrderBy(x => x).ToArray();
             int pad = S(24);
 
-            var o = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(pad, S(20)), BackColor = Theme.Bg };
+            var o = rootLayout = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(pad, S(20)), BackColor = Theme.Bg };
             Controls.Add(o);
             Add(o, new Label { Text = welcome ? "Welcome to ZergVOD" : "ZergVOD", Font = Theme.Title, AutoSize = true, Margin = new Padding(0) });
             Add(o, new Label { Text = welcome ? "Three things and you're set. Everything else is in Settings later." : status, ForeColor = Theme.SubText, AutoSize = true, Margin = new Padding(0, S(2), 0, S(4)) });
@@ -98,14 +99,13 @@ namespace ZergVOD
                 Add(o, body);
                 var nav = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, S(8), S(20), 0), BackColor = Theme.Bg };
                 body.Controls.Add(nav, 0, 0);
-                var host = new Panel { Margin = new Padding(0), BackColor = Theme.Bg };
+                var host = new Panel { Margin = new Padding(0), BackColor = Theme.Bg, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
                 body.Controls.Add(host, 1, 0);
                 var pages = new Control[] { RecordingPage(), HotkeysPage(), FeaturesPage(), StoragePage() };
                 var names = new[] { "Recording", "Hotkeys", "Albion features", "Storage" };
                 Size max = Size.Empty;
                 foreach (var p in pages) { var sz = p.GetPreferredSize(Size.Empty); max = new Size(Math.Max(max.Width, sz.Width), Math.Max(max.Height, sz.Height)); }
-                max.Height += S(48); // room for an opened Advanced fold
-                host.Size = max;
+                host.MinimumSize = max;
                 var buttons = new List<NavButton>();
                 for (int i = 0; i < pages.Length; i++)
                 {
@@ -115,6 +115,7 @@ namespace ZergVOD
                     {
                         foreach (var x in buttons) { x.Selected = x == s; x.Invalidate(); }
                         foreach (var x in pages) x.Visible = x == pages[buttons.IndexOf((NavButton)s)];
+                        Refit();
                     };
                     buttons.Add(b); nav.Controls.Add(b);
                 }
@@ -149,7 +150,14 @@ namespace ZergVOD
             foot.Controls.Add(right, 1, 0);
             AcceptButton = ok; CancelButton = cancel;
             UpdateFf();
-            var size = o.GetPreferredSize(Size.Empty);
+            Refit();
+        }
+
+        void Refit()
+        {
+            if (rootLayout == null) return;
+            int pad = S(24);
+            var size = rootLayout.GetPreferredSize(Size.Empty);
             ClientSize = new Size(size.Width + 2 * pad, size.Height + S(20) + S(18));
         }
 
@@ -169,14 +177,29 @@ namespace ZergVOD
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
             startup = ToggleRow(t, "Start with Windows", IsStartup());
             autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm);
-            Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 6% CPU) runs the whole time Albion is open.");
+            Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 5% CPU) runs the whole time Albion is open.");
             updates = ToggleRow(t, "Tell me when a new version is out", cfg.CheckUpdates);
 
             var adv = Fold(t);
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
+            outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds);
+            micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds);
             screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
-            HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out when you alt-tab. Uses more CPU than Windowed Fullscreen.");
-            var tune = new LinkLabel { Text = "Fine-tune audio sync", AutoSize = true, Margin = new Padding(0, S(10), 0, 0) };
+            HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out on the GPU when you alt-tab, at the same low CPU cost as Windowed Fullscreen.");
+            var audioRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(10), 0, 0), BackColor = Theme.Bg };
+            var testAudio = new LinkLabel { Text = "Test audio", AutoSize = true, Margin = new Padding(0, 0, S(18), 0) };
+            StyleLink(testAudio);
+            testAudio.LinkClicked += async (s, e) =>
+            {
+                testAudio.Enabled = false; testAudio.Text = "Listening (1.5 s)...";
+                string oid = outDev.SelectedIndex >= 0 && outDev.SelectedIndex < outDevIds.Count ? outDevIds[outDev.SelectedIndex] : "";
+                string mid = micDev.SelectedIndex >= 0 && micDev.SelectedIndex < micDevIds.Count ? micDevIds[micDev.SelectedIndex] : "";
+                string report = await System.Threading.Tasks.Task.Run(() => AudioEngine.ProbeLive(cfg, oid, mid));
+                if (IsDisposed) return;
+                testAudio.Enabled = true; testAudio.Text = "Test audio";
+                MessageBox.Show(this, report, "ZergVOD audio check");
+            };
+            var tune = new LinkLabel { Text = "Fine-tune audio sync", AutoSize = true, Margin = new Padding(0) };
             StyleLink(tune);
             tune.LinkClicked += async (s, e) =>
             {
@@ -186,9 +209,31 @@ namespace ZergVOD
                 tune.Enabled = true; tune.Text = "Fine-tune audio sync";
                 MessageBox.Show(this, msg, "ZergVOD");
             };
-            Span(adv, tune);
-            HintIn(adv, "Optional. Audio is already in sync from the capture clocks. This plays a short soft tone and flashes a small square to measure your output device more exactly.");
+            audioRow.Controls.Add(testAudio); audioRow.Controls.Add(tune);
+            Span(adv, audioRow);
+            HintIn(adv, "Test audio checks your speakers, mic, and running apps (speak during the test to verify mic signal). Audio sync is already aligned from capture clocks; fine-tune measures any extra headset delay.");
             return t;
+        }
+
+        ComboBox DeviceCombo(TableLayoutPanel t, string label, int dataFlow, string currentId, List<string> ids)
+        {
+            ids.Clear();
+            var names = new List<string> { "Windows default" };
+            ids.Add("");
+            int sel = 0;
+            foreach (var d in CaptureSource.ListDevices(dataFlow))
+            {
+                if (!string.IsNullOrEmpty(currentId) && string.Equals(d.Key, currentId, StringComparison.OrdinalIgnoreCase)) sel = ids.Count;
+                ids.Add(d.Key);
+                names.Add(d.Value);
+            }
+            if (!string.IsNullOrEmpty(currentId) && sel == 0)
+            {
+                sel = ids.Count;
+                ids.Add(currentId);
+                names.Add("Saved device (disconnected)");
+            }
+            return Combo(t, label, names.ToArray(), sel, 0);
         }
 
         TableLayoutPanel HotkeysPage()
@@ -280,7 +325,7 @@ namespace ZergVOD
             var inner = Column();
             inner.Visible = false;
             Span(t, inner);
-            link.LinkClicked += (s, e) => { inner.Visible = !inner.Visible; link.Text = "Advanced " + (inner.Visible ? "▾" : "▸"); };
+            link.LinkClicked += (s, e) => { inner.Visible = !inner.Visible; link.Text = "Advanced " + (inner.Visible ? "▾" : "▸"); Refit(); };
             return inner;
         }
 
@@ -315,10 +360,13 @@ namespace ZergVOD
             }
             int q = Qualities[Math.Max(0, quality.SelectedIndex)], f = Fpss[Math.Max(0, fps.SelectedIndex)], len = Lengths[Math.Max(0, clipLen.SelectedIndex)];
             string enc = Encoders[Math.Max(0, encoder.SelectedIndex)], cod = Codecs[Math.Max(0, codec.SelectedIndex)];
+            string oid = outDev.SelectedIndex >= 0 && outDev.SelectedIndex < outDevIds.Count ? outDevIds[outDev.SelectedIndex] : "";
+            string mid = micDev.SelectedIndex >= 0 && micDev.SelectedIndex < micDevIds.Count ? micDevIds[micDev.SelectedIndex] : "";
             bool autoClips = feats["FeatAutoClips"].Checked, comms = feats["FeatComms"].Checked;
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
-                || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms;
-            cfg.Encoder = enc; cfg.Codec = cod;
+                || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
+                || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "");
+            cfg.Encoder = enc; cfg.Codec = cod; cfg.OutputDeviceId = oid; cfg.MicDeviceId = mid;
             cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;
@@ -429,32 +477,49 @@ namespace ZergVOD
         {
             bool found = Ff.Ffmpeg != null || Ff.Locate(cfg);
             if (welcome) ((Control)AcceptButton).Enabled = found;
-            ffStatus.Text = found ? "FFmpeg ready" : "FFmpeg is needed to record.";
+            ffStatus.Text = found ? "FFmpeg ready" : Ff.TooOld ? "FFmpeg is too old (needs 8.1+)." : "FFmpeg is needed to record.";
             ffStatus.ForeColor = found ? Theme.SubText : Theme.Rec;
             ffInstall.Visible = ffLocate.Visible = !found;
         }
 
         async void InstallFfmpeg()
         {
+            ffInstall.Enabled = false;
+            ffLocate.Enabled = false;
+            ffStatus.Text = "Installing FFmpeg...";
+            ffStatus.ForeColor = Theme.SubText;
+            string err = null;
             try
             {
-                ffInstall.Enabled = false;
-                ffStatus.Text = "Installing FFmpeg...";
-                ffStatus.ForeColor = Theme.SubText;
-                using (var p = Process.Start(new ProcessStartInfo("winget.exe", "install -e --id Gyan.FFmpeg --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity") { UseShellExecute = false, CreateNoWindow = true }))
-                    await System.Threading.Tasks.Task.Run((Action)p.WaitForExit);
-                Ff.Locate(cfg);
+                bool ok = await System.Threading.Tasks.Task.Run(() =>
+                {
+                    try
+                    {
+                        using (var p = Process.Start(new ProcessStartInfo("winget.exe", "install -e --id Gyan.FFmpeg --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity") { UseShellExecute = false, CreateNoWindow = true }))
+                        {
+                            p.WaitForExit();
+                            if (p.ExitCode == 0 && Ff.Locate(cfg)) return true;
+                        }
+                    }
+                    catch (Exception we) { Log.Info("winget unavailable (" + we.Message + "), falling back to direct FFmpeg download"); }
+                    return Ff.DownloadOfficial(cfg, msg =>
+                    {
+                        try { if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)(() => { if (!IsDisposed) ffStatus.Text = msg; })); }
+                        catch { }
+                    });
+                });
                 if (IsDisposed) return;
-                ffInstall.Enabled = true;
-                UpdateFf();
-                if (Ff.Ffmpeg == null) ffStatus.Text = "FFmpeg wasn't found. Retry or use Locate.";
+                if (!ok) err = "Automatic install did not find a compatible FFmpeg build.";
             }
-            catch (Exception ex)
+            catch (Exception ex) { err = ex.Message; }
+            if (IsDisposed) return;
+            ffInstall.Enabled = true;
+            ffLocate.Enabled = true;
+            UpdateFf();
+            if (Ff.Ffmpeg == null)
             {
-                if (IsDisposed) return;
-                ffInstall.Enabled = true;
-                UpdateFf();
-                MessageBox.Show(this, "winget couldn't start: " + ex.Message + "\n\nDownload FFmpeg from gyan.dev and put ffmpeg.exe and ffprobe.exe next to ZergVOD.exe.", "ZergVOD");
+                ffStatus.Text = "FFmpeg install failed. Retry or use Locate.";
+                MessageBox.Show(this, "Couldn't install FFmpeg automatically" + (err != null ? " (" + err + ")" : "") + ".\n\nDownload FFmpeg essentials from gyan.dev and put ffmpeg.exe and ffprobe.exe next to ZergVOD.exe, or use Locate...", "ZergVOD");
             }
         }
 

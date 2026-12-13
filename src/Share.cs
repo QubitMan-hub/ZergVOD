@@ -139,7 +139,7 @@ namespace ZergVOD
             string tmp = Path.Combine(work, "out.mp4");
 
             string family = "x264";
-            try { var p = Ff.PickEncoder(cfg, false); if (p != null) family = p.Name.Split('-')[0]; } catch { }
+            try { var p = Ff.PickEncoder(cfg, false); if (p != null) family = Ff.EncoderFamily(p); } catch { }
             long max = (long)limit * 1024 * 1024;
             for (int attempt = 0; attempt < 3; attempt++)
             {
@@ -161,8 +161,8 @@ namespace ZergVOD
                 videoK = (int)((videoK + audioK) * (max * 0.85 / size)) - audioK; // over budget: scale the bitrate down and redo once
                 if (videoK < 200) throw new Exception("Too long for " + limit + " MB. Shorten it or pick a bigger size.");
             }
-            if (File.Exists(outp)) File.Delete(outp);
-            File.Move(tmp, outp);
+            try { if (File.Exists(outp)) File.Delete(outp); } catch { }
+            outp = Ff.Publish(tmp, outp);
             job.Output = outp;
             job.Bytes = new FileInfo(outp).Length;
             job.Progress = 1;

@@ -7,7 +7,7 @@ $fw = Split-Path $csc
 $out = Join-Path $root 'bin'
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll','Microsoft.VisualBasic.dll' |
+$refs = 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Web.Extensions.dll','System.IO.Compression.dll','Microsoft.VisualBasic.dll' |
     ForEach-Object { '/r:' + (Join-Path $fw $_) }
 $snd = Get-ChildItem (Join-Path $root 'src\sounds') -Filter *.wav | ForEach-Object { "/resource:$($_.FullName),ZergVOD.sounds.$($_.Name)" }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
