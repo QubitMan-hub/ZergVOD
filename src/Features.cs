@@ -653,11 +653,11 @@ namespace ZergVOD
         static int shrinking;
         static readonly Dictionary<string, KeyValuePair<long, string>> codecCache = new Dictionary<string, KeyValuePair<long, string>>(StringComparer.OrdinalIgnoreCase);
 
-        /// Re-encodes one old H.264 session to HEVC when the PC is on AC power and idle. Replaces the original
-        /// (to the Recycle Bin) only if the new file has the same duration and every audio track.
+        /// Re-encodes one old H.264 session to AV1 (if supported) or HEVC when the PC is on AC power, idle,
+        /// and Albion is not running. Aborts immediately if Albion launches or the PC is used.
         public static void MaybeShrink(Config cfg, bool recording)
         {
-            if (!cfg.ShrinkOldSessions || recording || !Ff.HevcPlayable() || Interlocked.CompareExchange(ref shrinking, 1, 0) != 0) return;
+            if (!cfg.ShrinkOldSessions || recording || Interlocked.CompareExchange(ref shrinking, 1, 0) != 0) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 System.Diagnostics.Process p = null;
@@ -665,22 +665,25 @@ namespace ZergVOD
                 try
                 {
                     if (System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online || IdleSeconds() < 600) return;
+                    if (ProcessScan.FindMatchingPids(cfg.GameExe).Count > 0) return;
                     if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return;
-                    string enc = HevcEncoder(cfg.Quality + 2);
+                    string targetCodec;
+                    string enc = ArchivalEncoder(cfg.Quality + 2, out targetCodec);
                     if (enc == null) return;
-                    var f = Videos(cfg, "Sessions").Where(v => (DateTime.Now - v.LastWriteTime).TotalDays >= cfg.ShrinkAfterDays && !v.Name.EndsWith(".tmp.mp4")).OrderBy(v => v.LastWriteTime)
+                    var f = Videos(cfg, "Sessions").Where(v => (DateTime.Now - v.LastWriteTime).TotalDays >= cfg.ShrinkAfterDays && !v.Name.EndsWith(".tmp.mp4") && !IsStarred(v.FullName)).OrderBy(v => v.LastWriteTime)
                         .FirstOrDefault(v => CachedCodec(v) == "h264");
                     if (f == null) return;
                     tmp = Path.Combine(f.DirectoryName, Path.GetFileNameWithoutExtension(f.Name) + ".tmp.mp4");
-                    Log.Info("shrink: " + f.Name + " with " + enc);
-                    var psi = new System.Diagnostics.ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + f.FullName + "\" -map 0 -map_chapters 0 -c copy -c:v " + enc + " -tag:v hvc1 -movflags +faststart \"" + tmp + "\"")
+                    string tag = targetCodec == "hevc" ? " -tag:v hvc1" : "";
+                    Log.Info("shrink: " + f.Name + " -> " + targetCodec + " with " + enc);
+                    var psi = new System.Diagnostics.ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + f.FullName + "\" -map 0 -map_chapters 0 -c copy -c:v " + enc + tag + " -movflags +faststart \"" + tmp + "\"")
                     { UseShellExecute = false, CreateNoWindow = true };
                     p = System.Diagnostics.Process.Start(psi);
                     Job.Assign(p);
                     try { p.PriorityClass = System.Diagnostics.ProcessPriorityClass.Idle; } catch { }
-                    while (!p.WaitForExit(5000))
-                        if (IdleSeconds() < 60 || System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online)
-                        { try { p.Kill(); } catch { } p.WaitForExit(); Log.Info("shrink: paused (PC in use)"); return; }
+                    while (!p.WaitForExit(2000))
+                        if (IdleSeconds() < 60 || System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online || ProcessScan.FindMatchingPids(cfg.GameExe).Count > 0)
+                        { try { p.Kill(); } catch { } p.WaitForExit(); Log.Info("shrink: paused (PC active or Albion launched)"); return; }
                     if (p.ExitCode != 0 || !File.Exists(tmp)) return;
                     double a = Ff.Duration(f.FullName), b = Ff.Duration(tmp);
                     if (Math.Abs(a - b) > 0.5 || Streams(tmp) != Streams(f.FullName) || new FileInfo(tmp).Length >= f.Length)
@@ -691,8 +694,8 @@ namespace ZergVOD
                     File.Move(tmp, f.FullName);
                     tmp = null;
                     File.SetLastWriteTime(f.FullName, stamp); // keep its place in the list and the retention clock
-                    lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp.Ticks, "hevc");
-                    Log.Info("shrink: " + f.Name + " " + (before >> 20) + " MB -> " + (after >> 20) + " MB");
+                    lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp.Ticks, targetCodec);
+                    Log.Info("shrink: " + f.Name + " " + (before >> 20) + " MB -> " + (after >> 20) + " MB (" + targetCodec + ")");
                 }
                 catch (Exception e) { Log.Info("shrink: " + e.Message); }
                 finally { if (tmp != null) TryDelete(tmp); if (p != null) p.Dispose(); shrinking = 0; }
@@ -714,11 +717,22 @@ namespace ZergVOD
 
         static void TryDelete(string f) { try { File.Delete(f); } catch { } }
 
-        static string HevcEncoder(int q)
+        static string ArchivalEncoder(int q, out string codec)
         {
+            codec = "hevc";
             try
             {
                 string c = File.ReadAllText(Path.Combine(Program.DataDir, "encoder.txt"));
+                // Prefer hardware AV1 when the GPU supports it (plays natively in Edge/Windows 11, smallest files)
+                if (c.StartsWith("av1-"))
+                {
+                    codec = "av1";
+                    int aq = (q + 2) * 4;
+                    if (c.Contains("-nvenc")) return "av1_nvenc -preset p6 -rc vbr -cq " + (q + 2) + " -b:v 0";
+                    if (c.Contains("-qsv")) return "av1_qsv -preset slower -global_quality " + aq;
+                    if (c.Contains("-amf")) return "av1_amf -quality quality -rc cqp -qp_i " + aq + " -qp_p " + (aq + 8);
+                }
+                if (!Ff.HevcPlayable()) return null;
                 if (c.Contains("-nvenc")) return "hevc_nvenc -preset p6 -rc vbr -cq " + q + " -b:v 0";
                 if (c.Contains("-qsv")) return "hevc_qsv -preset slower -global_quality " + q;
                 if (c.Contains("-amf")) return "hevc_amf -quality quality -rc cqp -qp_i " + q + " -qp_p " + (q + 2);

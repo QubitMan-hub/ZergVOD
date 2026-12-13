@@ -686,7 +686,7 @@ namespace ZergVOD
             switch (path)
             {
                 case "/":
-                    Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method, ka);
+                    Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method, ka);
                     return ka;
                 case "/favicon.png":
                     Send(s, 200, "image/png", Favicon(), null, method, ka);
@@ -735,11 +735,12 @@ namespace ZergVOD
                         bool session = f.Directory.Name == "Sessions";
                         string uTitle, uNote;
                         GetUserNote(f.FullName, out uTitle, out uNote);
+                        DateTime recUtc = RecordedUtc(f);
                         list.Add(new Dictionary<string, object>
                         {
                             { "id", Id(f.FullName) }, { "kind", session ? "session" : "clip" }, { "name", Path.GetFileNameWithoutExtension(f.Name) },
                             { "title", uTitle }, { "note", uNote }, { "tags", tags },
-                            { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length }, { "mt", f.LastWriteTimeUtc.Ticks },
+                            { "when", Recorded(f).ToString("s") }, { "startUtc", recUtc.ToString("o") }, { "dur", m["dur"] }, { "size", f.Length }, { "mt", f.LastWriteTimeUtc.Ticks },
                             { "kills", kills }, { "deaths", deaths },
                             { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }, { "star", Storage.IsStarred(f.FullName) }
                         });
@@ -769,14 +770,16 @@ namespace ZergVOD
                         string preFile = file;
                         ThreadPool.QueueUserWorkItem(_ => { try { AudioTrack(preFile, 1); } catch { } });
                     }
+                    var sideJson = TryReadJson(Sidecar(file));
                     SendJson(s, new Dictionary<string, object>
                     {
                         { "id", id }, { "title", itemTitle }, { "note", itemNote },
+                        { "startUtc", RecordedUtc(fi, sideJson).ToString("o") },
                         { "chapters", mi["chapters"] }, { "tracks", tracksArr },
                         { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
                         { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
                         { "drawings", TryReadJson(DrawFile(file)) },
-                        { "talk", cfg.FeatComms ? Json.Get(TryReadJson(Sidecar(file)), "talk") : null },
+                        { "talk", cfg.FeatComms ? Json.Get(sideJson, "talk") : null },
                         { "battles", cfg.FeatBattles ? TryReadJson(BattlesFile(file)) : null },
                         { "star", Storage.IsStarred(file) }
                     }, ka);
@@ -818,6 +821,10 @@ namespace ZergVOD
                     return ka;
                 case "/api/stats":
                     SendJson(s, cfg.FeatStats ? Stats.Summary() : null, ka);
+                    return ka;
+                case "/api/peaks":
+                    if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
+                    SendJson(s, Peaks(file), ka);
                     return ka;
                 case "/thumb":
                     return SendFile(s, Thumb(file), "image/jpeg", hdr, method, "no-cache", ka);
@@ -863,6 +870,11 @@ namespace ZergVOD
                     CopyFile(file);
                     SendJson(s, "ok", ka);
                     return ka;
+                case "/api/copytext":
+                    string ctxt = Encoding.UTF8.GetString(body ?? new byte[0]);
+                    onUi(() => { try { if (!string.IsNullOrEmpty(ctxt)) System.Windows.Forms.Clipboard.SetText(ctxt); } catch { } });
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/snapshot": // PNG of a frame + drawing, for Discord
                     string at; q.TryGetValue("at", out at);
                     string cdir = Path.Combine(Root, "Callouts");
@@ -897,6 +909,119 @@ namespace ZergVOD
             var m = RecordedRx.Match(f.Name);
             DateTime d;
             return m.Success && DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out d) ? d : f.LastWriteTime;
+        }
+
+        DateTime RecordedUtc(FileInfo f, object sideJson = null)
+        {
+            try
+            {
+                object sj = sideJson ?? TryReadJson(Sidecar(f.FullName));
+                string su = Json.Str(sj, "startUtc");
+                DateTime parsed;
+                if (!string.IsNullOrEmpty(su) && DateTime.TryParse(su, null, DateTimeStyles.RoundtripKind, out parsed))
+                    return parsed.ToUniversalTime();
+            }
+            catch { }
+            return Recorded(f).ToUniversalTime();
+        }
+
+        /// Fast lazy caller-audio waveform & auto-engage spike detector (cached per recording).
+        /// Decodes the Discord (or TeamSpeak / Mix) track at 400 Hz mono PCM (~150 ms for 30 min, 0% live recording CPU).
+        object Peaks(string video)
+        {
+            try
+            {
+                if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) return null;
+                var fi = new FileInfo(video);
+                string key = CacheHash(video + fi.LastWriteTimeUtc.Ticks, 16);
+                Directory.CreateDirectory(ThumbDir);
+                string cache = Path.Combine(ThumbDir, key + ".peaks.json");
+                if (File.Exists(cache)) { var cached = TryReadJson(cache); if (cached != null) return cached; }
+
+                var m = Meta(fi);
+                double dur = Convert.ToDouble(m["dur"], CultureInfo.InvariantCulture);
+                if (dur < 2) return null;
+                object rawNames;
+                string[] names = m.TryGetValue("trackNames", out rawNames) && rawNames is System.Collections.IEnumerable
+                    ? ((System.Collections.IEnumerable)rawNames).Cast<object>().Select(x => Convert.ToString(x)).ToArray()
+                    : AudioEngine.TrackNames;
+                int audioCount = Convert.ToInt32(m["audio"]);
+                if (audioCount <= 0) return null;
+                // Prefer isolated Discord or TeamSpeak track for shot-caller spikes; fall back to Mix (0).
+                int trackIdx = 0; string trackLabel = names.Length > 0 ? names[0] : "Mix";
+                for (int i = 1; i < Math.Min(audioCount, names.Length); i++)
+                {
+                    if (names[i].IndexOf("Discord", StringComparison.OrdinalIgnoreCase) >= 0) { trackIdx = i; trackLabel = names[i]; break; }
+                    if (names[i].IndexOf("TeamSpeak", StringComparison.OrdinalIgnoreCase) >= 0 && trackIdx == 0) { trackIdx = i; trackLabel = names[i]; }
+                }
+
+                var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -vn -i \"" + video + "\" -map 0:a:" + trackIdx + " -ac 1 -ar 400 -f s16le pipe:1")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                byte[] pcm;
+                using (var p = Process.Start(psi))
+                {
+                    Job.Assign(p);
+                    using (var ms = new MemoryStream(65536))
+                    {
+                        p.StandardOutput.BaseStream.CopyTo(ms);
+                        p.WaitForExit(15000);
+                        pcm = ms.ToArray();
+                    }
+                }
+                if (pcm.Length < 400) return null;
+                int n = pcm.Length / 2;
+                var samples = new short[n];
+                Buffer.BlockCopy(pcm, 0, samples, 0, n * 2);
+                var result = ComputePeaks(samples, dur, 160, trackLabel);
+                try { File.WriteAllText(cache, ToJson(result), new UTF8Encoding(false)); } catch { }
+                return result;
+            }
+            catch (Exception e) { Log.Info("peaks: " + e.Message); return null; }
+        }
+
+        internal static Dictionary<string, object> ComputePeaks(short[] samples, double dur, int buckets, string source)
+        {
+            if (samples == null || samples.Length == 0 || dur <= 0 || buckets <= 0) return null;
+            int nb = Math.Min(buckets, Math.Max(16, samples.Length / 4));
+            var rms = new double[nb];
+            double maxR = 1e-6;
+            for (int b = 0; b < nb; b++)
+            {
+                int i0 = (int)((long)b * samples.Length / nb);
+                int i1 = (int)((long)(b + 1) * samples.Length / nb);
+                double sum = 0; int cnt = Math.Max(1, i1 - i0);
+                for (int i = i0; i < i1; i++) { double v = samples[i] / 32768.0; sum += v * v; }
+                rms[b] = Math.Sqrt(sum / cnt);
+                if (rms[b] > maxR) maxR = rms[b];
+            }
+            var bars = new double[nb];
+            var sorted = new double[nb];
+            for (int b = 0; b < nb; b++) { bars[b] = Math.Round(rms[b] / maxR, 3); sorted[b] = bars[b]; }
+            Array.Sort(sorted);
+            double med = Math.Max(0.08, sorted[nb / 2]);
+            double thresh = Math.Max(0.68, Math.Min(0.92, med * 1.65));
+
+            // Detect top distinct engage spikes (at least 12s apart, max 12 spikes).
+            var spikes = new List<Dictionary<string, object>>();
+            if (maxR > 0.015)
+            {
+                var cands = new List<KeyValuePair<int, double>>();
+                for (int b = 1; b < nb - 1; b++)
+                    if (bars[b] >= thresh && bars[b] >= bars[b - 1] && bars[b] >= bars[b + 1])
+                        cands.Add(new KeyValuePair<int, double>(b, bars[b]));
+                cands.Sort((a, b) => b.Value.CompareTo(a.Value));
+                var picked = new List<double>();
+                foreach (var c in cands)
+                {
+                    if (picked.Count >= 12) break;
+                    double t = (c.Key + 0.5) * dur / nb;
+                    if (picked.Any(x => Math.Abs(x - t) < 12.0)) continue;
+                    picked.Add(t);
+                    spikes.Add(new Dictionary<string, object> { { "t", Math.Round(t, 1) }, { "v", c.Value } });
+                }
+                spikes.Sort((a, b) => ((double)a["t"]).CompareTo((double)b["t"]));
+            }
+            return new Dictionary<string, object> { { "source", source }, { "bars", bars }, { "spikes", spikes } };
         }
 
         readonly object trackLock = new object();

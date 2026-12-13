@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -272,6 +274,54 @@ namespace ZergVOD
             var pBr = StatusHud.ComputeLocation(mon, 80, 24, "bottom-right");
             Check("StatusHud top-center/left/right placement", pTc.X == 920 && pTc.Y == 8 && pTl.X == 12 && pTr.X == 1828);
             Check("StatusHud bottom-left/right placement", pBl.X == 12 && pBl.Y == 1044 && pBr.X == 1828 && pBr.Y == 1044);
+
+            // v3.0.0: Config defaults & v9->v10 migration (RAM buffer enabled by default)
+            Check("New install defaults RamBuffer on with 256 MB cap", defCfg.RamBuffer && defCfg.RamBufferMaxMB == 256);
+            string migTmp = Path.Combine(Path.GetTempPath(), "zv_v10_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(migTmp, "{\"ConfigVersion\":9,\"PlayerName\":\"QubitMan\",\"RamBuffer\":false}");
+                var mig = Config.Load(migTmp);
+                Check("Config v9->v10 migration enables RamBuffer", mig.ConfigVersion == Config.CurrentVersion && mig.RamBuffer && mig.RamBufferMaxMB == 256 && mig.PlayerName == "QubitMan");
+            }
+            finally { try { File.Delete(migTmp); } catch { } }
+
+            // v3.0.0: Share.EscapeDrawtext & BuildStampFilter (tamper-evident Regear Proof stamp)
+            string escStamp = Share.EscapeDrawtext("[VERMIN]QubitMan | 100% IP: 1,420 | 'test'");
+            Check("EscapeDrawtext escapes brackets, colons, quotes, commas, percent",
+                escStamp.Contains(@"\[VERMIN\]") && escStamp.Contains("100%%") && escStamp.Contains(@"\:") && escStamp.Contains(@"\'") && escStamp.Contains(@"\,"), escStamp);
+            string sf = Share.BuildStampFilter("[VERMIN]QubitMan | 1420 IP");
+            Check("BuildStampFilter builds valid drawtext filter", sf.StartsWith(",drawtext=fontfile=") && sf.Contains("box=1"), sf);
+
+            // v3.0.0: Library.ComputePeaks waveform + engage spike detector
+            var synth = new short[24000]; // 60s @ 400 Hz
+            for (int i = 0; i < synth.Length; i++) synth[i] = (short)((i % 2 == 0 ? 1 : -1) * 900); // quiet baseline
+            // Inject two loud caller engage spikes at 15s (sample 6000) and 45s (sample 18000)
+            for (int i = 5800; i < 6200; i++) synth[i] = (short)((i % 2 == 0 ? 1 : -1) * 28000);
+            for (int i = 17800; i < 18200; i++) synth[i] = (short)((i % 2 == 0 ? 1 : -1) * 26000);
+            var pk = Library.ComputePeaks(synth, 60.0, 160, "Discord");
+            var bars = pk != null ? pk["bars"] as double[] : null;
+            var spikes = pk != null ? pk["spikes"] as List<Dictionary<string, object>> : null;
+            Check("ComputePeaks returns 160 normalized bars", bars != null && bars.Length == 160 && bars.Max() == 1.0 && bars.Min() >= 0);
+            Check("ComputePeaks detects both engage spikes near 15s and 45s",
+                spikes != null && spikes.Count == 2 && Math.Abs((double)spikes[0]["t"] - 15.0) < 1.5 && Math.Abs((double)spikes[1]["t"] - 45.0) < 1.5,
+                spikes == null ? "null" : string.Join(",", spikes.Select(x => x["t"])));
+
+            // v3.0.0: RamRing MPEG-TS packet parser & circular buffer
+            var tsBuf = new MemoryStream();
+            byte[] pat = new byte[188]; pat[0] = 0x47; pat[1] = 0x40; pat[2] = 0x00; // PID 0, PUSI=1
+            byte[] vid = new byte[188]; vid[0] = 0x47; vid[1] = 0x01; vid[2] = 0x00; // PID 0x100
+            for (int k = 0; k < 20; k++) { tsBuf.Write(pat, 0, 188); for (int j = 0; j < 10; j++) tsBuf.Write(vid, 0, 188); }
+            tsBuf.Position = 0;
+            var ring = new RamRing(3.0, 60.0, 64L << 20, DateTime.UtcNow);
+            ring.Start(tsBuf);
+            Thread.Sleep(150);
+            var snapDone = ring.SnapshotCompleted();
+            Check("RamRing ingests 188-byte MPEG-TS packets and flushes cleanly on EOF", snapDone.Count >= 1 && snapDone[0].Data != null && snapDone[0].Data.Length % 188 == 0 && snapDone[0].Data.Length == (int)tsBuf.Length, "chunks=" + snapDone.Count);
+            SegEntry indexed;
+            Check("RamRing TryGetAtGlobalIndex retrieves chunk 0", ring.TryGetAtGlobalIndex(0, out indexed) && indexed.Data.Length == (int)tsBuf.Length);
+            ring.Stop();
+            Check("RamRing Stop clears memory back to 0 bytes", ring.CurrentBytes == 0);
         }
     }
 }

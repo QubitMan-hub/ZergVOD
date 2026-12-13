@@ -19,7 +19,7 @@ namespace ZergVOD
         TextBox player, outDir, hkClip, hkSession, hkMarker, webhook;
         ComboBox server, quality, fps, clipLen, encoder, codec, outDev, micDev, micGain, sysGain, limit, keepDays, minFree, hudPos;
         List<string> outDevIds = new List<string>(), micDevIds = new List<string>();
-        Toggle micMix, trGame, trDis, trTs, trMic, sound, showHud, startup, shrink, screenFb, autoRec, updates, installApps;
+        Toggle micMix, trGame, trDis, trTs, trMic, sound, showHud, startup, shrink, screenFb, ramBuf, autoRec, updates, installApps;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
         Label ffStatus, autoRecLabel;
@@ -252,6 +252,8 @@ namespace ZergVOD
             HintIn(adv, "Mix is always recorded. Turn off isolated tracks you don't use (such as TeamSpeak) to lower CPU usage and file size.");
             screenFb = ToggleRow(adv, "Record the screen in exclusive fullscreen", cfg.ScreenFallback);
             HintIn(adv, "Used only when Albion's picture comes through black. Other windows are blacked out on the GPU when you alt-tab, at the same low CPU cost as Windowed Fullscreen.");
+            ramBuf = ToggleRow(adv, "Keep replay buffer in RAM (zero SSD wear)", cfg.RamBuffer);
+            HintIn(adv, "Holds the rolling replay ring in memory (~120 MB) with zero disk writes until you save a clip or start a session. Automatically uses disk for 10-minute auto-clip rings.");
             var audioRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(10), 0, 0), BackColor = Theme.Bg };
             var testAudio = new LinkLabel { Text = "Test audio", AutoSize = true, Margin = new Padding(0, 0, S(18), 0) };
             StyleLink(testAudio);
@@ -401,8 +403,8 @@ namespace ZergVOD
             Hint(t, "Clips are kept until the storage limit needs the space.");
             var adv = Fold(t);
             minFree = Combo(adv, "Stop a session below", new[] { "2 GB free", "5 GB free", "10 GB free", "20 GB free" }, Array.IndexOf(MinFree, cfg.MinFreeGB), 1);
-            shrink = ToggleRow(adv, "Shrink old sessions", cfg.ShrinkOldSessions);
-            HintIn(adv, "Re-encodes sessions older than a week to HEVC while the PC is idle and plugged in. The original is replaced only after the copy checks out.");
+            shrink = ToggleRow(adv, "Shrink old sessions (AV1 / HEVC)", cfg.ShrinkOldSessions);
+            HintIn(adv, "When your PC is idle, plugged in, and Albion is closed, compresses older un-starred H.264 sessions to AV1 (or HEVC). Pauses immediately if Albion opens.");
             var uninst = new LinkLabel { Text = "Uninstall ZergVOD...", AutoSize = true, Margin = new Padding(0, S(10), 0, 0) };
             uninst.LinkColor = Theme.Rec; uninst.ActiveLinkColor = Theme.Rec; uninst.VisitedLinkColor = Theme.Rec;
             uninst.LinkBehavior = LinkBehavior.HoverUnderline;
@@ -491,10 +493,12 @@ namespace ZergVOD
                 || cod != (cfg.Codec ?? "auto").ToLowerInvariant() || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
                 || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "")
                 || mg != cfg.MicGainDb || sg != cfg.SystemGainDb
-                || trGame.Checked != cfg.TrackGame || trDis.Checked != cfg.TrackDiscord || trTs.Checked != cfg.TrackTeamSpeak || trMic.Checked != cfg.TrackMic;
+                || trGame.Checked != cfg.TrackGame || trDis.Checked != cfg.TrackDiscord || trTs.Checked != cfg.TrackTeamSpeak || trMic.Checked != cfg.TrackMic
+                || ramBuf.Checked != cfg.RamBuffer;
             cfg.Encoder = enc; cfg.Codec = cod; cfg.OutputDeviceId = oid; cfg.MicDeviceId = mid;
             cfg.MicGainDb = mg; cfg.SystemGainDb = sg;
             cfg.TrackGame = trGame.Checked; cfg.TrackDiscord = trDis.Checked; cfg.TrackTeamSpeak = trTs.Checked; cfg.TrackMic = trMic.Checked;
+            cfg.RamBuffer = ramBuf.Checked;
             cfg.Quality = q; cfg.Fps = f; cfg.BufferSeconds = len; cfg.MicInMix = micMix.Checked; cfg.AutoArm = autoRec.Checked; cfg.CheckUpdates = updates.Checked;
             cfg.HotkeySaveClip = hkClip.Text; cfg.HotkeyToggleSession = hkSession.Text; cfg.HotkeyMarker = hkMarker.Text;
             cfg.ClipSound = sound.Checked;

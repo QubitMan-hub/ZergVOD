@@ -74,6 +74,8 @@ namespace ZergVOD
         // ---- recording format ----
         public bool ScreenFallback { get; set; }      // exclusive fullscreen: record the screen instead (on by default)
         public string Codec { get; set; }            // auto (AV1 if the GPU has it, else H.264) | h264 | hevc | av1
+        public bool RamBuffer { get; set; }          // hold the rolling replay ring in RAM (zero SSD wear while idle/buffering)
+        public int RamBufferMaxMB { get; set; }      // RAM cap for the replay buffer (default 256 MB)
         // ---- storage ----
         public int StorageLimitGB { get; set; }      // 0 = not set yet (first run picks max(20, 10% of free space))
         public int SessionKeepDays { get; set; }     // sessions older than this go to the Recycle Bin (0 = keep)
@@ -135,6 +137,8 @@ namespace ZergVOD
             HighlightPreSeconds = 25;
             HighlightPostSeconds = 8;
             Codec = "auto";
+            RamBuffer = true;
+            RamBufferMaxMB = 256;
             StorageLimitGB = 0;
             SessionKeepDays = 14;
             MinFreeGB = 5;
@@ -149,7 +153,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 9;
+        public const int CurrentVersion = 10;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -236,6 +240,13 @@ namespace ZergVOD
             {
                 // 2.1.3: lightweight on-screen recording pill (100% Fair Play desktop window) on by default
                 c.ShowHud = true;
+                c.ConfigVersion = 9;
+            }
+            if (c.ConfigVersion < 10)
+            {
+                // 3.0: in-RAM replay ring buffer (zero SSD wear) on by default
+                c.RamBuffer = true;
+                if (c.RamBufferMaxMB <= 0) c.RamBufferMaxMB = 256;
                 c.ConfigVersion = CurrentVersion;
             }
             if (dirty) c.Save(path); // writes new/migrated keys back without clobbering on read-only second launch

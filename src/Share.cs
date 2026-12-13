@@ -124,6 +124,9 @@ namespace ZergVOD
             if (limit < 0) limit = 0;
             bool original = limit == 0;
             bool freeze = Json.Get(req, "freeze") is bool && (bool)Json.Get(req, "freeze");
+            string stamp = (Json.Str(req, "stamp") ?? "").Trim();
+            if (stamp.Length > 140) stamp = stamp.Substring(0, 140);
+            bool hasStamp = stamp.Length > 0;
             int audioCount; string vCodec; double totalDur;
             ProbeVideoInfo(video, out audioCount, out vCodec, out totalDur);
             var tracks = ((Json.Get(req, "tracks") as System.Collections.IEnumerable) ?? new object[0]).Cast<object>()
@@ -168,7 +171,7 @@ namespace ZergVOD
             // ---- Fast path 1: instant video stream copy (no re-encode!) ----
             // Always used for "Original" without drawings, and also for Discord/Nitro budgets when the source H.264
             // already fits under the size limit (0.2-1 s, 100% lossless original quality!).
-            if (shots.Count == 0 && (original || FitsForStreamCopy(video, vCodec, totalDur, dur, max)))
+            if (shots.Count == 0 && !hasStamp && (original || FitsForStreamCopy(video, vCodec, totalDur, dur, max)))
             {
                 string copyArgs;
                 if (!hasAudio)
@@ -211,11 +214,12 @@ namespace ZergVOD
             string simpleFc = null, qsvFc = null;
             StringBuilder drawFc = null;
             bool needScale = srcH <= 0 || h < srcH;
+            string stampFilter = hasStamp ? BuildStampFilter(stamp) : "";
             if (shots.Count == 0)
             {
                 // Clean, direct filtergraph: zero split/trim/concat overhead and fast bicubic or GPU vpp_qsv scaling.
                 string sc = needScale ? ",scale=-2:" + h + ":flags=bicubic" : "";
-                simpleFc = "[0:v]fps=" + fps + sc + ",format={FMT}[vout]" + audioGraph;
+                simpleFc = "[0:v]fps=" + fps + sc + stampFilter + ",format={FMT}[vout]" + audioGraph;
                 string qsvVpp = needScale ? "vpp_qsv=w=-2:h=" + h + ":framerate=" + fps : "vpp_qsv=framerate=" + fps;
                 qsvFc = "[0:v]" + qsvVpp + "[vout]" + audioGraph;
             }
@@ -258,15 +262,15 @@ namespace ZergVOD
                     }
                 }
                 int n = shots.Count * 2 + 1;
-                if (hasAudio) drawFc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]format={FMT}[vout]");
-                else drawFc.Append(concat + "concat=n=" + n + ":v=1:a=0[cv];[cv]format={FMT}[vout]");
+                if (hasAudio) drawFc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]" + (hasStamp ? stampFilter.TrimStart(',') + "," : "") + "format={FMT}[vout]");
+                else drawFc.Append(concat + "concat=n=" + n + ":v=1:a=0[cv];[cv]" + (hasStamp ? stampFilter.TrimStart(',') + "," : "") + "format={FMT}[vout]");
             }
 
             string baseInputs = "-ss " + F(s) + " -t " + F(dur) + " -i \"" + video + "\"" + string.Concat(shots.Select(x => " -i \"" + x.Value + "\""));
 
             string family = "x264";
             try { var p = Ff.PickEncoder(cfg, false); if (p != null) family = Ff.EncoderFamily(p); } catch { }
-            bool tryQsvFullGpu = family == "qsv" && shots.Count == 0;
+            bool tryQsvFullGpu = family == "qsv" && shots.Count == 0 && !hasStamp;
             string audioOut = !hasAudio ? "-an" : "-map " + (shots.Count == 0 ? "[am]" : "[ca]") + " -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2";
 
             for (int attempt = 0; attempt < 4; attempt++)
@@ -312,6 +316,28 @@ namespace ZergVOD
             job.Output = outp;
             job.Bytes = new FileInfo(outp).Length;
             job.Progress = 1;
+        }
+
+        /// Escapes text for FFmpeg's drawtext filter inside a double-quoted -filter_complex argument.
+        internal static string EscapeDrawtext(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length + 16);
+            foreach (char c in s)
+            {
+                if (c == '\r' || c == '\n' || c == '"') { sb.Append(' '); continue; }
+                if (c == '\\' || c == ':' || c == '\'' || c == ',' || c == ';' || c == '[' || c == ']') sb.Append('\\');
+                if (c == '%') sb.Append('%');
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        internal static string BuildStampFilter(string stamp)
+        {
+            string font = File.Exists(@"C:\Windows\Fonts\segoeuib.ttf") ? @"C\:/Windows/Fonts/segoeuib.ttf" : @"C\:/Windows/Fonts/segoeui.ttf";
+            return ",drawtext=fontfile='" + font + "':text='" + EscapeDrawtext(stamp)
+                + "':x=w-tw-16:y=h-th-14:fontsize=max(14\\,h/48):fontcolor=white@0.92:box=1:boxcolor=black@0.68:boxborderw=8";
         }
 
         static bool FitsForStreamCopy(string video, string videoCodec, double totalDur, double dur, long maxBytes)

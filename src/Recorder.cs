@@ -517,7 +517,173 @@ namespace ZergVOD
         }
     }
 
-    class SegEntry { public string File; public double Start, End; public bool Partial; }
+    class SegEntry { public string File; public byte[] Data; public double Start, End; public bool Partial; }
+
+    /// In-RAM circular MPEG-TS replay buffer: reads ffmpeg's stdout (pipe:1) and splits cleanly on PAT/keyframe
+    /// boundaries (~5 s chunks). Keeps the last N seconds in bounded RAM with ZERO SSD writes while buffering.
+    class RamRing
+    {
+        readonly object gate = new object();
+        readonly List<SegEntry> done = new List<SegEntry>();
+        readonly double segSeconds, keepSeconds;
+        readonly long maxBytes;
+        readonly DateTime originUtc;
+        MemoryStream cur = new MemoryStream(1 << 20);
+        double curStart;
+        long totalBytes;
+        int baseIndex;
+        volatile bool stopped;
+        Thread reader;
+
+        public RamRing(double segSeconds, double keepSeconds, long maxBytes, DateTime originUtc)
+        {
+            this.segSeconds = Math.Max(3.0, segSeconds);
+            this.keepSeconds = Math.Max(15.0, keepSeconds);
+            this.maxBytes = Math.Max(32L << 20, maxBytes);
+            this.originUtc = originUtc;
+        }
+
+        public long CurrentBytes { get { lock (gate) return totalBytes + cur.Length; } }
+
+        public void Start(Stream stdout)
+        {
+            reader = new Thread(() => Pump(stdout)) { IsBackground = true, Name = "ram-ring" };
+            reader.Start();
+        }
+
+        public void Stop()
+        {
+            stopped = true;
+            try { if (reader != null && reader.IsAlive) reader.Join(1500); } catch { }
+            lock (gate) { done.Clear(); cur.SetLength(0); totalBytes = 0; }
+        }
+
+        double NowSec() { return Math.Max(0, (DateTime.UtcNow - originUtc).TotalSeconds); }
+
+        void Pump(Stream s)
+        {
+            var buf = new byte[128 * 1024];
+            var carry = new byte[188];
+            int carryLen = 0;
+            bool firstPacket = true;
+            try
+            {
+                while (!stopped)
+                {
+                    int n = s.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    int pos = 0;
+                    // Assemble complete 188-byte MPEG-TS packets, syncing on 0x47.
+                    while (pos < n)
+                    {
+                        if (carryLen > 0)
+                        {
+                            int need = 188 - carryLen;
+                            int take = Math.Min(need, n - pos);
+                            Buffer.BlockCopy(buf, pos, carry, carryLen, take);
+                            carryLen += take; pos += take;
+                            if (carryLen == 188)
+                            {
+                                if (carry[0] == 0x47) ProcessPacket(carry, 0, ref firstPacket);
+                                carryLen = 0;
+                            }
+                            continue;
+                        }
+                        if (buf[pos] != 0x47)
+                        {
+                            pos++;
+                            continue;
+                        }
+                        if (n - pos < 188)
+                        {
+                            carryLen = n - pos;
+                            Buffer.BlockCopy(buf, pos, carry, 0, carryLen);
+                            pos = n;
+                            break;
+                        }
+                        ProcessPacket(buf, pos, ref firstPacket);
+                        pos += 188;
+                    }
+                }
+            }
+            catch (Exception e) { if (!stopped) Log.Info("ram-ring: " + e.Message); }
+            finally
+            {
+                lock (gate)
+                {
+                    if (cur.Length >= 188) FlushLocked(NowSec());
+                }
+            }
+        }
+
+        void ProcessPacket(byte[] pkt, int off, ref bool firstPacket)
+        {
+            int pid = ((pkt[off + 1] & 0x1F) << 8) | pkt[off + 2];
+            bool pusi = (pkt[off + 1] & 0x40) != 0;
+            double now = NowSec();
+            lock (gate)
+            {
+                if (firstPacket) { curStart = now; firstPacket = false; }
+                // Split cleanly right before a PAT packet (PID 0, PUSI=1) once we have >= segSeconds of data.
+                // FFmpeg emits PAT+PMT right before every forced keyframe (-mpegts_flags +resend_headers).
+                if (pid == 0 && pusi && cur.Length >= 188 && (now - curStart) >= segSeconds)
+                {
+                    FlushLocked(now);
+                    curStart = now;
+                }
+                cur.Write(pkt, off, 188);
+            }
+        }
+
+        void FlushLocked(double endSec)
+        {
+            byte[] data = cur.ToArray();
+            cur.SetLength(0);
+            if (data.Length < 188) return;
+            double st = curStart;
+            double en = Math.Max(st + 0.25, endSec);
+            done.Add(new SegEntry { Data = data, Start = st, End = en });
+            totalBytes += data.Length;
+            while (done.Count > 1 && (totalBytes > maxBytes || (en - done[0].Start) > keepSeconds))
+            {
+                totalBytes -= done[0].Data.Length;
+                done.RemoveAt(0);
+                baseIndex++;
+            }
+        }
+
+        public int TotalCount { get { lock (gate) return baseIndex + done.Count; } }
+        public int BaseIndex { get { lock (gate) return baseIndex; } }
+
+        public List<SegEntry> SnapshotCompleted()
+        {
+            lock (gate) return new List<SegEntry>(done);
+        }
+
+        public SegEntry SnapshotInProgress()
+        {
+            lock (gate)
+            {
+                int aligned = (int)(cur.Length - (cur.Length % 188));
+                if (aligned < 188) return new SegEntry { Start = curStart, End = curStart, Partial = true };
+                var data = new byte[aligned];
+                Buffer.BlockCopy(cur.GetBuffer(), 0, data, 0, aligned);
+                double end = Math.Max(curStart, NowSec() - 0.15);
+                return new SegEntry { Data = data, Start = curStart, End = end, Partial = true };
+            }
+        }
+
+        public bool TryGetAtGlobalIndex(int globalIdx, out SegEntry entry)
+        {
+            lock (gate)
+            {
+                int local = globalIdx - baseIndex;
+                if (local < 0 || local >= done.Count) { entry = null; return false; }
+                entry = done[local];
+                return true;
+            }
+        }
+    }
 
     class Recorder
     {
@@ -525,6 +691,8 @@ namespace ZergVOD
         Process ff;
         AudioEngine audio;
         Pipeline pipeline;
+        RamRing ramRing;
+        bool useRam;
         DateTime armedUtc;
         string bufDir, listPath;
         int wrap;
@@ -853,8 +1021,12 @@ namespace ZergVOD
                 Fps = EffectiveFps(cfg, pipeline);
 
                 bufDir = cfg.ResolvedBufferDir;
-                Directory.CreateDirectory(bufDir);
-                foreach (var f in Directory.GetFiles(bufDir)) { try { File.Delete(f); } catch { } }
+                useRam = cfg.RamBuffer && cfg.RingSeconds <= 300;
+                if (!useRam)
+                {
+                    Directory.CreateDirectory(bufDir);
+                    foreach (var f in Directory.GetFiles(bufDir)) { try { File.Delete(f); } catch { } }
+                }
                 listPath = Path.Combine(bufDir, "segments.csv");
                 int seg = Math.Max(2, cfg.SegmentSeconds);
                 wrap = (int)Math.Ceiling(cfg.RingSeconds / (double)seg) + 3;
@@ -943,21 +1115,36 @@ namespace ZergVOD
                     if (audio.ActiveTrackMono[i]) a.Append(" -ac:a:" + i + " 1");
                     a.Append(" -b:a:" + i + " " + audio.ActiveTrackBitrateKbps[i] + "k");
                 }
-                a.Append(" -max_interleave_delta 500000 -f segment -segment_time " + seg + " -segment_wrap " + wrap + " -segment_format mpegts");
-                // segments keep the stream's own timestamps, so joined byte for byte they are the original stream:
-                // a minimized game leaves a real gap in the video while audio stays continuous and in sync
-                a.Append(" -segment_list \"" + listPath + "\" -segment_list_type csv -segment_list_size 0 -segment_list_flags +live");
-                a.Append(" -y \"" + Path.Combine(bufDir, "seg_%03d.ts") + "\"");
+                if (useRam)
+                {
+                    // Stream MPEG-TS directly to stdout into our bounded RAM ring (zero SSD wear while buffering!)
+                    a.Append(" -max_interleave_delta 500000 -mpegts_flags +resend_headers -f mpegts pipe:1");
+                }
+                else
+                {
+                    a.Append(" -max_interleave_delta 500000 -f segment -segment_time " + seg + " -segment_wrap " + wrap + " -segment_format mpegts");
+                    // segments keep the stream's own timestamps, so joined byte for byte they are the original stream:
+                    // a minimized game leaves a real gap in the video while audio stays continuous and in sync
+                    a.Append(" -segment_list \"" + listPath + "\" -segment_list_type csv -segment_list_size 0 -segment_list_flags +live");
+                    a.Append(" -y \"" + Path.Combine(bufDir, "seg_%03d.ts") + "\"");
+                }
 
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, a.ToString())
                 {
                     UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardInput = true, RedirectStandardError = true
+                    RedirectStandardInput = true, RedirectStandardOutput = useRam, RedirectStandardError = true
                 };
-                Log.Info("arm: " + pipeline.Name + " | ffmpeg " + a);
+                Log.Info("arm: " + pipeline.Name + (useRam ? " [RAM-ring]" : " [disk-ring]") + " | ffmpeg " + a);
                 try { ff = Process.Start(psi); }
                 catch { audio.Stop(); audio = null; throw; }
                 Job.Assign(ff);
+                if (useRam)
+                {
+                    long maxRam = (long)Math.Max(64, cfg.RamBufferMaxMB > 0 ? cfg.RamBufferMaxMB : 256) << 20;
+                    ramRing = new RamRing(Math.Min(5, seg), cfg.RingSeconds + 25, maxRam, audioOrigin);
+                    ramRing.Start(ff.StandardOutput.BaseStream);
+                }
+                else ramRing = null;
                 lock (tail) tail.Clear();
                 ff.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
@@ -999,13 +1186,34 @@ namespace ZergVOD
         /// Exclusive fullscreen can give black frames: look at one finished segment and say so plainly.
         // black can come out at level 16 tagged full range (GPU colour conversion), hence pix_th 0.10 rather than 0.06
         int blackStage;
-        void CheckBlack(string seg, bool final)
+        void CheckBlack(SegEntry seg, bool final)
         {
             int myGen = armGen;
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string o;
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -", out o, 30000);
+                string o = "";
+                if (seg.Data != null)
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -nostats -f mpegts -i pipe:0 -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -")
+                        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardError = true };
+                        using (var p = Process.Start(psi))
+                        {
+                            Job.Assign(p);
+                            var t = new Thread(() => { try { p.StandardInput.BaseStream.Write(seg.Data, 0, seg.Data.Length); } catch { } finally { try { p.StandardInput.BaseStream.Close(); } catch { } } }) { IsBackground = true };
+                            t.Start();
+                            o = p.StandardError.ReadToEnd();
+                            p.WaitForExit(15000);
+                            t.Join(2000);
+                        }
+                    }
+                    catch { }
+                }
+                else
+                {
+                    Ff.Run(Ff.Ffmpeg, "-hide_banner -nostats -i \"" + seg.File + "\" -map 0:v -vf \"fps=2,scale=160:-2,blackdetect=d=3:pix_th=0.10\" -f null -", out o, 30000);
+                }
                 var m = System.Text.RegularExpressions.Regex.Matches(o, @"black_duration:([\d\.]+)");
                 double black = 0; foreach (System.Text.RegularExpressions.Match x in m) black += double.Parse(x.Groups[1].Value, CultureInfo.InvariantCulture);
                 bool fullscreen = GameFillsScreen(GameWindowSize());
@@ -1014,9 +1222,10 @@ namespace ZergVOD
                 {
                     if (armGen != myGen || ff == null) return;
                     if (FakeBlack && !ScreenMode) black = 10;
-                    if (black >= 9 && !final) { blackStage = 2; return; }
-                    if (black < 9) { blackChecked = true; return; }
-                    Log.Info("capture looks black (" + black + " s of " + seg + ")" + (ScreenMode ? " in screen mode" : cfg.ScreenFallback ? ", switching to screen capture" : ", screen recording is off"));
+                    double needBlack = seg.Data != null ? Math.Min(9, Math.Max(3.5, (seg.End - seg.Start) * 0.85)) : 9;
+                    if (black >= needBlack && !final) { blackStage = 2; return; }
+                    if (black < needBlack) { blackChecked = true; return; }
+                    Log.Info("capture looks black (" + black + " s of " + (seg.File ?? "ram-seg") + ")" + (ScreenMode ? " in screen mode" : cfg.ScreenFallback ? ", switching to screen capture" : ", screen recording is off"));
                     if (ScreenMode)
                     { notifyMsg = "Albion's picture is still coming through black. In Albion set Display Mode to Windowed Fullscreen."; notifyErr = true; }
                     else if (!fullscreen)
@@ -1047,10 +1256,10 @@ namespace ZergVOD
                 if (InSession && Interlocked.CompareExchange(ref copyRunning, 1, 0) == 0) needCopy = true;
                 if (!blackChecked)
                 {
-                    // two separate 10 s stretches must both be black, so a long loading screen is not mistaken for it
+                    // two separate stretches must both be black, so a long loading screen is not mistaken for it
                     var l = ReadList();
-                    if (blackStage == 0 && l.Count >= 2) { blackStage = 1; CheckBlack(l[1].File, false); }
-                    else if (blackStage == 2 && l.Count >= 4) { blackStage = 3; blackChecked = true; CheckBlack(l[3].File, true); }
+                    if (blackStage == 0 && l.Count >= 2) { blackStage = 1; CheckBlack(l[1], false); }
+                    else if (blackStage == 2 && l.Count >= 4) { blackStage = 3; blackChecked = true; CheckBlack(l[3], true); }
                 }
                 // window size changed: keep going letterboxed; restart for the new size once no session is running
                 // minimized longer than the audio buffer holds: restart capture once it is back (never mid-session)
@@ -1130,6 +1339,7 @@ namespace ZergVOD
             if (InSession) { if (CopyNewParts(ReadList())) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
             if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
+            if (ramRing != null) { ramRing.Stop(); ramRing = null; }
             if (ff != null) { ff.Dispose(); ff = null; }
         }
 
@@ -1161,6 +1371,7 @@ namespace ZergVOD
 
         List<SegEntry> ReadList()
         {
+            if (useRam && ramRing != null) return ramRing.SnapshotCompleted();
             // FFmpeg appends completed rows for our unlimited CSV list. Keep partial writes
             // for the next read and reset the index whenever this recorder is re-armed.
             try
@@ -1195,6 +1406,7 @@ namespace ZergVOD
         }
         SegEntry InProgress(List<SegEntry> done)
         {
+            if (useRam && ramRing != null) return ramRing.SnapshotInProgress();
             int idx = 0;
             if (done.Count > 0)
             {
@@ -1250,7 +1462,7 @@ namespace ZergVOD
             {
                 if (ff == null) { LastError = "Not recording"; return null; }
                 var done = ReadList();
-                if (done.Count > wrap - 1) done = done.GetRange(done.Count - (wrap - 1), wrap - 1);
+                if (!useRam && done.Count > wrap - 1) done = done.GetRange(done.Count - (wrap - 1), wrap - 1);
                 cur = InProgress(done);
                 var all = new List<SegEntry>(done);
                 if (cur.End > cur.Start) all.Add(cur);
@@ -1267,27 +1479,35 @@ namespace ZergVOD
                 snapTrackNames = audio != null ? audio.ActiveTrackNames : AudioEngine.TrackNames;
                 lock (Markers) snapMarkers = new List<KeyValuePair<DateTime, string>>(Markers);
             }
+            bool fromRam = chosen.Count > 0 && chosen[0].Data != null;
             string staged = null;
-            // copy the files out first: the ring keeps rotating underneath us
-            string tmp = Path.Combine(snapBufDir, "clip_" + Guid.NewGuid().ToString("N"));
+            // For disk mode, copy the files out first because the ring rotates underneath us.
+            // For RAM mode, stream the snapshotted byte[] chunks straight into ffmpeg's stdin (zero temp disk writes!).
+            string tmp = Path.Combine(fromRam ? Program.DataDir : snapBufDir, "clip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
             Interlocked.Increment(ref pendingClips);
             try
             {
                 var files = new List<string>();
-                for (int i = 0; i < chosen.Count; i++)
+                if (!fromRam)
                 {
-                    string dst = Path.Combine(tmp, "p" + i + ".ts");
-                    try { CopyShared(chosen[i].File, dst); }
-                    catch (IOException) { LastError = "Recording restarted while saving clip"; return null; }
-                    files.Add(dst);
+                    for (int i = 0; i < chosen.Count; i++)
+                    {
+                        string dst = Path.Combine(tmp, "p" + i + ".ts");
+                        try { CopyShared(chosen[i].File, dst); }
+                        catch (IOException) { LastError = "Recording restarted while saving clip"; return null; }
+                        files.Add(dst);
+                    }
                 }
-                double ss = from - chosen[0].Start, len = to - from;
-                double lead = chosen[0].Start < 2.0 ? Ff.VideoLeadIn(files[0]) : 0;
-                if (lead > ss && len - (lead - ss) >= 1.0)
+                double ss = Math.Max(0, from - chosen[0].Start), len = to - from;
+                if (!fromRam)
                 {
-                    double shift = lead - ss;
-                    from += shift; ss = lead; len -= shift;
+                    double lead = chosen[0].Start < 2.0 ? Ff.VideoLeadIn(files[0]) : 0;
+                    if (lead > ss && len - (lead - ss) >= 1.0)
+                    {
+                        double shift = lead - ss;
+                        from += shift; ss = lead; len -= shift;
+                    }
                 }
                 var marks = new List<KeyValuePair<double, string>>();
                 foreach (var m in snapMarkers)
@@ -1303,9 +1523,43 @@ namespace ZergVOD
                 Directory.CreateDirectory(dir);
                 string outp = Path.Combine(dir, (name ?? "Albion_" + snapArmedUtc.AddSeconds(from).ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss")) + ".mp4");
                 staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
-                string o;
-                int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000, false);
+                string o = "";
+                int rc;
+                if (fromRam)
+                {
+                    var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -f mpegts -i pipe:0 -i \"" + meta
+                        + "\" -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero"
+                        + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"")
+                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardError = true };
+                    using (var p = Process.Start(psi))
+                    {
+                        Job.Assign(p);
+                        var errSb = new StringBuilder();
+                        p.ErrorDataReceived += (s2, e2) => { if (e2.Data != null) lock (errSb) errSb.AppendLine(e2.Data); };
+                        p.BeginErrorReadLine();
+                        var feed = p.StandardInput.BaseStream;
+                        var writer = new Thread(() =>
+                        {
+                            try
+                            {
+                                foreach (var ch in chosen)
+                                    if (ch.Data != null && ch.Data.Length > 0) feed.Write(ch.Data, 0, ch.Data.Length);
+                            }
+                            catch { }
+                            finally { try { feed.Close(); } catch { } }
+                        }) { IsBackground = true };
+                        writer.Start();
+                        if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } rc = -1; }
+                        else rc = p.ExitCode;
+                        writer.Join(3000);
+                        lock (errSb) o = errSb.ToString();
+                    }
+                }
+                else
+                {
+                    rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
+                        + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000, false);
+                }
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
                 outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
@@ -1338,7 +1592,7 @@ namespace ZergVOD
                 try { Directory.CreateDirectory(partsDir); }
                 catch (Exception e) { Notify("Cannot start session: " + e.Message, true); return false; }
                 parts.Clear();
-                nextEntry = ReadList().Count;
+                nextEntry = (useRam && ramRing != null) ? ramRing.TotalCount : ReadList().Count;
                 if (audio != null) audio.ResetTalk();
                 SaveSessionState();
                 InSession = true;
@@ -1349,6 +1603,32 @@ namespace ZergVOD
 
         bool CopyNewParts(List<SegEntry> list)
         {
+            if (useRam && ramRing != null)
+            {
+                int total = ramRing.TotalCount;
+                while (nextEntry < total)
+                {
+                    SegEntry entry;
+                    if (!ramRing.TryGetAtGlobalIndex(nextEntry, out entry))
+                    {
+                        KeepInterruptedSession("A segment expired from the RAM recording buffer.");
+                        return false;
+                    }
+                    if (entry.End > sessionStartStream && entry.Data != null && entry.Data.Length > 0)
+                    {
+                        string dst = Path.Combine(partsDir, "part_" + nextEntry.ToString("000000") + ".ts");
+                        try
+                        {
+                            File.WriteAllBytes(dst + ".tmp", entry.Data);
+                            File.Move(dst + ".tmp", dst);
+                            parts.Add(new SegEntry { File = dst, Start = entry.Start, End = entry.End });
+                        }
+                        catch (Exception e) { Log.Info("session ram flush: " + e.Message); return false; }
+                    }
+                    nextEntry++;
+                }
+                return true;
+            }
             while (nextEntry < list.Count)
             {
                 if (nextEntry <= list.Count - wrap)
@@ -1404,10 +1684,14 @@ namespace ZergVOD
             if (ff != null)
             {
                 var cur = InProgress(completed);
-                if (cur.End > cur.Start && File.Exists(cur.File))
+                if (cur.End > cur.Start && (cur.Data != null || File.Exists(cur.File)))
                 {
                     string dst = Path.Combine(partsDir, "part_999999.ts");
-                    try { CopyShared(cur.File, dst + ".tmp"); File.Move(dst + ".tmp", dst); }
+                    try
+                    {
+                        if (cur.Data != null) { File.WriteAllBytes(dst + ".tmp", cur.Data); File.Move(dst + ".tmp", dst); }
+                        else { CopyShared(cur.File, dst + ".tmp"); File.Move(dst + ".tmp", dst); }
+                    }
                     catch (Exception e) { KeepInterruptedSession("Could not save the final segment: " + e.Message); return; }
                     parts.Add(new SegEntry { File = dst, Start = cur.Start, End = cur.End, Partial = true });
                 }
