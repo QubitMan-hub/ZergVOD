@@ -41,7 +41,7 @@ All your clips and sessions in one place, newest first, grouped by day. Pick one
 - **Search, custom titles & notes:** filter the sidebar by title, date, note, opponent, or weapon (`/` focuses search), rename any recording inline, and jot fight notes right under the video.
 - **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
 - **Markers** from Alt+F8 are listed and clickable.
-- **Show in folder**, **Keep** and **Delete**. Keep (the star) protects a video from automatic clean-up. Delete moves the video, its review and its drawings to the Recycle Bin.
+- **Show in folder**, **Keep / Favourite** and **Delete**. Right-click any video in the sidebar to **Favourite** (star — protects it from automatic clean-up, filterable with the **★** tab), **Show in folder**, or **Delete** (moves the video, its review, and its drawings to the Recycle Bin).
 - **Storage meter** at the top: how much ZergVOD uses against its limit.
 
 The window opens in Microsoft Edge's app mode, which ships with Windows, so ZergVOD itself stays a small exe with no browser engine bundled. It is served by a tiny server inside ZergVOD that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.

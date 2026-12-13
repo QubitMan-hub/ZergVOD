@@ -167,6 +167,13 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .mixrow .mp{min-width:36px;text-align:right;color:var(--muted);font-size:12px}
 .mixrow .mm{padding:2px 7px;border-radius:5px;background:var(--tag);font-size:11.5px;color:var(--muted)}
 .mixrow .mm[aria-pressed=true]{background:var(--death);color:#fff}
+.item.ctx-open{background:var(--hover);box-shadow:inset 0 0 0 1px var(--accent)}
+.ctx{position:fixed;z-index:50;min-width:190px;padding:5px;border-radius:9px;background:var(--side);border:1px solid var(--line);box-shadow:0 10px 28px rgba(0,0,0,.45)}
+.ctx button{display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:7px 10px;border-radius:6px;font-size:13px;transition:background .1s}
+.ctx button:hover{background:var(--hover)}
+.ctx button.danger{color:var(--death)}
+.ctx button.danger.arm{background:var(--death);color:#fff;font-weight:600}
+.ctx hr{border:0;border-top:1px solid var(--line);margin:4px 6px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
 @media (max-width:900px){body{grid-template-columns:260px 1fr}.item{grid-template-columns:1fr}.item img,.item .ph{width:100%;height:auto;aspect-ratio:16/9}.fight{grid-template-columns:48px 1fr}.fight img.shot{display:none}}
 </style>
@@ -176,7 +183,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
   <div class="side-head">
     <div class="head-row"><h1>Recordings</h1><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div>
     <div class="seg" role="group" aria-label="Filter">
-      <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button>
+      <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button><button data-f="fav" aria-pressed="false" title="Favourites (kept recordings)">&#9733;</button>
     </div>
     <input class="search" id="search" type="search" placeholder="Search title, player, weapon..." aria-label="Search recordings">
   </div>
@@ -186,6 +193,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 </aside>
 <main id="main"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="ctx" id="ctx" role="menu" hidden></div>
 <div class="upd" id="upd" role="dialog" aria-labelledby="updT" hidden><b id="updT"></b><pre class="upd-notes" id="updN" hidden></pre><p id="updP"></p><div><button class="btn primary" id="updGo">Update now</button><button class="btn" id="updLater">Later</button></div></div>
 <script>
 const T = new URLSearchParams(location.search).get('t');
@@ -209,13 +217,14 @@ $('#search').addEventListener('keydown', e => { if (e.key === 'Escape') { e.targ
 
 function renderList() {
   const shown = items.filter(i => {
-    if (filter !== 'all' && i.kind !== filter) return false;
+    if (filter === 'fav' && !i.star) return false;
+    else if (filter !== 'all' && filter !== 'fav' && i.kind !== filter) return false;
     if (!query) return true;
-    const hay = `${i.title || ''} ${i.note || ''} ${i.name || ''} ${i.tags || ''} ${when(i.name, i.when)} ${i.star ? 'star kept' : ''} ${i.kills ? 'kill' : ''} ${i.deaths ? 'death' : ''}`.toLowerCase();
+    const hay = `${i.title || ''} ${i.note || ''} ${i.name || ''} ${i.tags || ''} ${when(i.name, i.when)} ${i.star ? 'star fav favourite favorite kept' : ''} ${i.kills ? 'kill' : ''} ${i.deaths ? 'death' : ''}`.toLowerCase();
     return query.split(/\s+/).every(w => hay.includes(w));
   });
   const ul = $('#list');
-  if (!shown.length) { ul.innerHTML = `<li class="note" style="padding:12px 8px">${query ? 'No matching recordings.' : filter === 'clip' ? 'No clips yet.' : filter === 'session' ? 'No sessions yet.' : ''}</li>`; return; }
+  if (!shown.length) { ul.innerHTML = `<li class="note" style="padding:12px 8px">${query ? 'No matching recordings.' : filter === 'fav' ? 'No favourites yet. Right-click any video to favourite it.' : filter === 'clip' ? 'No clips yet.' : filter === 'session' ? 'No sessions yet.' : ''}</li>`; return; }
   let html = '', last = '';
   for (const i of shown) {
     const day = when(i.name, i.when).split(' \u00b7 ')[0];
@@ -224,11 +233,69 @@ function renderList() {
     const label = i.title ? esc(i.title) : (i.kind === 'session' ? 'Session' : 'Clip');
     html += `<li><button class="item" role="option" data-id="${i.id}" aria-selected="${cur && cur.id === i.id}">
       <img src="${url('/thumb', {id: i.id})}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">
-      <span><b>${label}${i.star ? ' <span class="star" title="Kept: never auto-deleted">&#9733;</span>' : ''}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
+      <span><b>${label}${i.star ? ' <span class="star" title="Favourite: never auto-deleted">&#9733;</span>' : ''}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
   }
   ul.innerHTML = html;
-  ul.querySelectorAll('.item').forEach(b => b.onclick = () => { statsOff(); select(b.dataset.id); });
+  ul.querySelectorAll('.item').forEach(b => {
+    b.onclick = () => { Ctx.close(); statsOff(); select(b.dataset.id); };
+    b.oncontextmenu = e => { e.preventDefault(); Ctx.open(b.dataset.id, e.clientX, e.clientY, b); };
+  });
 }
+
+// ---------- sidebar right-click menu (favourite / show in folder / delete) ----------
+const Ctx = (() => {
+  let id = null, btn = null, armDel = false;
+  const el = () => $('#ctx');
+  function close() {
+    const m = el(); if (m) { m.hidden = true; m.innerHTML = ''; }
+    if (btn) { btn.classList.remove('ctx-open'); btn = null; }
+    id = null; armDel = false;
+  }
+  function render() {
+    const m = el(), it = items.find(x => x.id === id);
+    if (!m || !it) { close(); return; }
+    m.innerHTML = `<button role="menuitem" id="ctxFav"><span class="star">${it.star ? '&#9733;' : '&#9734;'}</span>${it.star ? 'Remove favourite' : 'Favourite'}</button>` +
+      `<button role="menuitem" id="ctxShow">Show in folder</button><hr>` +
+      `<button role="menuitem" id="ctxDel" class="danger${armDel ? ' arm' : ''}">${armDel ? 'Confirm delete (Recycle Bin)?' : 'Delete'}</button>`;
+    $('#ctxFav').onclick = async () => {
+      const target = id, next = !it.star;
+      close();
+      await api('/api/star?id=' + target + '&on=' + (next ? 1 : 0), {method: 'POST'});
+      it.star = next;
+      if (cur && cur.id === target) { cur.star = next; actions(); }
+      renderList();
+      toast(next ? 'Added to favourites (never auto-deleted).' : 'Removed from favourites.');
+    };
+    $('#ctxShow').onclick = () => { const target = id; close(); api('/api/reveal?id=' + target, {method: 'POST'}); };
+    $('#ctxDel').onclick = async e => {
+      e.stopPropagation();
+      if (!armDel) { armDel = true; render(); return; }
+      const target = id;
+      close();
+      if (cur && cur.id === target) { Mixer.stop(); const v = $('#v'); if (v) v.pause(); $('#main').innerHTML = ''; cur = null; }
+      await api('/api/delete?id=' + target, {method: 'POST'});
+      await refresh(true);
+      toast('Moved to Recycle Bin.');
+    };
+  }
+  function open(itemId, x, y, rowBtn) {
+    close();
+    id = itemId; btn = rowBtn; armDel = false;
+    if (btn) btn.classList.add('ctx-open');
+    const m = el(); if (!m) return;
+    render();
+    m.hidden = false;
+    const r = m.getBoundingClientRect();
+    m.style.left = Math.max(6, Math.min(x, window.innerWidth - r.width - 8)) + 'px';
+    m.style.top = Math.max(6, Math.min(y, window.innerHeight - r.height - 8)) + 'px';
+  }
+  document.addEventListener('pointerdown', e => { const m = el(); if (m && !m.hidden && !m.contains(e.target)) close(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  window.addEventListener('resize', close);
+  window.addEventListener('blur', close);
+  $('#list').addEventListener('scroll', close);
+  return {open, close};
+})();
 
 $('#list').addEventListener('keydown', e => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -316,7 +383,7 @@ function actions(confirming) {
   a.innerHTML = confirming
     ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
     : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
-  if (confirming) { $('#yes').onclick = async () => { const id = cur.id; $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
+  if (confirming) { $('#yes').onclick = async () => { const id = cur.id; Mixer.stop(); const v = $('#v'); if (v) v.pause(); $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
   else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { cur.star = !cur.star; await api('/api/star?id=' + cur.id + '&on=' + (cur.star ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === cur.id); if (it) it.star = cur.star; renderList(); actions(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
