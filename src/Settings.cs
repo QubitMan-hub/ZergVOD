@@ -182,8 +182,9 @@ namespace ZergVOD
 
             var adv = Fold(t);
             encoder = Combo(adv, "Encoder", new[] { "Automatic", "NVIDIA NVENC", "Intel Quick Sync", "AMD AMF", "Windows Media Foundation", "CPU (x264)" }, Array.IndexOf(Encoders, (cfg.Encoder ?? "auto").ToLowerInvariant()), 0);
-            outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds);
-            micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds);
+            outDev = DeviceCombo(adv, "Output audio", 0, cfg.OutputDeviceId, outDevIds, false);
+            micDev = DeviceCombo(adv, "Microphone", 1, cfg.MicDeviceId, micDevIds, true);
+            HintIn(adv, "USB/Bluetooth headsets (Plantronics, AirPods, etc.) can switch to call mode when their mic is opened. Pick your PC mic or None if game audio sounds different while recording.");
             trGame = ToggleRow(adv, "Isolated Albion track", cfg.TrackGame);
             trDis = ToggleRow(adv, "Isolated Discord track", cfg.TrackDiscord);
             trTs = ToggleRow(adv, "Isolated TeamSpeak track", cfg.TrackTeamSpeak);
@@ -220,12 +221,18 @@ namespace ZergVOD
             return t;
         }
 
-        ComboBox DeviceCombo(TableLayoutPanel t, string label, int dataFlow, string currentId, List<string> ids)
+        ComboBox DeviceCombo(TableLayoutPanel t, string label, int dataFlow, string currentId, List<string> ids, bool allowNone)
         {
             ids.Clear();
             var names = new List<string> { "Windows default" };
             ids.Add("");
             int sel = 0;
+            if (allowNone)
+            {
+                if (string.Equals(currentId, "none", StringComparison.OrdinalIgnoreCase)) sel = ids.Count;
+                ids.Add("none");
+                names.Add("None (off - keeps headset Hi-Fi)");
+            }
             foreach (var d in CaptureSource.ListDevices(dataFlow))
             {
                 if (!string.IsNullOrEmpty(currentId) && string.Equals(d.Key, currentId, StringComparison.OrdinalIgnoreCase)) sel = ids.Count;

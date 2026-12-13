@@ -70,6 +70,37 @@ namespace ZergVOD
         object GetService(ref Guid iid);
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct AudioClientProperties
+    {
+        public uint cbSize;
+        public int bIsOffload;
+        public int eCategory;
+        public int Options;
+    }
+
+    [ComImport, Guid("726778CD-F60A-4eda-82DE-E47610CD78AA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioClient2
+    {
+        // IAudioClient methods (vtable slots 0..11)
+        void Initialize(int shareMode, int streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
+        uint GetBufferSize();
+        long GetStreamLatency();
+        uint GetCurrentPadding();
+        [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closest);
+        IntPtr GetMixFormat();
+        void GetDevicePeriod(out long def, out long min);
+        void Start();
+        void Stop();
+        void Reset();
+        void SetEventHandle(IntPtr handle);
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetService(ref Guid iid);
+        // IAudioClient2 methods
+        [PreserveSig] int IsOffloadCapable(int category, out int pbOffloadCapable);
+        [PreserveSig] int SetClientProperties(ref AudioClientProperties pProperties);
+        [PreserveSig] int GetBufferSizeLimits(IntPtr pFormat, int bEventDriven, out long phnsMinBufferDuration, out long phnsMaxBufferDuration);
+    }
+
     [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioCaptureClient
     {
@@ -369,6 +400,18 @@ namespace ZergVOD
                         devId = ResolvedDeviceId(1, preferredDeviceId);
                         if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
                         ac = ActivateDevice(1, devId);
+                        // Request RAW / non-communications capture where supported so Windows AEC/voice DSP
+                        // does not alter playback sound quality on headsets.
+                        try
+                        {
+                            var ac2 = ac as IAudioClient2;
+                            if (ac2 != null)
+                            {
+                                var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 1 /* AUDCLNT_STREAMOPTIONS_RAW */ };
+                                ac2.SetClientProperties(ref props);
+                            }
+                        }
+                        catch { }
                     }
 
                     fmt = MakeFormat();
@@ -554,10 +597,11 @@ namespace ZergVOD
             gameAdvanceFrames = 48 * Math.Max(-200, Math.Min(200, gameMs));
             vad = cfg.FeatComms;
 
+            bool micOff = string.Equals(cfg.MicDeviceId, "none", StringComparison.OrdinalIgnoreCase);
             bool needGame = cfg.TrackGame;
             bool needDis = cfg.TrackDiscord || vad;
             bool needTs = cfg.TrackTeamSpeak || vad;
-            bool needMic = cfg.TrackMic || micInMix || vad;
+            bool needMic = !micOff && (cfg.TrackMic || micInMix || vad);
 
             sys = new CaptureSource("system", SourceKind.SystemLoopback, null, cfg.OutputDeviceId);
             if (needGame) game = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
@@ -580,7 +624,7 @@ namespace ZergVOD
             if (cfg.TrackGame) pGame = addPipe(TrackNames[1], false, 128);
             if (cfg.TrackDiscord) pDis = addPipe(TrackNames[2], true, 80);
             if (cfg.TrackTeamSpeak) pTs = addPipe(TrackNames[3], true, 80);
-            if (cfg.TrackMic) pMic = addPipe(TrackNames[4], true, 80);
+            if (cfg.TrackMic && !micOff) pMic = addPipe(TrackNames[4], true, 80);
             Pipes = pipes.ToArray();
             ActiveTrackNames = names.ToArray();
             ActiveTrackMono = mono.ToArray();
@@ -738,18 +782,20 @@ namespace ZergVOD
         /// and per-app capture status for Albion, Discord, and TeamSpeak.
         public static string ProbeLive(Config cfg, string outputId, string micId)
         {
+            bool micOff = string.Equals(micId, "none", StringComparison.OrdinalIgnoreCase);
             var sSys = new CaptureSource("system", SourceKind.SystemLoopback, null, outputId);
-            var sMic = new CaptureSource("mic", SourceKind.Microphone, null, micId);
+            var sMic = micOff ? null : new CaptureSource("mic", SourceKind.Microphone, null, micId);
             var sGame = new CaptureSource("albion", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.GameExe); });
             var sDis = new CaptureSource("discord", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.DiscordExe); });
             var sTs = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
-            sSys.Start(); sMic.Start(); sGame.Start(); sDis.Start(); sTs.Start();
+            sSys.Start(); if (sMic != null) sMic.Start(); sGame.Start(); sDis.Start(); sTs.Start();
             try
             {
                 long start = PcmBuffer.NowFrame();
                 Thread.Sleep(1500);
                 Func<CaptureSource, string, string> describe = (src, label) =>
                 {
+                    if (src == null) return label + ": off";
                     string st = src.Status;
                     if (!st.StartsWith("capturing")) return label + ": " + st;
                     var pcm = new byte[48000 * 4]; // 1 s sample window
@@ -778,7 +824,7 @@ namespace ZergVOD
                     describe(sTs, "TeamSpeak")
                 });
             }
-            finally { sSys.Stop(); sMic.Stop(); sGame.Stop(); sDis.Stop(); sTs.Stop(); }
+            finally { sSys.Stop(); if (sMic != null) sMic.Stop(); sGame.Stop(); sDis.Stop(); sTs.Stop(); }
         }
     }
 }
