@@ -12,14 +12,15 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.1.5.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.5.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.6.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.1.5";
+        public const string Version = "2.1.6";
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -100,7 +101,7 @@ namespace ZergVOD
             using (var mutex = new Mutex(true, "ZergVOD.SingleInstance", out created))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "ZergVOD.Show"))
             {
-                if (!created) { show.Set(); return 0; } // already running: it opens Recordings
+                if (!created) { try { AllowSetForegroundWindow(-1); } catch { } show.Set(); return 0; } // already running: it opens Recordings and brings it to front
                 if (oldRunning)
                 {
                     MessageBox.Show(OldName + " (this app's old name) is still running. Right-click its tray icon, choose Quit, then start ZergVOD again.", "ZergVOD");

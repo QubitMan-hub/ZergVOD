@@ -23,6 +23,8 @@ namespace ZergVOD
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         static readonly Dictionary<string, bool> gfxCapCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
+        static string GfxCachePath { get { return Path.Combine(Program.DataDir, "ffmpeg.cache"); } }
+
         static bool HasGfxCapture(string ffmpegExe)
         {
             lock (gfxCapCache)
@@ -30,10 +32,28 @@ namespace ZergVOD
                 bool ok;
                 if (gfxCapCache.TryGetValue(ffmpegExe, out ok)) return ok;
             }
+            string stamp = null;
+            try
+            {
+                var fi = new FileInfo(ffmpegExe);
+                stamp = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+                if (File.Exists(GfxCachePath))
+                {
+                    var parts = File.ReadAllText(GfxCachePath).Trim().Split('\t');
+                    if (parts.Length == 2 && string.Equals(parts[0], stamp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool cached = parts[1] == "1";
+                        lock (gfxCapCache) gfxCapCache[ffmpegExe] = cached;
+                        return cached;
+                    }
+                }
+            }
+            catch { }
             string o;
-            int rc = Run(ffmpegExe, "-hide_banner -h filter=gfxcapture", out o, 8000);
+            int rc = Run(ffmpegExe, "-hide_banner -h filter=gfxcapture", out o, 8000, false);
             bool has = rc == 0 && o.IndexOf("window_exe", StringComparison.OrdinalIgnoreCase) >= 0;
             lock (gfxCapCache) gfxCapCache[ffmpegExe] = has;
+            if (stamp != null) try { File.WriteAllText(GfxCachePath, stamp + "\t" + (has ? "1" : "0")); } catch { }
             if (!has) Log.Info("ffmpeg at " + ffmpegExe + " does not support gfxcapture (needs FFmpeg 8.1+)");
             return has;
         }

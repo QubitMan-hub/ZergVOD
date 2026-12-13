@@ -124,6 +124,69 @@ namespace ZergVOD
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr h, int mask, int flags);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr hProc, IntPtr addr, byte[] buf, int size, out IntPtr read);
+        [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr hProc, int cls, out PROCESS_BASIC_INFORMATION pbi, int len, out int retLen);
+        [StructLayout(LayoutKind.Sequential)] struct PROCESS_BASIC_INFORMATION { public IntPtr Reserved1, PebBaseAddress, Reserved2_0, Reserved2_1, UniqueProcessId, Reserved3; }
+
+        /// Reads another same-user 64-bit process's command line via its PEB (fast, ~1 ms, zero WMI).
+        static string ReadCommandLine(int pid)
+        {
+            IntPtr h = OpenProcess(0x0410 /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, false, pid);
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                PROCESS_BASIC_INFORMATION pbi; int ret;
+                if (NtQueryInformationProcess(h, 0, out pbi, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out ret) != 0 || pbi.PebBaseAddress == IntPtr.Zero) return null;
+                var ptrBuf = new byte[8]; IntPtr read;
+                // 64-bit PEB: ProcessParameters pointer is at offset 0x20; RTL_USER_PROCESS_PARAMETERS.CommandLine UNICODE_STRING is at offset 0x70 (Length:2, MaxLen:2, Pad:4, Buffer:8)
+                if (!ReadProcessMemory(h, IntPtr.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out read)) return null;
+                IntPtr procParams = new IntPtr(BitConverter.ToInt64(ptrBuf, 0));
+                if (procParams == IntPtr.Zero) return null;
+                var us = new byte[16];
+                if (!ReadProcessMemory(h, IntPtr.Add(procParams, 0x70), us, 16, out read)) return null;
+                int len = BitConverter.ToUInt16(us, 0);
+                IntPtr strPtr = new IntPtr(BitConverter.ToInt64(us, 8));
+                if (len <= 0 || len > 16384 || strPtr == IntPtr.Zero) return null;
+                var chars = new byte[len];
+                if (!ReadProcessMemory(h, strPtr, chars, len, out read)) return null;
+                return Encoding.Unicode.GetString(chars);
+            }
+            catch { return null; }
+            finally { CloseHandle(h); }
+        }
+
+        /// Terminates any orphaned/windowless Edge processes still holding our private ZergVOD\window profile lock,
+        /// so launching Edge --app never silently hands off to a dead windowless browser process.
+        /// Never touches the user's normal Edge browser.
+        static void KillOrphanedViewer(string profile)
+        {
+            var killed = new List<Process>();
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("msedge"))
+                {
+                    try
+                    {
+                        string cmd = ReadCommandLine(p.Id);
+                        if (cmd != null && cmd.IndexOf(profile, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            p.Kill();
+                            killed.Add(p);
+                        }
+                        else p.Dispose();
+                    }
+                    catch { try { p.Dispose(); } catch { } }
+                }
+                foreach (var p in killed)
+                {
+                    try { p.WaitForExit(1500); } catch { }
+                    try { p.Dispose(); } catch { }
+                }
+            }
+            catch { }
+        }
 
         static IntPtr FindViewer(out bool errorPage)
         {
@@ -181,18 +244,24 @@ namespace ZergVOD
             // a fresh profile: the old "viewer" one came over from GankCam with its icon cached
             string profile = Path.Combine(Program.DataDir, "window");
             if (w == IntPtr.Zero) try { var old = Path.Combine(Program.DataDir, "viewer"); if (Directory.Exists(old)) Directory.Delete(old, true); } catch { }
-            var psi = new ProcessStartInfo(edge, "--app=\"" + url + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
-                + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication --window-size=1400,880") { UseShellExecute = false };
-            if (w == IntPtr.Zero) { Process.Start(psi); return; }
-            // A window left over from a run on another port: close it and let Edge exit before opening a fresh one,
-            // otherwise Edge hands the new window to the closing browser process.
+            var psi = new ProcessStartInfo(edge, "--app=\"" + url + "\" --new-window --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-extensions --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --renderer-process-limit=2 --disable-background-mode"
+                + " --disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msShoppingExp,msEdgeCollections,EdgeDiscover,msWebAssist,OptimizationHints,MediaRouter,AutofillServerCommunication,msEdgeStartupBoost --window-size=1400,880") { UseShellExecute = false };
+            if (w == IntPtr.Zero)
+            {
+                // If Edge stayed alive as a windowless background process holding our profile lock, clear it first so the window actually opens.
+                KillOrphanedViewer(profile);
+                Process.Start(psi);
+                return;
+            }
+            // A window left over from a run on another port or showing an error page: close it cleanly before opening a fresh one.
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
                 {
                     PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
                     for (int i = 0; i < 40 && FindViewer() != IntPtr.Zero; i++) Thread.Sleep(50);
-                    Thread.Sleep(350);
+                    KillOrphanedViewer(profile);
+                    Thread.Sleep(200);
                     Process.Start(psi);
                 }
                 catch (Exception e) { Log.Info("reopen viewer: " + e.Message); }
