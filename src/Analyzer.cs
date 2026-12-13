@@ -56,16 +56,36 @@ namespace ZergVOD
         /// The killboard only lists a player's last ~10 kills/deaths, so while recording we poll
         /// every few minutes and keep everything here; the analyzer merges this with a fresh fetch.
         public static readonly Dictionary<string, KeyValuePair<bool, object>> Cache = new Dictionary<string, KeyValuePair<bool, object>>();
+        static string cacheOwner;
 
         public static string LastError;
+
+        static void EnsureCacheOwner(Config cfg)
+        {
+            string key = (cfg.Server ?? "") + "|" + (cfg.PlayerName ?? "");
+            lock (Cache)
+            {
+                if (!string.Equals(cacheOwner, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    Cache.Clear();
+                    cacheOwner = key;
+                }
+            }
+        }
 
         public static void Poll(Config cfg)
         {
             if (string.IsNullOrEmpty(cfg.PlayerName)) return;
+            EnsureCacheOwner(cfg);
             try
             {
                 string id = PlayerId(cfg);
-                if (id == null) { Log.Info("killboard: player '" + cfg.PlayerName + "' not found on " + cfg.Server); return; }
+                if (id == null)
+                {
+                    LastError = "Player '" + cfg.PlayerName + "' was not found on " + (cfg.Server ?? "this server");
+                    Log.Info("killboard: " + LastError);
+                    return;
+                }
                 LastError = null;
                 foreach (var kind in new[] { "kills", "deaths" })
                 {
@@ -209,30 +229,38 @@ namespace ZergVOD
             var mk = Json.Get(side, "markers") as IEnumerable;
             if (mk != null) foreach (var m in mk) markers.Add(new KeyValuePair<double, string>(Json.Num(m, "t"), Json.Str(m, "label")));
 
-            // ---- chapters into the MP4 (stream copy) ----
+            // ---- chapters into the MP4 (stream copy, only when enough free disk space exists) ----
             var chapters = new List<KeyValuePair<double, string>>(markers);
             foreach (var f in fights) chapters.Add(new KeyValuePair<double, string>(Math.Max(0, f.T - 3), f.Title));
             if (chapters.Count > 0 && File.Exists(video))
             {
-                string meta = Path.Combine(dir, name + ".meta.txt"), tmp = Path.Combine(dir, name + ".tmp.mp4");
-                Ff.WriteChapters(meta, chapters, dur);
-                string o;
-                int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -i \"" + meta + "\" -map 0:v -map 0:a -map_metadata 0 -map_chapters 1 -c copy -movflags +faststart \"" + tmp + "\"", out o, 30 * 60000);
-                if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                long vlen = new FileInfo(video).Length, free = Ff.FreeBytes(dir);
+                if (free > 0 && free < vlen + (256L << 20))
                 {
-                    string bak = video + ".bak";
-                    try
-                    {
-                        if (File.Exists(bak)) File.Delete(bak);
-                        File.Move(video, bak);
-                        try { File.Move(tmp, video); }
-                        catch { File.Move(bak, video); throw; }
-                        try { File.Delete(bak); } catch { }
-                    }
-                    catch (Exception ex) { Log.Info("chapter replace failed: " + ex.Message); }
+                    Log.Info("chapter remux skipped: not enough free space (" + (free >> 20) + " MB free for " + (vlen >> 20) + " MB video)");
                 }
-                else Log.Info("chapter remux failed: " + o);
-                try { File.Delete(meta); if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                else
+                {
+                    string meta = Path.Combine(dir, name + ".meta.txt"), tmp = Path.Combine(dir, name + ".tmp.mp4");
+                    Ff.WriteChapters(meta, chapters, dur);
+                    string o;
+                    int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -i \"" + meta + "\" -map 0:v -map 0:a -map_metadata 0 -map_chapters 1 -c copy -movflags +faststart \"" + tmp + "\"", out o, 30 * 60000);
+                    if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                    {
+                        string bak = video + ".bak";
+                        try
+                        {
+                            if (File.Exists(bak)) File.Delete(bak);
+                            File.Move(video, bak);
+                            try { File.Move(tmp, video); }
+                            catch { File.Move(bak, video); throw; }
+                            try { File.Delete(bak); } catch { }
+                        }
+                        catch (Exception ex) { Log.Info("chapter replace failed: " + ex.Message); }
+                    }
+                    else Log.Info("chapter remux failed: " + o);
+                    try { File.Delete(meta); if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                }
             }
 
             // ---- thumbnails + highlight clips (keyframe-accurate stream copy, no re-encode) ----
@@ -243,28 +271,32 @@ namespace ZergVOD
             {
                 var f = fights[i];
                 string o;
-                f.Thumb = (i + 1).ToString("00") + ".jpg";
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(Math.Max(0, f.T - 1)) + " -i \"" + video + "\" -frames:v 1 -vf scale=480:-2 -q:v 4 \"" + Path.Combine(rdir, f.Thumb) + "\"", out o, 30000);
-                double s0 = Math.Max(0, f.T - cfg.HighlightPreSeconds), len = cfg.HighlightPreSeconds + cfg.HighlightPostSeconds;
+                string thName = (i + 1).ToString("00") + ".jpg", thPath = Path.Combine(rdir, thName);
+                if (Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(Math.Max(0, f.T - 1)) + " -i \"" + video + "\" -frames:v 1 -vf scale=480:-2 -q:v 4 \"" + thPath + "\"", out o, 30000) == 0 && File.Exists(thPath) && new FileInfo(thPath).Length > 0)
+                    f.Thumb = thName;
+                double s0 = Math.Max(0, f.T - cfg.HighlightPreSeconds);
+                double len = Math.Max(1, Math.Min(dur, f.T + cfg.HighlightPostSeconds) - s0);
                 f.Clip = (i + 1).ToString("00") + "_" + (f.IsKill ? "kill" : "death") + ".mp4";
                 string cp = Path.Combine(rdir, f.Clip);
-                if (Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(s0) + " -i \"" + video + "\" -t " + Ff.F(len) + " -map 0:v -map 0:a -c copy -avoid_negative_ts make_zero -movflags +faststart \"" + cp + "\"", out o, 60000) == 0)
+                if (Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(s0) + " -i \"" + video + "\" -t " + Ff.F(len) + " -map 0:v -map 0:a -c copy -avoid_negative_ts make_zero -movflags +faststart \"" + cp + "\"", out o, 60000) == 0 && File.Exists(cp) && new FileInfo(cp).Length > 0)
                     reel.Append("file '" + cp.Replace("'", "'\\''") + "'\n");
                 else f.Clip = null;
             }
+            bool hasHighlights = false;
             if (reel.Length > 0)
             {
-                string rl = Path.Combine(rdir, "reel.txt"), o;
+                string rl = Path.Combine(rdir, "reel.txt"), hl = Path.Combine(rdir, "highlights.mp4"), o;
                 File.WriteAllText(rl, reel.ToString());
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -f concat -safe 0 -i \"" + rl + "\" -map 0:v -map 0:a -c copy -movflags +faststart \"" + Path.Combine(rdir, "highlights.mp4") + "\"", out o, 120000);
-                File.Delete(rl);
+                hasHighlights = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -f concat -safe 0 -i \"" + rl + "\" -map 0:v -map 0:a -c copy -movflags +faststart \"" + hl + "\"", out o, 120000) == 0 && File.Exists(hl) && new FileInfo(hl).Length > 0;
+                try { File.Delete(rl); } catch { }
             }
 
             var comms = LoadTranscript(Path.Combine(dir, name + ".srt"));
+            var sum = Summarize(fights);
             string html = Path.Combine(rdir, "review.html");
-            File.WriteAllText(html, Html(cfg, name, video, start, dur, fights, markers, comms, myId), new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(rdir, "review.md"), Markdown(cfg, name, start, dur, fights, markers), new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(rdir, "review.json"), ReviewJson(cfg, start, dur, fights, markers, comms), new UTF8Encoding(false)); // read by the Recordings window
+            File.WriteAllText(html, Html(cfg, sum, name, video, start, dur, fights, markers, comms, myId, hasHighlights), new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(rdir, "review.md"), Markdown(cfg, sum, name, start, dur, fights, markers), new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(rdir, "review.json"), ReviewJson(cfg, sum, start, dur, fights, markers, comms), new UTF8Encoding(false)); // read by the Recordings window
             Log.Info("review written " + html + " (" + fights.Count + " fights)");
             return html;
         }
@@ -362,7 +394,7 @@ namespace ZergVOD
             var s = new Summary();
             var nem = new Dictionary<string, int>();
             double bestFame = 0;
-            int ganks = 0, even = 0, gearLoss = 0, greed = 0, twoV1 = 0, healed = 0;
+            int ganks = 0, even = 0, gearLoss = 0, greed = 0, twoV1 = 0, healed = 0, healed2v1 = 0;
             foreach (var f in fights)
             {
                 double fame = Json.Num(f.Ev, "TotalVictimKillFame");
@@ -378,10 +410,11 @@ namespace ZergVOD
                     foreach (var p in (Json.Get(f.Ev, "Participants") as IEnumerable ?? new object[0]))
                     {
                         string who = Json.Str(p, "Name");
-                        nem[who] = (nem.ContainsKey(who) ? nem[who] : 0) + 1;
+                        if (who.Length > 0) nem[who] = (nem.ContainsKey(who) ? nem[who] : 0) + 1;
                     }
-                    if (n >= 3) ganks++; else if (n == 2) twoV1++; else if (n <= 1) even++;
-                    if (f.Notes.Any(x => x.StartsWith("They had healing"))) healed++;
+                    bool hadHealer = f.Notes.Any(x => x.StartsWith("They had healing"));
+                    if (n >= 3) ganks++; else if (n == 2) { twoV1++; if (hadHealer) healed2v1++; } else if (n <= 1) even++;
+                    if (hadHealer) healed++;
                     if (Json.Num(Json.Get(f.Ev, "Victim"), "AverageItemPower") + 100 < Json.Num(Json.Get(f.Ev, "Killer"), "AverageItemPower")) gearLoss++;
                     if (f.Notes.Any(x => x.Contains("over-stay"))) greed++;
                 }
@@ -391,7 +424,7 @@ namespace ZergVOD
             if (Albion.LastError != null) s.Takeaways.Add(Albion.LastError + " - fights may be missing; use Review last session again later.");
             if (s.Kills + s.Deaths == 0) s.Takeaways.Add("No killboard events in this session's time window (the killboard can lag a few minutes - re-run Analyze later).");
             if (ganks > 0) s.Takeaways.Add(ganks + " of " + s.Deaths + " deaths were to 3+ players: scouting / pathing is the biggest lever.");
-            if (twoV1 > 0) s.Takeaways.Add(twoV1 + " of " + s.Deaths + " deaths were 2v1s" + (healed > 0 ? " (" + healed + " with an enemy healer)" : "") + ": when a second player joins, reset or drag them back to your group instead of finishing the duel.");
+            if (twoV1 > 0) s.Takeaways.Add(twoV1 + " of " + s.Deaths + " deaths were 2v1s" + (healed2v1 > 0 ? " (" + healed2v1 + " with an enemy healer)" : "") + ": when a second player joins, reset or drag them back to your group instead of finishing the duel.");
             else if (healed > 0) s.Takeaways.Add(healed + " death(s) came against enemy healing: kill or out-range the healer before committing.");
             if (gearLoss > 0) s.Takeaways.Add(gearLoss + " death(s) came with a 100+ IP deficit vs the killer: pick fights you can gear-check, or upgrade the weak slots.");
             if (even > 0) s.Takeaways.Add(even + " even-numbers loss(es): watch the clips for cooldown trading and potion timing.");
@@ -440,17 +473,17 @@ footer{margin-top:48px;color:var(--muted);font-size:13px}
 @media (max-width:720px){body{padding:32px 18px 56px}.fight{grid-template-columns:1fr;gap:10px}.shot img{width:100%;height:auto}}
 ";
 
-        static string Html(Config cfg, string name, string video, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms, string myId)
+        static string Html(Config cfg, Summary s, string name, string video, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms, string myId, bool hasHighlights)
         {
-            var s = Summarize(fights);
             var b = new StringBuilder();
-            string server = cfg.Server.Length > 0 ? char.ToUpper(cfg.Server[0]) + cfg.Server.Substring(1) : "";
+            string srv = cfg.Server ?? "";
+            string server = srv.Length > 0 ? char.ToUpper(srv[0]) + srv.Substring(1) : "";
             b.Append("<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">");
             b.Append("<title>" + Esc(cfg.PlayerName) + " - session review</title><style>" + Css + "</style></head><body><header>");
             b.Append("<h1>Session review</h1><p class=meta>" + Esc(cfg.PlayerName) + " &middot; " + Esc(server) + " &middot; " + start.ToLocalTime().ToString("ddd d MMM yyyy, HH:mm") + " &middot; " + Clock(dur) + "</p>");
             b.Append("<p class=score><b class=k>" + s.Kills + "</b> " + (s.Kills == 1 ? "kill" : "kills") + " &nbsp;&middot;&nbsp; <b class=d>" + s.Deaths + "</b> " + (s.Deaths == 1 ? "death" : "deaths")
                 + " &nbsp;&middot;&nbsp; " + N(s.FameWon) + " kill fame &nbsp;&middot;&nbsp; " + N(s.FameLost) + " fame given</p>");
-            b.Append("<p class=links><a href=\"../" + Esc(Path.GetFileName(video)) + "\">Watch the full VOD</a>" + (fights.Any(f => f.Clip != null) ? " &nbsp;&middot;&nbsp; <a href=\"highlights.mp4\">Highlight reel</a>" : "") + "</p></header><main>");
+            b.Append("<p class=links><a href=\"../" + Esc(Path.GetFileName(video)) + "\">Watch the full VOD</a>" + (hasHighlights ? " &nbsp;&middot;&nbsp; <a href=\"highlights.mp4\">Highlight reel</a>" : "") + "</p></header><main>");
 
             b.Append("<h2>Takeaways</h2><ul class=take>");
             foreach (var t in s.Takeaways) b.Append("<li>" + Esc(t) + "</li>");
@@ -494,9 +527,8 @@ footer{margin-top:48px;color:var(--muted);font-size:13px}
         }
 
         /// Machine-readable review for the in-app Recordings window.
-        static string ReviewJson(Config cfg, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms)
+        static string ReviewJson(Config cfg, Summary s, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers, List<KeyValuePair<double, string>> comms)
         {
-            var s = Summarize(fights);
             var take = new List<string>(s.Takeaways);
             if (s.BestKill != null) take.Add("Best kill: " + s.BestKill);
             if (s.Nemesis != null) take.Add("Nemesis: " + s.Nemesis);
@@ -540,9 +572,8 @@ footer{margin-top:48px;color:var(--muted);font-size:13px}
             return img + "<span>" + Esc(Json.Str(p, "Name")) + (w.Length > 0 ? ", " + Esc(Albion.Pretty(w)) : "") + "</span>";
         }
 
-        static string Markdown(Config cfg, string name, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers)
+        static string Markdown(Config cfg, Summary s, string name, DateTime start, double dur, List<Fight> fights, List<KeyValuePair<double, string>> markers)
         {
-            var s = Summarize(fights);
             var b = new StringBuilder();
             b.Append("# " + name + "\n\n" + cfg.PlayerName + " - " + cfg.Server + " - " + start.ToLocalTime().ToString("yyyy-MM-dd HH:mm") + " - " + Clock(dur) + "\n\n");
             b.Append("**" + s.Kills + " kills / " + s.Deaths + " deaths** - kill fame " + N(s.FameWon) + ", fame given " + N(s.FameLost) + "\n\n## Takeaways\n\n");

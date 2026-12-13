@@ -126,10 +126,11 @@ namespace ZergVOD
     interface IAgileObject { }
 
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-    class ActivationHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
+    class ActivationHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject, IDisposable
     {
         public readonly ManualResetEvent Done = new ManualResetEvent(false);
-        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) { Done.Set(); }
+        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) { try { Done.Set(); } catch (ObjectDisposedException) { } }
+        public void Dispose() { Done.Dispose(); }
     }
 
     /// Stores PCM at the time the device captured it. Process loopback and endpoint
@@ -293,11 +294,9 @@ namespace ZergVOD
             thread.Start();
         }
 
-        public void Stop()
-        {
-            stop = true;
-            if (thread != null) thread.Join(2000);
-        }
+        public void RequestStop() { stop = true; }
+        public void JoinStop() { if (thread != null) thread.Join(2000); }
+        public void Stop() { RequestStop(); JoinStop(); }
 
         static IntPtr MakeFormat()
         {
@@ -317,10 +316,16 @@ namespace ZergVOD
 
         internal static string ResolvedDeviceId(int dataFlow, string preferredId)
         {
-            IMMDeviceEnumerator en = null;
+            return ResolvedDeviceId(dataFlow, preferredId, null);
+        }
+
+        internal static string ResolvedDeviceId(int dataFlow, string preferredId, IMMDeviceEnumerator sharedEn)
+        {
+            IMMDeviceEnumerator en = sharedEn;
+            bool ownEn = false;
             try
             {
-                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                if (en == null) { en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo(); ownEn = true; }
                 if (!string.IsNullOrEmpty(preferredId))
                 {
                     IMMDevice pref = null;
@@ -346,7 +351,7 @@ namespace ZergVOD
                 finally { Marshal.ReleaseComObject(dev); }
             }
             catch { return null; } // no device at all right now
-            finally { if (en != null) Marshal.ReleaseComObject(en); }
+            finally { if (ownEn && en != null) Marshal.ReleaseComObject(en); }
         }
 
         internal static string DeviceName(int dataFlow, string deviceId)
@@ -358,15 +363,24 @@ namespace ZergVOD
             return null;
         }
 
-        static IAudioClient ActivateDevice(int dataFlow, string deviceId)
+        static IAudioClient ActivateDevice(int dataFlow, string deviceId, IMMDeviceEnumerator sharedEn)
         {
-            var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-            IMMDevice dev = !string.IsNullOrEmpty(deviceId) ? en.GetDevice(deviceId) : en.GetDefaultAudioEndpoint(dataFlow, 0);
-            Guid iid = IID_IAudioClient;
-            object o = dev.Activate(ref iid, 23, IntPtr.Zero);
-            Marshal.ReleaseComObject(dev);
-            Marshal.ReleaseComObject(en);
-            return (IAudioClient)o;
+            IMMDeviceEnumerator en = sharedEn;
+            bool ownEn = false;
+            IMMDevice dev = null;
+            try
+            {
+                if (en == null) { en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo(); ownEn = true; }
+                dev = !string.IsNullOrEmpty(deviceId) ? en.GetDevice(deviceId) : en.GetDefaultAudioEndpoint(dataFlow, 0);
+                Guid iid = IID_IAudioClient;
+                object o = dev.Activate(ref iid, 23, IntPtr.Zero);
+                return (IAudioClient)o;
+            }
+            finally
+            {
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (ownEn && en != null) Marshal.ReleaseComObject(en);
+            }
         }
 
         static IAudioClient ActivateProcess(int pid)
@@ -383,127 +397,153 @@ namespace ZergVOD
             Marshal.WriteInt16(prop, 0, 65);
             Marshal.WriteInt32(prop, 8, 12);
             Marshal.WriteIntPtr(prop, IntPtr.Size == 8 ? 16 : 12, prm);
+            IActivateAudioInterfaceAsyncOperation op = null;
             try
             {
-                var h = new ActivationHandler();
-                IActivateAudioInterfaceAsyncOperation op;
-                ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient, prop, h, out op);
-                if (!h.Done.WaitOne(5000)) throw new TimeoutException("process loopback activation timed out");
-                int hr; object o;
-                op.GetActivateResult(out hr, out o);
-                Marshal.ReleaseComObject(op);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-                return (IAudioClient)o;
+                using (var h = new ActivationHandler())
+                {
+                    ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient, prop, h, out op);
+                    if (!h.Done.WaitOne(5000)) throw new TimeoutException("process loopback activation timed out");
+                    int hr; object o;
+                    op.GetActivateResult(out hr, out o);
+                    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                    return (IAudioClient)o;
+                }
             }
-            finally { Marshal.FreeHGlobal(prop); Marshal.FreeHGlobal(prm); }
+            finally
+            {
+                if (op != null) Marshal.ReleaseComObject(op);
+                Marshal.FreeHGlobal(prop); Marshal.FreeHGlobal(prm);
+            }
         }
 
         void Run()
         {
             string lastErr = null;
-            while (!stop)
+            IMMDeviceEnumerator threadEn = null;
+            try
             {
-                int pid = 0; string devId = null;
-                IAudioClient ac = null; IAudioCaptureClient cc = null; IntPtr fmt = IntPtr.Zero;
-                try
+                if (kind != SourceKind.Process)
+                    try { threadEn = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo(); } catch { }
+                while (!stop)
                 {
-                    int flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    if (kind == SourceKind.Process)
+                    int pid = 0; string devId = null;
+                    IAudioClient ac = null; IAudioCaptureClient cc = null; IntPtr fmt = IntPtr.Zero;
+                    bool sleepAfter = false;
+                    try
                     {
-                        pid = findPid();
-                        if (pid == 0) { Status = "not running"; Buffer.Clear(); Sleep(2000); continue; }
-                        ac = ActivateProcess(pid);
-                        flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-                    }
-                    else if (kind == SourceKind.SystemLoopback)
-                    {
-                        devId = ResolvedDeviceId(0, preferredDeviceId);
-                        if (devId == null) { Status = "no device"; Buffer.Clear(); Sleep(5000); continue; }
-                        ac = ActivateDevice(0, devId); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-                    }
-                    else
-                    {
-                        devId = ResolvedDeviceId(1, preferredDeviceId);
-                        if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
-                        ac = ActivateDevice(1, devId);
-                        // Request RAW / non-communications capture where supported so Windows AEC/voice DSP
-                        // does not alter playback sound quality on headsets.
-                        try
+                        int flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        if (kind == SourceKind.Process)
                         {
-                            var ac2 = ac as IAudioClient2;
-                            if (ac2 != null)
-                            {
-                                var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 1 /* AUDCLNT_STREAMOPTIONS_RAW */ };
-                                ac2.SetClientProperties(ref props);
-                            }
+                            pid = findPid();
+                            if (pid == 0) { Status = "not running"; Buffer.Clear(); Sleep(2000); continue; }
+                            ac = ActivateProcess(pid);
+                            flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
                         }
-                        catch { }
-                    }
+                        else if (kind == SourceKind.SystemLoopback)
+                        {
+                            devId = ResolvedDeviceId(0, preferredDeviceId, threadEn);
+                            if (devId == null) { Status = "no device"; Buffer.Clear(); Sleep(5000); continue; }
+                            ac = ActivateDevice(0, devId, threadEn); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+                        }
+                        else
+                        {
+                            devId = ResolvedDeviceId(1, preferredDeviceId, threadEn);
+                            if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
+                            ac = ActivateDevice(1, devId, threadEn);
+                            // Request RAW / non-communications capture where supported so Windows AEC/voice DSP
+                            // does not alter playback sound quality on headsets.
+                            try
+                            {
+                                var ac2 = ac as IAudioClient2;
+                                if (ac2 != null)
+                                {
+                                    var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 1 /* AUDCLNT_STREAMOPTIONS_RAW */ };
+                                    ac2.SetClientProperties(ref props);
+                                }
+                            }
+                            catch { }
+                        }
 
-                    fmt = MakeFormat();
-                    ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
-                    using (var ev = new AutoResetEvent(false))
-                    {
-                        ac.SetEventHandle(ev.SafeWaitHandle.DangerousGetHandle());
-                        Guid iid = IID_IAudioCaptureClient;
-                        cc = (IAudioCaptureClient)ac.GetService(ref iid);
-                        ac.Start();
-                        lastErr = null;
-                        Status = pid != 0 ? "capturing pid " + pid : "capturing";
-                        Log.Info("audio " + Name + ": " + Status);
-                        int nextCheck = Environment.TickCount + 2000;
-                        while (!stop)
+                        fmt = MakeFormat();
+                        ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
+                        using (var ev = new AutoResetEvent(false))
                         {
-                            ev.WaitOne(100);
-                            int frames;
-                            while (cc.GetNextPacketSize(out frames) == 0 && frames > 0)
+                            try
                             {
-                                IntPtr data; int got, bf; long d1, d2;
-                                int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
-                                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-                                if (hr != 0 || got == 0) break;
-                                Buffer.Write(data, got, bf, d2);
-                                cc.ReleaseBuffer(got);
+                                ac.SetEventHandle(ev.SafeWaitHandle.DangerousGetHandle());
+                                Guid iid = IID_IAudioCaptureClient;
+                                cc = (IAudioCaptureClient)ac.GetService(ref iid);
+                                ac.Start();
+                                lastErr = null;
+                                Status = pid != 0 ? "capturing pid " + pid : "capturing";
+                                Log.Info("audio " + Name + ": " + Status);
+                                int nextCheck = Environment.TickCount + 2000;
+                                while (!stop)
+                                {
+                                    ev.WaitOne(50);
+                                    int frames;
+                                    while (cc.GetNextPacketSize(out frames) == 0 && frames > 0)
+                                    {
+                                        IntPtr data; int got, bf; long d1, d2;
+                                        int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
+                                        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                                        if (hr != 0 || got == 0) break;
+                                        Buffer.Write(data, got, bf, d2);
+                                        cc.ReleaseBuffer(got);
+                                    }
+                                    if (Environment.TickCount - nextCheck > 0)
+                                    {
+                                        nextCheck = Environment.TickCount + 2000;
+                                        if (kind == SourceKind.Process) { if (findPid() != pid) break; } // app restarted or closed
+                                        else if (ResolvedDeviceId(kind == SourceKind.SystemLoopback ? 0 : 1, preferredDeviceId, threadEn) != devId) { Log.Info("audio " + Name + ": device changed, switching"); break; }
+                                    }
+                                }
                             }
-                            if (Environment.TickCount - nextCheck > 0)
+                            finally
                             {
-                                nextCheck = Environment.TickCount + 2000;
-                                if (kind == SourceKind.Process) { if (findPid() != pid) break; } // app restarted or closed
-                                else if (ResolvedDeviceId(kind == SourceKind.SystemLoopback ? 0 : 1, preferredDeviceId) != devId) { Log.Info("audio " + Name + ": device changed, switching"); break; }
+                                // Always stop & release WASAPI before ev is disposed so Windows never signals a closed/reused handle.
+                                try { if (ac != null) ac.Stop(); } catch { }
+                                if (cc != null) { Marshal.ReleaseComObject(cc); cc = null; }
+                                if (ac != null) { Marshal.ReleaseComObject(ac); ac = null; }
                             }
                         }
-                        ac.Stop();
                     }
-                }
-                catch (COMException ce)
-                {
-                    if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80004001) || ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))
+                    catch (COMException ce)
                     {
-                        // Windows 10 builds older than 2004 do not support VAD\Process_Loopback: keep recording cleanly with system mix + mic.
-                        Status = "unsupported";
-                        Log.Info("audio " + Name + ": per-app audio requires Windows 10 2004+ (" + ce.Message + "), continuing with system mix");
-                        return;
+                        if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80004001) || ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))
+                        {
+                            // Windows 10 builds older than 2004 do not support VAD\Process_Loopback: keep recording cleanly with system mix + mic.
+                            Status = "unsupported";
+                            Log.Info("audio " + Name + ": per-app audio requires Windows 10 2004+ (" + ce.Message + "), continuing with system mix");
+                            return;
+                        }
+                        Status = "error";
+                        if (ce.Message != lastErr) { lastErr = ce.Message; Log.Info("audio " + Name + " error: " + ce.Message); }
+                        sleepAfter = true;
                     }
-                    Status = "error";
-                    if (ce.Message != lastErr) { lastErr = ce.Message; Log.Info("audio " + Name + " error: " + ce.Message); }
-                    Sleep(5000);
+                    catch (Exception e)
+                    {
+                        Status = "error";
+                        if (e.Message != lastErr) { lastErr = e.Message; Log.Info("audio " + Name + " error: " + e.Message); }
+                        sleepAfter = true;
+                    }
+                    finally
+                    {
+                        if (cc != null) Marshal.ReleaseComObject(cc);
+                        if (ac != null) Marshal.ReleaseComObject(ac);
+                        if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
+                    }
+                    if (sleepAfter && !stop) Sleep(5000);
                 }
-                catch (Exception e)
-                {
-                    Status = "error";
-                    if (e.Message != lastErr) { lastErr = e.Message; Log.Info("audio " + Name + " error: " + e.Message); }
-                    Sleep(5000);
-                }
-                finally
-                {
-                    if (cc != null) Marshal.ReleaseComObject(cc);
-                    if (ac != null) Marshal.ReleaseComObject(ac);
-                    if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
-                }
+            }
+            finally
+            {
+                if (threadEn != null) Marshal.ReleaseComObject(threadEn);
             }
         }
 
-        void Sleep(int ms) { for (int i = 0; i < ms / 100 && !stop; i++) Thread.Sleep(100); }
+        void Sleep(int ms) { for (int i = 0; i < ms / 50 && !stop; i++) Thread.Sleep(50); }
     }
 
     /// One ffmpeg input. A thread waits for ffmpeg to connect, then drains a small queue.
@@ -607,6 +647,8 @@ namespace ZergVOD
         readonly Talk[] open = new Talk[3];
         readonly long[] lastLoud = new long[3];
         static readonly string[] Talkers = { "Discord", "TeamSpeak", "You" };
+        static int pipeSeq;
+        static readonly long vadHoldTicks = System.Diagnostics.Stopwatch.Frequency * 400 / 1000;
         public readonly PipeOut[] Pipes;
         public readonly string[] ActiveTrackNames;
         public readonly bool[] ActiveTrackMono;
@@ -638,7 +680,7 @@ namespace ZergVOD
             if (needTs) ts = new CaptureSource("teamspeak", SourceKind.Process, delegate { return ProcessScan.FindRoot(cfg.TeamSpeakExe); });
             if (needMic) mic = new CaptureSource("mic", SourceKind.Microphone, null, cfg.MicDeviceId);
 
-            string tag = "zergvod_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount;
+            string tag = "zergvod_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + Environment.TickCount + "_" + Interlocked.Increment(ref pipeSeq);
             var pipes = new List<PipeOut>();
             var names = new List<string>();
             var mono = new List<bool>();
@@ -782,15 +824,16 @@ namespace ZergVOD
         /// Level-based voice activity: RMS over 10 ms frames above about -42 dBFS, held for 400 ms.
         void Detect(int k, byte[] b, int bytes, bool hasAudio)
         {
-            long now = Environment.TickCount;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
             bool loud = false;
             if (hasAudio)
             {
                 for (int off = 0; off + 1920 <= bytes && !loud; off += 1920)
                 {
                     double sum = 0;
-                    for (int i = off; i < off + 1920; i += 4) { int v = (short)(b[i] | b[i + 1] << 8); sum += (double)v * v; }
-                    if (sum / 480 > 260 * 260) loud = true;
+                    // Check both L and R channels (mono USB/XLR mics may feed right channel only)
+                    for (int i = off; i < off + 1920; i += 2) { int v = (short)(b[i] | b[i + 1] << 8); sum += (double)v * v; }
+                    if (sum / 960 > 260 * 260) loud = true;
                 }
             }
             lock (talk)
@@ -800,7 +843,7 @@ namespace ZergVOD
                     lastLoud[k] = now;
                     if (open[k] == null) { open[k] = new Talk { Start = DateTime.UtcNow, Who = Talkers[k] }; }
                 }
-                else if (open[k] != null && now - lastLoud[k] > 400)
+                else if (open[k] != null && now - lastLoud[k] > vadHoldTicks)
                 {
                     open[k].End = DateTime.UtcNow.AddMilliseconds(-400);
                     if ((open[k].End - open[k].Start).TotalMilliseconds >= 250) talk.Add(open[k]);
@@ -824,12 +867,18 @@ namespace ZergVOD
         public void Stop()
         {
             stop = true;
+            // Signal all capture threads to exit in parallel before joining so Disarm/restart is instant.
+            sys.RequestStop();
+            if (game != null) game.RequestStop();
+            if (discord != null) discord.RequestStop();
+            if (ts != null) ts.RequestStop();
+            if (mic != null) mic.RequestStop();
             if (pump != null) pump.Join(1000);
-            sys.Stop();
-            if (game != null) game.Stop();
-            if (discord != null) discord.Stop();
-            if (ts != null) ts.Stop();
-            if (mic != null) mic.Stop();
+            sys.JoinStop();
+            if (game != null) game.JoinStop();
+            if (discord != null) discord.JoinStop();
+            if (ts != null) ts.JoinStop();
+            if (mic != null) mic.JoinStop();
             foreach (var p in Pipes) p.Close();
         }
 

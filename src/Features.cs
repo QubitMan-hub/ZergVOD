@@ -205,13 +205,26 @@ namespace ZergVOD
                     { "size", Math.Max(1, (int)Json.Num(ev, "numberOfParticipants")) + Math.Max(0, (int)Json.Num(ev, "groupMemberCount") - 1) },
                     { "activity", activity }, { "silver", Math.Round(silver) }
                 };
-                try { File.WriteAllText(PathOf, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(d)); } catch { }
+                try
+                {
+                    string tmp = PathOf + ".tmp." + System.Threading.Thread.CurrentThread.ManagedThreadId;
+                    File.WriteAllText(tmp, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(d));
+                    if (File.Exists(PathOf)) { try { File.Replace(tmp, PathOf, null); } catch { File.Copy(tmp, PathOf, true); try { File.Delete(tmp); } catch { } } }
+                    else File.Move(tmp, PathOf);
+                }
+                catch { }
             }
+        }
+
+        static bool IsKill(Dictionary<string, object> r)
+        {
+            object v;
+            return r != null && r.TryGetValue("kill", out v) && v is bool && (bool)v;
         }
 
         static object Row(string label, IEnumerable<Dictionary<string, object>> g)
         {
-            int k = g.Count(r => (bool)r["kill"]), d = g.Count(r => !(bool)r["kill"]);
+            int k = g.Count(IsKill), d = g.Count(r => !IsKill(r));
             return new Dictionary<string, object> { { "label", label }, { "kills", k }, { "deaths", d } };
         }
 
@@ -220,14 +233,15 @@ namespace ZergVOD
         {
             List<Dictionary<string, object>> rows;
             lock (gate) rows = Data().Values.OfType<Dictionary<string, object>>().ToList();
-            var deaths = rows.Where(r => !(bool)r["kill"]).ToList();
             Func<Dictionary<string, object>, string, double> num = (r, k) => r.ContainsKey(k) && r[k] != null ? Convert.ToDouble(r[k], CultureInfo.InvariantCulture) : 0;
             Func<Dictionary<string, object>, string, string> str = (r, k) => r.ContainsKey(k) && r[k] != null ? r[k].ToString() : "";
+            rows.Sort((a, b) => string.Compare(str(a, "utc"), str(b, "utc"), StringComparison.Ordinal));
+            var deaths = rows.Where(r => !IsKill(r)).ToList();
             var res = new Dictionary<string, object>();
             res["total"] = rows.Count;
             res["kills"] = rows.Count - deaths.Count;
             res["deaths"] = deaths.Count;
-            res["since"] = rows.Count > 0 ? rows.Min(r => str(r, "utc")) : null;
+            res["since"] = rows.Count > 0 ? str(rows[0], "utc") : null;
             res["byFoeWeapon"] = rows.Where(r => str(r, "foe") != "-" && str(r, "foe") != "").GroupBy(r => str(r, "foe"))
                 .Select(g => Row(g.Key, g)).OrderByDescending(x => (int)((Dictionary<string, object>)x)["deaths"]).ThenBy(x => (int)((Dictionary<string, object>)x)["kills"]).Take(10).ToList();
             res["byGear"] = rows.Where(r => num(r, "myIp") > 0 && num(r, "foeIp") > 0).GroupBy(r =>
@@ -245,7 +259,7 @@ namespace ZergVOD
             res["byBuild"] = rows.Where(r => str(r, "mine") != "-" && str(r, "mine") != "").GroupBy(r => str(r, "mine")).Select(g => Row(g.Key, g))
                 .OrderByDescending(x => (int)((Dictionary<string, object>)x)["kills"] + (int)((Dictionary<string, object>)x)["deaths"]).Take(10).ToList();
             res["byActivity"] = rows.Where(r => str(r, "activity").Length > 0).GroupBy(r => Activities.Name(str(r, "activity"))).Select(g => Row(g.Key, g)).ToList();
-            double lost = deaths.Sum(r => num(r, "silver")), destroyed = rows.Where(r => (bool)r["kill"]).Sum(r => num(r, "silver"));
+            double lost = deaths.Sum(r => num(r, "silver")), destroyed = rows.Where(IsKill).Sum(r => num(r, "silver"));
             res["silver"] = lost + destroyed > 0 ? new Dictionary<string, object> { { "lost", lost }, { "destroyed", destroyed } } : null;
             return res;
         }
@@ -346,9 +360,12 @@ namespace ZergVOD
             if (clip != null && File.Exists(clip))
             {
                 double dur = Ff.Duration(clip);
-                string req = "{\"start\":0,\"end\":" + Ff.F(dur) + ",\"limitMB\":10,\"tracks\":[0],\"height\":1080}";
-                var job = Share.Start(cfg, clip, req, Path.Combine(cfg.ResolvedOutputDir, "Shared"), small => Send(cfg, ev, kill, small, silver));
-                if (job != null) return; // Send runs when the small copy is ready
+                if (dur >= 1)
+                {
+                    string req = "{\"start\":0,\"end\":" + Ff.F(dur) + ",\"limitMB\":10,\"tracks\":[0],\"height\":1080}";
+                    var job = Share.Start(cfg, clip, req, Path.Combine(cfg.ResolvedOutputDir, "Shared"), small => Send(cfg, ev, kill, small, silver), () => Send(cfg, ev, kill, null, silver));
+                    if (job != null) return; // Send runs when the small copy is ready (or falls back to text card on error)
+                }
             }
             Send(cfg, ev, kill, null, silver);
         }
@@ -536,15 +553,51 @@ namespace ZergVOD
             return n;
         }
 
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct SHFILEOPSTRUCT64 { public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo; public ushort fFlags; public bool fAnyOperationsAborted; public IntPtr hNameMappings; public string lpszProgressTitle; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode, Pack = 1)]
+        struct SHFILEOPSTRUCT32 { public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo; public ushort fFlags; public bool fAnyOperationsAborted; public IntPtr hNameMappings; public string lpszProgressTitle; }
+        [System.Runtime.InteropServices.DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int SHFileOperation64(ref SHFILEOPSTRUCT64 op);
+        [System.Runtime.InteropServices.DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 op);
+
+        static bool SilentRecyclePath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path))) return true;
+            // FO_DELETE=3; FOF_SILENT(0x4) | FOF_NOCONFIRMATION(0x10) | FOF_ALLOWUNDO(0x40) | FOF_NOERRORUI(0x400) = 0x0454
+            const ushort flags = 0x0454;
+            string pFrom = Path.GetFullPath(path) + "\0\0";
+            int rc;
+            if (IntPtr.Size == 8)
+            {
+                var op = new SHFILEOPSTRUCT64 { wFunc = 3, pFrom = pFrom, fFlags = flags };
+                rc = SHFileOperation64(ref op);
+            }
+            else
+            {
+                var op = new SHFILEOPSTRUCT32 { wFunc = 3, pFrom = pFrom, fFlags = flags };
+                rc = SHFileOperation32(ref op);
+            }
+            return rc == 0;
+        }
+
+        static long DirSize(string dir)
+        {
+            if (!Directory.Exists(dir)) return 0;
+            long n = 0;
+            try { foreach (var f in new DirectoryInfo(dir).GetFiles("*", SearchOption.AllDirectories)) n += f.Length; } catch { }
+            return n;
+        }
+
         public static void Recycle(string video)
         {
-            var ui = Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs;
-            var bin = Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin;
             string dir = Path.GetDirectoryName(video), stem = Path.GetFileNameWithoutExtension(video);
-            if (File.Exists(video)) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(video, ui, bin);
+            if (File.Exists(video) && !SilentRecyclePath(video))
+                throw new IOException("Could not move " + Path.GetFileName(video) + " to the Recycle Bin (file may be in use).");
             foreach (var ext in new[] { ".session.json", ".draw.json", ".battles.json" })
-                if (File.Exists(Path.Combine(dir, stem + ext))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(Path.Combine(dir, stem + ext), ui, bin);
-            if (Directory.Exists(Path.Combine(dir, stem + "_review"))) Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(Path.Combine(dir, stem + "_review"), ui, bin);
+                SilentRecyclePath(Path.Combine(dir, stem + ext));
+            SilentRecyclePath(Path.Combine(dir, stem + "_review"));
             SetStar(video, false);
         }
 
@@ -560,7 +613,10 @@ namespace ZergVOD
                     var now = DateTime.Now;
                     if (cfg.SessionKeepDays > 0)
                         foreach (var f in Videos(cfg, "Sessions").ToList())
-                            if (!IsStarred(f.FullName) && !Same(f.FullName, protect) && (now - f.LastWriteTime).TotalDays > cfg.SessionKeepDays) { Recycle(f.FullName); n++; Log.Info("retention: recycled " + f.Name); }
+                            if (!IsStarred(f.FullName) && !Same(f.FullName, protect) && (now - f.LastWriteTime).TotalDays > cfg.SessionKeepDays)
+                            {
+                                try { Recycle(f.FullName); n++; Log.Info("retention: recycled " + f.Name); } catch (Exception ex) { Log.Info("retention: " + ex.Message); }
+                            }
                     long limit = LimitBytes(cfg), used = Used(cfg);
                     if (used > limit)
                     {
@@ -571,9 +627,9 @@ namespace ZergVOD
                         {
                             if (used <= limit) break;
                             if (IsStarred(f.FullName) || Same(f.FullName, protect)) continue;
-                            long len = f.Length;
-                            Recycle(f.FullName); n++; used -= len;
-                            Log.Info("storage cap: recycled " + f.Name);
+                            long len = f.Length + DirSize(Path.Combine(f.DirectoryName, Path.GetFileNameWithoutExtension(f.Name) + "_review"));
+                            try { Recycle(f.FullName); n++; used -= len; Log.Info("storage cap: recycled " + f.Name); }
+                            catch (Exception ex) { Log.Info("storage cap: " + ex.Message); }
                         }
                     }
                 }
@@ -595,15 +651,17 @@ namespace ZergVOD
         }
 
         static int shrinking;
+        static readonly Dictionary<string, KeyValuePair<long, string>> codecCache = new Dictionary<string, KeyValuePair<long, string>>(StringComparer.OrdinalIgnoreCase);
 
         /// Re-encodes one old H.264 session to HEVC when the PC is on AC power and idle. Replaces the original
         /// (to the Recycle Bin) only if the new file has the same duration and every audio track.
         public static void MaybeShrink(Config cfg, bool recording)
         {
-            if (!cfg.ShrinkOldSessions || recording || Interlocked.CompareExchange(ref shrinking, 1, 0) != 0) return;
+            if (!cfg.ShrinkOldSessions || recording || !Ff.HevcPlayable() || Interlocked.CompareExchange(ref shrinking, 1, 0) != 0) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 System.Diagnostics.Process p = null;
+                string tmp = null;
                 try
                 {
                     if (System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online || IdleSeconds() < 600) return;
@@ -611,9 +669,9 @@ namespace ZergVOD
                     string enc = HevcEncoder(cfg.Quality + 2);
                     if (enc == null) return;
                     var f = Videos(cfg, "Sessions").Where(v => (DateTime.Now - v.LastWriteTime).TotalDays >= cfg.ShrinkAfterDays && !v.Name.EndsWith(".tmp.mp4")).OrderBy(v => v.LastWriteTime)
-                        .FirstOrDefault(v => Codec(v.FullName) == "h264");
+                        .FirstOrDefault(v => CachedCodec(v) == "h264");
                     if (f == null) return;
-                    string tmp = Path.Combine(f.DirectoryName, Path.GetFileNameWithoutExtension(f.Name) + ".tmp.mp4");
+                    tmp = Path.Combine(f.DirectoryName, Path.GetFileNameWithoutExtension(f.Name) + ".tmp.mp4");
                     Log.Info("shrink: " + f.Name + " with " + enc);
                     var psi = new System.Diagnostics.ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + f.FullName + "\" -map 0 -map_chapters 0 -c copy -c:v " + enc + " -tag:v hvc1 -movflags +faststart \"" + tmp + "\"")
                     { UseShellExecute = false, CreateNoWindow = true };
@@ -622,21 +680,36 @@ namespace ZergVOD
                     try { p.PriorityClass = System.Diagnostics.ProcessPriorityClass.Idle; } catch { }
                     while (!p.WaitForExit(5000))
                         if (IdleSeconds() < 60 || System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online)
-                        { try { p.Kill(); } catch { } p.WaitForExit(); Log.Info("shrink: paused (PC in use)"); TryDelete(tmp); return; }
-                    if (p.ExitCode != 0 || !File.Exists(tmp)) { TryDelete(tmp); return; }
+                        { try { p.Kill(); } catch { } p.WaitForExit(); Log.Info("shrink: paused (PC in use)"); return; }
+                    if (p.ExitCode != 0 || !File.Exists(tmp)) return;
                     double a = Ff.Duration(f.FullName), b = Ff.Duration(tmp);
                     if (Math.Abs(a - b) > 0.5 || Streams(tmp) != Streams(f.FullName) || new FileInfo(tmp).Length >= f.Length)
-                    { Log.Info("shrink: check failed (" + a + " vs " + b + "), kept original"); TryDelete(tmp); return; }
+                    { Log.Info("shrink: check failed (" + a + " vs " + b + "), kept original"); return; }
                     var stamp = f.LastWriteTime;
                     long before = f.Length, after = new FileInfo(tmp).Length;
-                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(f.FullName, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                    if (!SilentRecyclePath(f.FullName)) { Log.Info("shrink: original is in use, skipped"); return; }
                     File.Move(tmp, f.FullName);
+                    tmp = null;
                     File.SetLastWriteTime(f.FullName, stamp); // keep its place in the list and the retention clock
+                    lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp.Ticks, "hevc");
                     Log.Info("shrink: " + f.Name + " " + (before >> 20) + " MB -> " + (after >> 20) + " MB");
                 }
                 catch (Exception e) { Log.Info("shrink: " + e.Message); }
-                finally { if (p != null) p.Dispose(); shrinking = 0; }
+                finally { if (tmp != null) TryDelete(tmp); if (p != null) p.Dispose(); shrinking = 0; }
             });
+        }
+
+        static string CachedCodec(FileInfo f)
+        {
+            long stamp = f.LastWriteTimeUtc.Ticks;
+            lock (codecCache)
+            {
+                KeyValuePair<long, string> hit;
+                if (codecCache.TryGetValue(f.FullName, out hit) && hit.Key == stamp) return hit.Value;
+            }
+            string c = Codec(f.FullName);
+            if (!string.IsNullOrEmpty(c)) lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp, c);
+            return c;
         }
 
         static void TryDelete(string f) { try { File.Delete(f); } catch { } }

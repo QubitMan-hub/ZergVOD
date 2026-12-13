@@ -24,13 +24,15 @@ namespace ZergVOD
         TcpListener listener;
         int port;
         string token;
-        volatile string pendingSelect;
+        string pendingSelect;
         bool samePort;
         DateTime lastPing = DateTime.MinValue;
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        readonly object startLock = new object();
+        readonly object storageLock = new object();
         readonly Semaphore thumbGate = new Semaphore(2, 2); // at most 2 ffmpeg thumbnailers at once
         readonly Dictionary<string, Dictionary<string, object>> meta = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, Dictionary<string, string>> notes = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        static string ToJson(object o) { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(o); }
         string MetaPath { get { return Path.Combine(Program.DataDir, "library.json"); } }
         string NotesPath { get { return Path.Combine(Program.DataDir, "notes.json"); } }
         string ThumbDir { get { return Path.Combine(Program.DataDir, "thumbs"); } }
@@ -55,44 +57,47 @@ namespace ZergVOD
 
         void EnsureStarted()
         {
-            if (listener != null) return;
-            try
+            lock (startLock)
             {
-                var saved = Json.Parse(File.ReadAllText(MetaPath)) as Dictionary<string, object>;
-                if (saved != null) foreach (var kv in saved) { var d = kv.Value as Dictionary<string, object>; if (d != null) meta[kv.Key] = d; }
-            }
-            catch { }
-            LoadNotes();
-            // Same port and secret across restarts (kept in the user's own LocalAppData), so an open
-            // Recordings window simply reconnects when ZergVOD restarts.
-            string keyFile = Path.Combine(Program.DataDir, "viewer.key");
-            int want = 0;
-            try { var k = File.ReadAllText(keyFile).Split('|'); want = int.Parse(k[0]); token = k[1]; } catch { }
-            if (string.IsNullOrEmpty(token) || token.Length < 32) token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
-            try
-            {
-                // no ReuseAddress: on Windows it would let us bind on top of a socket that is still listening
-                listener = new TcpListener(IPAddress.Loopback, want);
-                listener.Start();
-            }
-            catch (SocketException) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
-            // Not inheritable: otherwise Edge and ffmpeg, started by us, keep the port open after we quit,
-            // and a restarted ZergVOD (an update) would find the page talking to a dead socket.
-            SetHandleInformation(listener.Server.Handle, 1 /* HANDLE_FLAG_INHERIT */, 0);
-            port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            samePort = port == want;
-            try { File.WriteAllText(keyFile, port + "|" + token); } catch { }
-            var t = new Thread(() =>
-            {
-                while (true)
+                if (listener != null) return;
+                try
                 {
-                    TcpClient c;
-                    try { c = listener.AcceptTcpClient(); } catch { return; }
-                    ThreadPool.QueueUserWorkItem(_ => Handle(c));
+                    var saved = Json.Parse(File.ReadAllText(MetaPath)) as Dictionary<string, object>;
+                    if (saved != null) foreach (var kv in saved) { var d = kv.Value as Dictionary<string, object>; if (d != null) meta[kv.Key] = d; }
                 }
-            }) { IsBackground = true, Name = "library-http" };
-            t.Start();
-            Log.Info("library on 127.0.0.1:" + port);
+                catch { }
+                LoadNotes();
+                // Same port and secret across restarts (kept in the user's own LocalAppData), so an open
+                // Recordings window simply reconnects when ZergVOD restarts.
+                string keyFile = Path.Combine(Program.DataDir, "viewer.key");
+                int want = 0;
+                try { var k = File.ReadAllText(keyFile).Split('|'); want = int.Parse(k[0]); token = k[1]; } catch { }
+                if (string.IsNullOrEmpty(token) || token.Length < 32) token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                try
+                {
+                    // no ReuseAddress: on Windows it would let us bind on top of a socket that is still listening
+                    listener = new TcpListener(IPAddress.Loopback, want);
+                    listener.Start();
+                }
+                catch (SocketException) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
+                // Not inheritable: otherwise Edge and ffmpeg, started by us, keep the port open after we quit,
+                // and a restarted ZergVOD (an update) would find the page talking to a dead socket.
+                SetHandleInformation(listener.Server.Handle, 1 /* HANDLE_FLAG_INHERIT */, 0);
+                port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                samePort = port == want;
+                try { File.WriteAllText(keyFile, port + "|" + token); } catch { }
+                var t = new Thread(() =>
+                {
+                    while (true)
+                    {
+                        TcpClient c;
+                        try { c = listener.AcceptTcpClient(); } catch { return; }
+                        ThreadPool.QueueUserWorkItem(_ => Handle(c));
+                    }
+                }) { IsBackground = true, Name = "library-http" };
+                t.Start();
+                Log.Info("library on 127.0.0.1:" + port);
+            }
         }
 
         // ---------- window ----------
@@ -143,7 +148,7 @@ namespace ZergVOD
             IntPtr w = FindViewer();
             if (w != IntPtr.Zero && (samePort || (DateTime.UtcNow - lastPing).TotalSeconds < 10)) // the open window polls this port and will pick it up
             {
-                pendingSelect = id; // the open page picks this up on its next poll
+                Interlocked.Exchange(ref pendingSelect, id); // the open page picks this up on its next poll
                 if (IsIconic(w)) ShowWindow(w, 9);
                 SetForegroundWindow(w);
                 return;
@@ -161,16 +166,22 @@ namespace ZergVOD
             // otherwise Edge hands the new window to the closing browser process.
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
-                for (int i = 0; i < 40 && FindViewer() != IntPtr.Zero; i++) Thread.Sleep(100);
-                Thread.Sleep(1500);
-                Process.Start(psi);
+                try
+                {
+                    PostMessage(w, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                    for (int i = 0; i < 40 && FindViewer() != IntPtr.Zero; i++) Thread.Sleep(100);
+                    Thread.Sleep(1500);
+                    Process.Start(psi);
+                }
+                catch (Exception e) { Log.Info("reopen viewer: " + e.Message); }
             });
         }
         // ---------- ids & files ----------
         string Id(string path)
         {
-            string rel = path.StartsWith(Root, StringComparison.OrdinalIgnoreCase) ? path.Substring(Root.Length).TrimStart('\\') : path;
+            string rootFull = Path.GetFullPath(Root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string full = Path.GetFullPath(path);
+            string rel = full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase) ? full.Substring(rootFull.Length) : path;
             return Convert.ToBase64String(Encoding.UTF8.GetBytes(rel)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         }
 
@@ -207,29 +218,33 @@ namespace ZergVOD
         object storageInfo; DateTime storageAt;
         object StorageInfo()
         {
-            if (storageInfo == null || (DateTime.UtcNow - storageAt).TotalSeconds > 30)
+            lock (storageLock)
             {
-                storageAt = DateTime.UtcNow;
-                storageInfo = new Dictionary<string, object> { { "used", Storage.Used(cfg) }, { "limit", Storage.LimitBytes(cfg) } };
+                if (storageInfo == null || (DateTime.UtcNow - storageAt).TotalSeconds > 30)
+                {
+                    storageAt = DateTime.UtcNow;
+                    storageInfo = new Dictionary<string, object> { { "used", Storage.Used(cfg) }, { "limit", Storage.LimitBytes(cfg) } };
+                }
+                return storageInfo;
             }
-            return storageInfo;
         }
 
         static string Sidecar(string video) { return Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + ".session.json"); }
 
-        Dictionary<string, object> Meta(FileInfo f) { return Meta(f, true); }
+        Dictionary<string, object> Meta(FileInfo f) { bool d; return Meta(f, true, out d); }
 
-        Dictionary<string, object> Meta(FileInfo f, bool save)
+        Dictionary<string, object> Meta(FileInfo f, bool save, out bool updated)
         {
+            updated = false;
             Dictionary<string, object> m;
             string stamp = f.Length + "|" + f.LastWriteTimeUtc.Ticks;
             lock (meta) if (meta.TryGetValue(f.FullName, out m) && (string)m["stamp"] == stamp && m.ContainsKey("trackNames")) return m;
-            string o = "";
+            string o = ""; int rc = -1;
             if (Ff.Ffprobe == null) Ff.Locate(cfg);
             if (Ff.Ffprobe != null)
-                Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type:stream_tags=title,handler_name -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
+                rc = Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type:stream_tags=title,handler_name -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
             object j = null;
-            try { j = Json.Parse(o); } catch { }
+            if (rc == 0) try { j = Json.Parse(o); } catch { }
             var chapters = new List<object>();
             var ch = Json.Get(j, "chapters") as System.Collections.IEnumerable;
             if (ch != null) foreach (var c in ch) chapters.Add(new Dictionary<string, object> { { "t", Json.Num(c, "start_time") }, { "title", Json.Str(c, "tags", "title") } });
@@ -248,13 +263,24 @@ namespace ZergVOD
                         audio++;
                     }
             m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Json.Num(j, "format", "duration") }, { "chapters", chapters }, { "audio", audio }, { "trackNames", trackNames.ToArray() } };
-            lock (meta) { meta[f.FullName] = m; if (save) SaveMetaLocked(); }
+            // Only cache successful ffprobe results so transient failures can recover on the next load.
+            if (j != null)
+            {
+                lock (meta) { meta[f.FullName] = m; updated = true; if (save) SaveMetaLocked(); }
+            }
             return m;
         }
 
         void SaveMetaLocked()
         {
-            try { File.WriteAllText(MetaPath, Js.Serialize(meta)); } catch { }
+            try
+            {
+                string tmp = MetaPath + ".tmp";
+                File.WriteAllText(tmp, ToJson(meta));
+                if (File.Exists(MetaPath)) { try { File.Replace(tmp, MetaPath, null); } catch { File.Copy(tmp, MetaPath, true); try { File.Delete(tmp); } catch { } } }
+                else File.Move(tmp, MetaPath);
+            }
+            catch { }
         }
 
         void LoadNotes()
@@ -309,7 +335,7 @@ namespace ZergVOD
             {
                 if (title.Length == 0 && note.Length == 0) notes.Remove(key);
                 else notes[key] = new Dictionary<string, string> { { "title", title }, { "note", note } };
-                try { File.WriteAllText(NotesPath, Js.Serialize(notes), new UTF8Encoding(false)); } catch { }
+                try { File.WriteAllText(NotesPath, ToJson(notes), new UTF8Encoding(false)); } catch { }
             }
         }
 
@@ -360,7 +386,9 @@ namespace ZergVOD
                 using (var ns = c.GetStream())
                 {
                     ns.ReadTimeout = 15000;
-                    string head = ReadHead(ns);
+                    ns.WriteTimeout = 30000;
+                    byte[] leftover;
+                    string head = ReadHead(ns, out leftover);
                     if (head == null) return;
                     var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
                     var req = lines[0].Split(' ');
@@ -383,32 +411,52 @@ namespace ZergVOD
                         int len;
                         if (!int.TryParse(cl, out len) || len < 0 || len > (32 << 20)) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("invalid length"), null, method); return; }
                         body = new byte[len];
-                        for (int got = 0; got < len; ) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
+                        int got = Math.Min(len, leftover.Length);
+                        if (got > 0) Buffer.BlockCopy(leftover, 0, body, 0, got);
+                        while (got < len) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
                     }
-                    Route(ns, method, path, q, hdr, body);
+                    try { Route(ns, method, path, q, hdr, body); }
+                    catch (IOException) { }
+                    catch (Exception ex)
+                    {
+                        Log.Info("library route " + path + ": " + ex.Message);
+                        try { Send(ns, 500, "text/plain", Encoding.UTF8.GetBytes(ex.Message), null, method); } catch { }
+                    }
                 }
             }
             catch (IOException) { }
             catch (Exception e) { Log.Info("library http: " + e.Message); }
         }
 
-        static string ReadHead(Stream s)
+        static string ReadHead(Stream s, out byte[] leftover)
         {
-            var b = new List<byte>(1024);
-            while (b.Count < 16384)
+            leftover = new byte[0];
+            var buf = new byte[4096];
+            var all = new MemoryStream(1024);
+            while (all.Length < 16384)
             {
-                int x = s.ReadByte();
-                if (x < 0) return null;
-                b.Add((byte)x);
-                int n = b.Count;
-                if (n >= 4 && b[n - 4] == 13 && b[n - 3] == 10 && b[n - 2] == 13 && b[n - 1] == 10) return Encoding.ASCII.GetString(b.ToArray(), 0, n - 4);
+                int n = s.Read(buf, 0, Math.Min(buf.Length, 16384 - (int)all.Length));
+                if (n <= 0) return null;
+                int startSearch = Math.Max(0, (int)all.Length - 3);
+                all.Write(buf, 0, n);
+                byte[] raw = all.GetBuffer();
+                int total = (int)all.Length;
+                for (int i = startSearch; i + 3 < total; i++)
+                {
+                    if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
+                    {
+                        int bodyOff = i + 4, rem = total - bodyOff;
+                        if (rem > 0) { leftover = new byte[rem]; Buffer.BlockCopy(raw, bodyOff, leftover, 0, rem); }
+                        return Encoding.ASCII.GetString(raw, 0, i);
+                    }
+                }
             }
             return null;
         }
 
         static void Send(Stream s, int code, string type, byte[] body, string extra, string method)
         {
-            string reason = code == 200 ? "OK" : code == 206 ? "Partial Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 416 ? "Range Not Satisfiable" : "Forbidden";
+            string reason = code == 200 ? "OK" : code == 206 ? "Partial Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 416 ? "Range Not Satisfiable" : code == 500 ? "Internal Server Error" : "Forbidden";
             string h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length
                 + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n" + (extra ?? "") + "\r\n";
             var hb = Encoding.ASCII.GetBytes(h);
@@ -416,9 +464,11 @@ namespace ZergVOD
             if (method != "HEAD") s.Write(body, 0, body.Length);
         }
 
-        void SendJson(Stream s, object o) { Send(s, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(Js.Serialize(o)), null, "GET"); }
+        void SendJson(Stream s, object o) { Send(s, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(ToJson(o)), null, "GET"); }
 
-        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method)
+        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method) { SendFile(s, path, type, hdr, method, "private, max-age=3600"); }
+
+        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method, string cacheControl)
         {
             if (path == null || !File.Exists(path)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16))
@@ -440,7 +490,7 @@ namespace ZergVOD
                 }
                 long count = end - start + 1;
                 string h = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\nContent-Type: " + type + "\r\nContent-Length: " + count
-                    + "\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n"
+                    + "\r\nAccept-Ranges: bytes\r\nCache-Control: " + cacheControl + "\r\nConnection: close\r\n"
                     + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "") + "\r\n";
                 var hb = Encoding.ASCII.GetBytes(h);
                 s.Write(hb, 0, hb.Length);
@@ -457,6 +507,44 @@ namespace ZergVOD
             }
         }
 
+        static byte[] favicon;
+        static byte[] Favicon()
+        {
+            if (favicon != null) return favicon;
+            using (var bmp = TrayApp.DrawMark(64, TrayApp.Gold, TrayApp.Gold, false, true))
+            using (var ms = new MemoryStream()) { bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png); favicon = ms.ToArray(); }
+            return favicon;
+        }
+
+        void ReviewSummary(FileInfo video, Dictionary<string, object> m, out object kills, out object deaths, out string tags, ref bool metaDirty)
+        {
+            kills = null; deaths = null; tags = "";
+            string p = Path.Combine(ReviewDir(video.FullName), "review.json");
+            if (!File.Exists(p)) return;
+            long stamp = File.GetLastWriteTimeUtc(p).Ticks;
+            lock (meta)
+            {
+                object rs;
+                if (m.TryGetValue("revStamp", out rs) && Convert.ToInt64(rs) == stamp)
+                {
+                    m.TryGetValue("revKills", out kills);
+                    m.TryGetValue("revDeaths", out deaths);
+                    object rt; tags = m.TryGetValue("revTags", out rt) && rt != null ? rt.ToString() : "";
+                    return;
+                }
+            }
+            var rv = Review(video.FullName);
+            if (rv == null) return;
+            kills = Json.Get(rv, "kills");
+            deaths = Json.Get(rv, "deaths");
+            tags = ReviewSearchText(rv);
+            lock (meta)
+            {
+                m["revStamp"] = stamp; m["revKills"] = kills; m["revDeaths"] = deaths; m["revTags"] = tags;
+                metaDirty = true;
+            }
+        }
+
         void Route(Stream s, string method, string path, Dictionary<string, string> q, Dictionary<string, string> hdr, byte[] body)
         {
             string id; q.TryGetValue("id", out id);
@@ -467,12 +555,11 @@ namespace ZergVOD
                     Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method);
                     return;
                 case "/favicon.png":
-                    using (var bmp = TrayApp.DrawMark(64, TrayApp.Gold, TrayApp.Gold, false, true)) using (var ms = new MemoryStream())
-                    { bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png); Send(s, 200, "image/png", ms.ToArray(), null, method); }
+                    Send(s, 200, "image/png", Favicon(), null, method);
                     return;
                 case "/api/state":
                     lastPing = DateTime.UtcNow;
-                    string sel = pendingSelect; pendingSelect = null;
+                    string sel = Interlocked.Exchange(ref pendingSelect, null);
                     SendJson(s, new Dictionary<string, object>
                     {
                         { "v", Version() }, { "select", sel }, { "status", status() }, { "player", cfg.PlayerName },
@@ -485,25 +572,34 @@ namespace ZergVOD
                     return;
                 case "/api/list":
                     var list = new List<object>();
-                    int metaBefore;
-                    lock (meta) metaBefore = meta.Count;
+                    bool metaDirty = false;
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var f in Videos().OrderByDescending(v => Recorded(v)))
                     {
-                        var m = Meta(f, false);
-                        var rv = Review(f.FullName);
+                        seen.Add(f.FullName);
+                        bool updated;
+                        var m = Meta(f, false, out updated);
+                        if (updated) metaDirty = true;
+                        object kills, deaths; string tags;
+                        ReviewSummary(f, m, out kills, out deaths, out tags, ref metaDirty);
                         bool session = f.Directory.Name == "Sessions";
                         string uTitle, uNote;
                         GetUserNote(f.FullName, out uTitle, out uNote);
                         list.Add(new Dictionary<string, object>
                         {
                             { "id", Id(f.FullName) }, { "kind", session ? "session" : "clip" }, { "name", Path.GetFileNameWithoutExtension(f.Name) },
-                            { "title", uTitle }, { "note", uNote }, { "tags", ReviewSearchText(rv) },
-                            { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length },
-                            { "kills", rv == null ? null : Json.Get(rv, "kills") }, { "deaths", rv == null ? null : Json.Get(rv, "deaths") },
+                            { "title", uTitle }, { "note", uNote }, { "tags", tags },
+                            { "when", Recorded(f).ToString("s") }, { "dur", m["dur"] }, { "size", f.Length }, { "mt", f.LastWriteTimeUtc.Ticks },
+                            { "kills", kills }, { "deaths", deaths },
                             { "job", session ? ReviewJobs.Status(Sidecar(f.FullName)) : null }, { "star", Storage.IsStarred(f.FullName) }
                         });
                     }
-                    lock (meta) if (meta.Count != metaBefore) SaveMetaLocked();
+                    lock (meta)
+                    {
+                        var stale = meta.Keys.Where(k => !seen.Contains(k)).ToList();
+                        if (stale.Count > 0) { foreach (var k in stale) meta.Remove(k); metaDirty = true; }
+                        if (metaDirty) SaveMetaLocked();
+                    }
                     SendJson(s, list);
                     return;
                 case "/api/item":
@@ -543,7 +639,7 @@ namespace ZergVOD
                     string name; q.TryGetValue("f", out name);
                     string dir = id != null ? FromId(id) : null;
                     string asset = dir != null && name != null && name.IndexOfAny(new[] { '/', '\\' }) < 0 ? Path.Combine(dir, name) : null;
-                    SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
+                    SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method, "no-cache");
                     return;
                 case "/api/sharejob":
                     string jid; q.TryGetValue("job", out jid);
@@ -570,7 +666,7 @@ namespace ZergVOD
                     SendJson(s, cfg.FeatStats ? Stats.Summary() : null);
                     return;
                 case "/thumb":
-                    SendFile(s, Thumb(file), "image/jpeg", hdr, method);
+                    SendFile(s, Thumb(file), "image/jpeg", hdr, method, "no-cache");
                     return;
             }
             if (method != "POST" || file == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
@@ -632,8 +728,9 @@ namespace ZergVOD
                     SendJson(s, new Dictionary<string, object> { { "title", nt }, { "note", nn } });
                     return;
                 case "/api/delete": // to the Recycle Bin, never permanently
-                    SetUserNote(file, "", "");
                     Storage.Recycle(file);
+                    SetUserNote(file, "", "");
+                    lock (meta) { if (meta.Remove(file)) SaveMetaLocked(); }
                     SendJson(s, "ok");
                     return;
             }
@@ -649,6 +746,17 @@ namespace ZergVOD
         }
 
         readonly object trackLock = new object();
+        readonly Dictionary<string, object> trackKeyLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        object LockForTrack(string key)
+        {
+            lock (trackKeyLocks)
+            {
+                object lk;
+                if (!trackKeyLocks.TryGetValue(key, out lk)) { lk = new object(); trackKeyLocks[key] = lk; }
+                return lk;
+            }
+        }
 
         static string CacheHash(string s, int chars)
         {
@@ -657,7 +765,7 @@ namespace ZergVOD
         }
 
         /// Audio-only stream copy (.m4a) for instant track switching without copying gigabytes of video.
-        /// Keeps the last 12 tracks cached so toggling Mix / Albion / Discord / Mic is instantaneous.
+        /// Uses per-track locks so Mixer tracks extract concurrently, and validates ffmpeg exit code atomically.
         string AudioTrack(string video, int track)
         {
             if (video == null || !File.Exists(video)) return null;
@@ -666,23 +774,33 @@ namespace ZergVOD
             string dir = Path.Combine(Program.DataDir, "tracks");
             string key = CacheHash(video + fi.LastWriteTimeUtc.Ticks, 16);
             string outp = Path.Combine(dir, key + "_a" + track + ".m4a");
-            lock (trackLock)
+            lock (LockForTrack(outp))
             {
-                if (File.Exists(outp))
+                if (File.Exists(outp) && new FileInfo(outp).Length > 0)
                 {
                     try { File.SetLastWriteTimeUtc(outp, DateTime.UtcNow); } catch { }
                     return outp;
                 }
                 Directory.CreateDirectory(dir);
-                // Clean up old legacy video copies and keep only the 12 newest lightweight .m4a tracks
-                foreach (var old in Directory.GetFiles(dir, "*.mp4")) try { File.Delete(old); } catch { }
-                var cached = new DirectoryInfo(dir).GetFiles("*.m4a").OrderByDescending(x => x.LastWriteTimeUtc).Skip(11).ToList();
-                foreach (var old in cached) try { old.Delete(); } catch { }
-                string tmp = outp + ".tmp.m4a", o;
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -vn -map 0:a:" + track + " -c:a copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 60000);
-                if (File.Exists(tmp)) File.Move(tmp, outp);
+                lock (trackLock)
+                {
+                    // Clean up old legacy video copies and keep only the 12 newest lightweight .m4a tracks
+                    foreach (var old in Directory.GetFiles(dir, "*.mp4")) try { File.Delete(old); } catch { }
+                    var cached = new DirectoryInfo(dir).GetFiles("*.m4a").OrderByDescending(x => x.LastWriteTimeUtc).Skip(11).ToList();
+                    foreach (var old in cached) try { old.Delete(); } catch { }
+                }
+                string tmp = outp + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".tmp.m4a", o;
+                try
+                {
+                    int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -vn -map 0:a:" + track + " -c:a copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 60000);
+                    if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                    {
+                        try { if (File.Exists(outp)) File.Delete(outp); File.Move(tmp, outp); } catch { }
+                    }
+                }
+                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
             }
-            return File.Exists(outp) ? outp : null;
+            return File.Exists(outp) && new FileInfo(outp).Length > 0 ? outp : null;
         }
 
         /// Video + one chosen audio track, stream-copied once and cached (fallback for /media?a=N).
@@ -696,14 +814,21 @@ namespace ZergVOD
             string outp = Path.Combine(dir, key + "_" + track + ".mp4");
             lock (trackLock)
             {
-                if (File.Exists(outp)) return outp;
+                if (File.Exists(outp) && new FileInfo(outp).Length > 0) return outp;
                 Directory.CreateDirectory(dir);
-                foreach (var old in Directory.GetFiles(dir)) try { File.Delete(old); } catch { } // keep disk use to one copy
-                string tmp = outp + ".tmp.mp4", o;
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -map 0:v:0 -map 0:a:" + track + " -c copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 120000);
-                if (File.Exists(tmp)) File.Move(tmp, outp);
+                foreach (var old in Directory.GetFiles(dir, "*.mp4")) try { File.Delete(old); } catch { } // keep disk use to one video copy without wiping .m4a cache
+                string tmp = outp + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".tmp.mp4", o;
+                try
+                {
+                    int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + video + "\" -map 0:v:0 -map 0:a:" + track + " -c copy -map_chapters -1 -movflags +faststart \"" + tmp + "\"", out o, 120000);
+                    if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                    {
+                        try { if (File.Exists(outp)) File.Delete(outp); File.Move(tmp, outp); } catch { }
+                    }
+                }
+                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
             }
-            return File.Exists(outp) ? outp : null;
+            return File.Exists(outp) && new FileInfo(outp).Length > 0 ? outp : null;
         }
 
         string Thumb(string video)
@@ -713,18 +838,27 @@ namespace ZergVOD
             var fi = new FileInfo(video);
             string key = CacheHash(video + fi.LastWriteTimeUtc.Ticks, 20);
             string jpg = Path.Combine(ThumbDir, key + ".jpg");
-            if (File.Exists(jpg)) return jpg;
+            if (File.Exists(jpg) && new FileInfo(jpg).Length > 0) return jpg;
             Directory.CreateDirectory(ThumbDir);
             thumbGate.WaitOne();
+            string tmp = jpg + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".tmp.jpg";
             try
             {
-                if (File.Exists(jpg)) return jpg;
+                if (File.Exists(jpg) && new FileInfo(jpg).Length > 0) return jpg;
                 double dur = Convert.ToDouble(Meta(fi)["dur"], CultureInfo.InvariantCulture);
                 string o;
-                Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(Math.Min(dur * 0.4, 30)) + " -i \"" + video + "\" -frames:v 1 -vf scale=320:-2 -q:v 5 \"" + jpg + "\"", out o, 20000);
+                int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(Math.Min(dur * 0.4, 30)) + " -i \"" + video + "\" -frames:v 1 -vf scale=320:-2 -q:v 5 \"" + tmp + "\"", out o, 20000);
+                if (rc == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+                {
+                    try { if (!File.Exists(jpg)) File.Move(tmp, jpg); } catch { }
+                }
             }
-            finally { thumbGate.Release(); }
-            return File.Exists(jpg) ? jpg : null;
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                thumbGate.Release();
+            }
+            return File.Exists(jpg) && new FileInfo(jpg).Length > 0 ? jpg : null;
         }
 
         static byte[] page;

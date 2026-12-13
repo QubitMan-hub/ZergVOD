@@ -6,8 +6,8 @@
 <title>ZergVOD</title>
 <link rel="icon" id="fav">
 <style>
-:root{color-scheme:dark light;--bg:#161616;--side:#1d1d1d;--fg:#ececec;--muted:#a6a6a6;--line:#2c2c2c;--hover:#262626;--sel:#2d2d2d;--kill:#57cd80;--death:#ff7070;--accent:#4cc2ff;--tag:#262626}
-@media (prefers-color-scheme:light){:root{--bg:#fafafa;--side:#f2f2f2;--fg:#1b1b1b;--muted:#5e5e5e;--line:#e2e2e2;--hover:#e9e9e9;--sel:#e1e1e1;--kill:#0f7a3f;--death:#c42b2b;--accent:#005fb8;--tag:#e9e9e9}}
+:root{color-scheme:dark light;--bg:#161616;--side:#1d1d1d;--fg:#ececec;--muted:#a6a6a6;--line:#2c2c2c;--hover:#262626;--sel:#2d2d2d;--kill:#57cd80;--death:#ff7070;--accent:#4cc2ff;--accent-fg:#111;--tag:#262626}
+@media (prefers-color-scheme:light){:root{--bg:#fafafa;--side:#f2f2f2;--fg:#1b1b1b;--muted:#5e5e5e;--line:#e2e2e2;--hover:#e9e9e9;--sel:#e1e1e1;--kill:#0f7a3f;--death:#c42b2b;--accent:#005fb8;--accent-fg:#fff;--tag:#e9e9e9}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{height:100%;margin:0}
@@ -29,9 +29,10 @@ h1{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif
 #list{list-style:none;margin:0;padding:4px 10px 16px;overflow:auto;flex:1}
 .item{display:grid;grid-template-columns:112px 1fr;gap:12px;width:100%;text-align:left;padding:8px;border-radius:8px;transition:background .12s}
 .item:hover{background:var(--hover)}.item[aria-selected=true]{background:var(--sel)}
+.item>span{min-width:0;overflow:hidden}
 .item img,.item .ph{width:112px;height:63px;border-radius:5px;object-fit:cover;background:var(--tag);display:block}
-.item b{display:block;font-weight:600;line-height:1.4}
-.item small{display:block;color:var(--muted);font-size:12.5px;line-height:1.5}
+.item b{display:block;font-weight:600;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item small{display:block;color:var(--muted);font-size:12.5px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kd{font-size:12px;font-weight:600}.kd .k{color:var(--kill)}.kd .d{color:var(--death)}
 .group{color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.02em;margin:14px 8px 4px}
 main{overflow:auto;min-width:0}
@@ -44,7 +45,7 @@ h2{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif
 .actions{display:flex;gap:6px;flex:none}
 .btn{padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--side);transition:background .12s}
 .btn:hover{background:var(--hover)}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
 .btn.primary:hover{filter:brightness(1.08)}
 .btn.danger{color:var(--death)}
 .btn[disabled]{opacity:.5;cursor:default;filter:none}
@@ -97,7 +98,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .sw[aria-pressed=true]{border-color:var(--fg)}
 .chip{padding:3px 11px;border-radius:999px;background:var(--tag);font-size:13px;display:inline-flex;align-items:center;gap:6px;line-height:1.6;transition:background .12s}
 .chip:hover{background:var(--hover)}
-.chip[aria-pressed=true]{background:var(--accent);color:#fff}
+.chip[aria-pressed=true]{background:var(--accent);color:var(--accent-fg);font-weight:600}
 .chip .g{width:16px;height:16px;flex:none}
 .custom{font:inherit;font-size:13px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px 11px;width:150px;line-height:1.6}
 .custom:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
@@ -121,12 +122,12 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .store .bar{height:4px;border-radius:2px;background:var(--tag);margin-top:6px;overflow:hidden}
 .store .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
 .store.full .bar i{background:var(--death)}
-.head-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 12px}.head-row h1{margin:0}
+.head-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 12px}.head-row h1{margin:0}.head-acts{display:flex;align-items:center;gap:4px}
 .linkbtn{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}.linkbtn:hover{background:var(--hover);color:var(--fg)}.linkbtn[aria-pressed=true]{color:var(--fg);background:var(--sel)}
 .star{color:var(--accent)}
 .btn[aria-pressed=true]{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
 .talk{position:relative;margin:4px 0 0;border-radius:6px;background:var(--side);border:1px solid var(--line);padding:6px 0}
-.talk .row{position:relative;height:16px;margin:3px 0 3px 92px}
+.talk .row{position:relative;height:16px;margin:3px 0 3px 92px;overflow:hidden}
 .talk .row span.n{position:absolute;left:-84px;top:-2px;font-size:12px;color:var(--muted);width:78px;text-align:right}
 .talk .row i{position:absolute;top:3px;height:10px;border-radius:3px;background:var(--accent);opacity:.75;min-width:2px;cursor:pointer}
 .talk .row.you i{background:var(--kill)}
@@ -181,7 +182,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 <body>
 <aside>
   <div class="side-head">
-    <div class="head-row"><h1>Recordings</h1><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div>
+    <div class="head-row"><h1>Recordings</h1><div class="head-acts"><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div></div>
     <div class="seg" role="group" aria-label="Filter">
       <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button><button data-f="fav" aria-pressed="false" title="Favourites (kept recordings)">&#9733;</button>
     </div>
@@ -207,7 +208,13 @@ const size = b => b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.roun
 const when = (name, iso) => { const m = /(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)/.exec(name); const d = m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : new Date(iso);
   return d.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric', month: 'short'}) + ' \u00b7 ' + d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'}); };
 
-let openPanel = new URLSearchParams(location.search).get('p'), offline = false, items = [], filter = 'all', query = '', cur = null, state = {}, ver = null, curJob = null;
+let openPanel = new URLSearchParams(location.search).get('p'), offline = false, items = [], filter = 'all', query = '', cur = null, state = {}, ver = null, curJob = null, selectGen = 0;
+function unloadMedia() {
+  Mixer.stop();
+  const v = $('#v'), aud = $('#aud');
+  if (aud) { try { aud.pause(); aud.removeAttribute('src'); aud.load(); } catch (e) {} }
+  if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+}
 $('#fav').href = url('/favicon.png', {v: 2});
 
 document.querySelectorAll('.seg [data-f]').forEach(b => b.onclick = () => {
@@ -232,7 +239,7 @@ function renderList() {
     const kd = i.kills != null ? ` &middot; <span class="kd"><span class="k">${i.kills}K</span> <span class="d">${i.deaths}D</span></span>` : i.job === "running" ? " &middot; reviewing..." : "";
     const label = i.title ? esc(i.title) : (i.kind === 'session' ? 'Session' : 'Clip');
     html += `<li><button class="item" role="option" data-id="${i.id}" aria-selected="${cur && cur.id === i.id}">
-      <img src="${url('/thumb', {id: i.id})}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">
+      <img src="${url('/thumb', {id: i.id, v: i.mt || 0})}" alt="" loading="lazy" decoding="async" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">
       <span><b>${label}${i.star ? ' <span class="star" title="Favourite: never auto-deleted">&#9733;</span>' : ''}</b><small>${esc(when(i.name, i.when).split(' \u00b7 ')[1])} &middot; ${mins(i.dur)}</small><small>${size(i.size)}${kd}</small></span></button></li>`;
   }
   ul.innerHTML = html;
@@ -272,10 +279,17 @@ const Ctx = (() => {
       if (!armDel) { armDel = true; render(); return; }
       const target = id;
       close();
-      if (cur && cur.id === target) { Mixer.stop(); const v = $('#v'); if (v) v.pause(); $('#main').innerHTML = ''; cur = null; }
-      await api('/api/delete?id=' + target, {method: 'POST'});
-      await refresh(true);
-      toast('Moved to Recycle Bin.');
+      const wasCur = cur && cur.id === target;
+      if (wasCur) unloadMedia();
+      try {
+        await api('/api/delete?id=' + target, {method: 'POST'});
+        if (wasCur) { $('#main').innerHTML = ''; cur = null; }
+        await refresh(true);
+        toast('Moved to Recycle Bin.');
+      } catch (err) {
+        toast('Couldn\'t delete (file may still be in use).');
+        if (wasCur) select(target);
+      }
     };
   }
   function open(itemId, x, y, rowBtn) {
@@ -290,7 +304,7 @@ const Ctx = (() => {
     m.style.top = Math.max(6, Math.min(y, window.innerHeight - r.height - 8)) + 'px';
   }
   document.addEventListener('pointerdown', e => { const m = el(); if (m && !m.hidden && !m.contains(e.target)) close(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  document.addEventListener('keydown', e => { const m = el(); if (e.key === 'Escape' && m && !m.hidden) { close(); e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   window.addEventListener('resize', close);
   window.addEventListener('blur', close);
   $('#list').addEventListener('scroll', close);
@@ -299,8 +313,11 @@ const Ctx = (() => {
 
 $('#list').addEventListener('keydown', e => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-  const btns = [...document.querySelectorAll('.item')]; let i = btns.findIndex(b => b.getAttribute('aria-selected') === 'true');
-  i = Math.max(0, Math.min(btns.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))); btns[i].focus(); select(btns[i].dataset.id); e.preventDefault();
+  const btns = [...document.querySelectorAll('.item')];
+  if (!btns.length) return;
+  let i = btns.findIndex(b => b.getAttribute('aria-selected') === 'true');
+  i = Math.max(0, Math.min(btns.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)));
+  Ctx.close(); statsOff(); btns[i].focus(); select(btns[i].dataset.id); e.preventDefault();
 });
 
 function emptyState() {
@@ -311,14 +328,20 @@ function emptyState() {
 
 async function select(id, keepTime) {
   const meta = items.find(i => i.id === id); if (!meta) return;
+  const gen = ++selectGen;
   history.replaceState(null, '', location.search + '#' + id);
   document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', b.dataset.id === id));
-  const it = await api('/api/item?id=' + id);
-  const same = cur && cur.id === id; cur = {...meta, ...it}; curJob = it.job;
+  const it = await api('/api/item?id=' + id).catch(() => null);
+  if (!it || gen !== selectGen) return;
+  const same = cur && cur.id === id;
   if (!same) {
+    // Save any active drawings onto the PREVIOUS video before replacing cur!
     if (Ink.on) Ink.exit();
     Shr.reset();
     Mixer.stop();
+  }
+  cur = {...meta, ...it}; curJob = it.job;
+  if (!same) {
     const dispTitle = cur.title || `${meta.kind === 'session' ? 'Session' : 'Clip'} \u00b7 ${when(meta.name, meta.when)}`;
     $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><video id="v" controls preload="metadata" src="${url('/media', {id})}"></video><audio id="aud" preload="auto"></audio><canvas id="ink"></canvas></div>
       <div class="tline" id="tline" title="Click or drag to scrub; colored ticks jump to fights, callouts, and markers"></div><div class="tline-leg" id="tleg"></div>
@@ -343,10 +366,11 @@ async function select(id, keepTime) {
 function bindMetaEdit() {
   const saveMeta = async (t, n) => {
     if (!cur) return;
-    const res = await api('/api/meta?id=' + cur.id, {method: 'POST', body: JSON.stringify({title: t, note: n})}).catch(() => null);
+    const targetId = cur.id;
+    const res = await api('/api/meta?id=' + targetId, {method: 'POST', body: JSON.stringify({title: t, note: n})}).catch(() => null);
     if (!res) return;
-    cur.title = res.title; cur.note = res.note;
-    const it = items.find(x => x.id === cur.id);
+    if (cur && cur.id === targetId) { cur.title = res.title; cur.note = res.note; }
+    const it = items.find(x => x.id === targetId);
     if (it) { it.title = res.title; it.note = res.note; }
     renderList();
   };
@@ -383,9 +407,21 @@ function actions(confirming) {
   a.innerHTML = confirming
     ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
     : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
-  if (confirming) { $('#yes').onclick = async () => { const id = cur.id; Mixer.stop(); const v = $('#v'); if (v) v.pause(); $('#main').innerHTML = ''; cur = null; await api('/api/delete?id=' + id, {method: 'POST'}); await refresh(true); };
+  if (confirming) { $('#yes').onclick = async () => {
+      const id = cur.id;
+      unloadMedia();
+      try {
+        await api('/api/delete?id=' + id, {method: 'POST'});
+        $('#main').innerHTML = ''; cur = null;
+        await refresh(true);
+        toast('Moved to Recycle Bin.');
+      } catch (err) {
+        toast('Couldn\'t delete (file may still be in use).');
+        select(id);
+      }
+    };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { cur.star = !cur.star; await api('/api/star?id=' + cur.id + '&on=' + (cur.star ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === cur.id); if (it) it.star = cur.star; renderList(); actions(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { const targetId = cur.id, next = !cur.star; await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
 }
 
 let audCtx = null, audGain = null, audTrack = 0, audVideoEl = null;
@@ -407,18 +443,22 @@ function ensureVideoGain(v) {
 
 // ---------- live multi-track playback mixer (instant .m4a streams) ----------
 const Mixer = (() => {
-  let on = false, chans = [];
+  let on = false, chans = [], usingGain = false;
   const v = () => $('#v');
   function stop() {
-    on = false;
-    for (const c of chans) { try { c.el.pause(); c.el.removeAttribute('src'); c.el.load(); c.el.remove(); } catch (e) {} }
+    on = false; usingGain = false;
+    for (const c of chans) {
+      try { c.el.pause(); c.el.removeAttribute('src'); c.el.load(); c.el.remove(); } catch (e) {}
+      try { if (c.gain) c.gain.disconnect(); } catch (e) {}
+    }
     chans = [];
     const mb = $('#mixbar'); if (mb) { mb.hidden = true; mb.innerHTML = ''; }
     const btn = $('#mixBtn'); if (btn) btn.setAttribute('aria-pressed', 'false');
   }
   function applyGain(c) {
     const vid = v(); if (!vid) return;
-    const master = vid.muted ? 0 : vid.volume;
+    // In Web Audio fallback vid.muted is forced true to silence the Mix track, so only check vid.muted when usingGain.
+    const master = (usingGain && vid.muted) ? 0 : vid.volume;
     const eff = c.muted ? 0 : c.vol * master;
     if (c.gain) c.gain.gain.value = eff;
     else { c.el.volume = Math.min(1, eff); c.el.muted = eff <= 0; }
@@ -437,15 +477,16 @@ const Mixer = (() => {
     if (!on) return;
     if (audCtx && audCtx.state === 'suspended') audCtx.resume().catch(() => {});
     sync(true);
-    for (const c of chans) if (!c.muted && c.el.readyState >= 2) c.el.play().catch(() => {});
+    // Call play() unconditionally on unmuted tracks even if readyState temporarily dropped to 1 after seeking.
+    for (const c of chans) if (!c.muted && c.el.src) c.el.play().catch(() => {});
   }
   function pauseAll() { for (const c of chans) try { c.el.pause(); } catch (e) {} }
   function open(names) {
     const vid = v(), mb = $('#mixbar'); if (!vid || !mb || !cur) return;
     stop();
     on = true;
-    const useGain = ensureVideoGain(vid);
-    if (useGain) audGain.gain.value = 0; else vid.muted = true;
+    usingGain = ensureVideoGain(vid);
+    if (usingGain) audGain.gain.value = 0; else vid.muted = true;
     if (audCtx && audCtx.state === 'suspended') audCtx.resume().catch(() => {});
     const aud = $('#aud'); if (aud) { aud.pause(); aud.removeAttribute('src'); aud.load(); }
     audTrack = -1;
@@ -489,7 +530,7 @@ const Mixer = (() => {
 
 // ---------- interactive fight/callout timeline + visual Share trim handles ----------
 const Timeline = (() => {
-  let drag = null;
+  let drag = null, seekRaf = 0, pendingSeek = null;
   const v = () => $('#v');
   function attach() {
     const el = $('#tline'), vid = v(); if (!el || !vid) return;
@@ -503,20 +544,49 @@ const Timeline = (() => {
       move(e);
     });
     el.addEventListener('pointermove', e => { if (drag) move(e); });
-    el.addEventListener('pointerup', () => drag = null);
-    el.addEventListener('pointercancel', () => drag = null);
+    const endDrag = () => {
+      if (!drag) return;
+      const wasHandle = drag === 'a' || drag === 'b';
+      drag = null;
+      if (wasHandle && Shr.on) Shr.commitDrag();
+    };
+    el.addEventListener('pointerup', endDrag);
+    el.addEventListener('pointercancel', endDrag);
     render();
   }
   function pctAt(e) {
     const r = $('#tline').getBoundingClientRect();
     return Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
   }
+  function queueSeek(t) {
+    pendingSeek = t;
+    if (seekRaf) return;
+    seekRaf = requestAnimationFrame(() => {
+      seekRaf = 0;
+      const vid = v();
+      if (vid && pendingSeek != null) { vid.currentTime = pendingSeek; updateHead(); }
+      pendingSeek = null;
+    });
+  }
+  function updateRangeVisual() {
+    const el = $('#tline'), D = Math.max(1, dur()); if (!el || !Shr.on) return;
+    const r = Shr.range();
+    const p0 = Math.max(0, Math.min(100, r[0] / D * 100));
+    const p1 = Math.max(p0, Math.min(100, r[1] / D * 100));
+    const sel = el.querySelector('.sel'), ha = el.querySelector('[data-h=a]'), hb = el.querySelector('[data-h=b]');
+    if (sel) { sel.style.left = p0 + '%'; sel.style.width = (p1 - p0) + '%'; }
+    if (ha) ha.style.left = p0 + '%';
+    if (hb) hb.style.left = p1 + '%';
+    const si = $('#sIn'), so = $('#sOut');
+    if (si) si.textContent = 'Start ' + clock(r[0]);
+    if (so) so.textContent = 'End ' + clock(r[1]);
+  }
   function move(e) {
     const vid = v(), D = dur(); if (!vid || D <= 0) return;
     const t = pctAt(e) * D;
-    if (drag === 'scrub') { vid.currentTime = t; updateHead(); }
-    else if (drag === 'a' && Shr.on) { Shr.dragRange(t, null); vid.currentTime = t; }
-    else if (drag === 'b' && Shr.on) { Shr.dragRange(null, t); vid.currentTime = t; }
+    if (drag === 'scrub') { queueSeek(t); }
+    else if (drag === 'a' && Shr.on) { Shr.dragRange(t, null); updateRangeVisual(); queueSeek(Shr.range()[0]); }
+    else if (drag === 'b' && Shr.on) { Shr.dragRange(null, t); updateRangeVisual(); queueSeek(Shr.range()[1]); }
   }
   function updateHead() {
     const hd = $('#tlHead'), fl = $('#tlFill'), vid = v(), D = dur();
@@ -676,10 +746,11 @@ function battles() {
   const bs = cur.battles; if (!feat('battles') || !bs || !bs.length) return '';
   let h = '<h3>ZvZ battles <span class="sub">&middot; from the official battle reports</span></h3>';
   for (const b of bs) {
-    h += `<div class="battle"><ul class="chapters"><li><button data-t="${Math.max(0, b.t) + 3}"><span class="t">${clock(Math.max(0, b.t))}</span><b>Battle</b>&nbsp;&middot; ${b.players} players &middot; ${b.kills} kills &middot; ${Math.round(b.fame).toLocaleString()} fame</button></li></ul>
+    const guilds = b.guilds || [], deaths = b.deaths || [];
+    h += `<div class="battle"><ul class="chapters"><li><button data-t="${Math.max(0, b.t) + 3}"><span class="t">${clock(Math.max(0, b.t))}</span><b>Battle</b>&nbsp;&middot; ${b.players} players &middot; ${b.kills} kills &middot; ${Math.round(b.fame || 0).toLocaleString()} fame</button></li></ul>
       <p class="sub" style="margin:2px 10px 8px"><a href="https://albiononline.com/killboard/battles/${encodeURIComponent(b.id)}" target="_blank" rel="noopener">Battle report</a></p><div class="cols">`;
-    h += `<table class="tbl"><tr><th>Guild</th><th class="n">Kills</th><th class="n">Deaths</th></tr>${b.guilds.map(g => `<tr class="${g.mine ? 'mine' : ''}"><td>${esc(g.name)}${g.alliance ? ` <span class="sub">[${esc(g.alliance)}]</span>` : ''}</td><td class="n k">${g.kills}</td><td class="n d">${g.deaths}</td></tr>`).join('')}</table>`;
-    h += b.deaths.length ? `<div><p class="sub" style="margin:4px 10px">Guildmates who died</p><ul class="chapters">${b.deaths.map(d => `<li><button data-t="${Math.max(0, d.t)}"><span class="t">${clock(Math.max(0, d.t))}</span>${esc(d.name)} <span class="sub">by ${esc(d.by)}${d.byGuild ? ' [' + esc(d.byGuild) + ']' : ''}</span></button></li>`).join('')}</ul></div>` : '<p class="note">No guildmate deaths.</p>';
+    h += `<table class="tbl"><tr><th>Guild</th><th class="n">Kills</th><th class="n">Deaths</th></tr>${guilds.map(g => `<tr class="${g.mine ? 'mine' : ''}"><td>${esc(g.name)}${g.alliance ? ` <span class="sub">[${esc(g.alliance)}]</span>` : ''}</td><td class="n k">${g.kills}</td><td class="n d">${g.deaths}</td></tr>`).join('')}</table>`;
+    h += deaths.length ? `<div><p class="sub" style="margin:4px 10px">Guildmates who died</p><ul class="chapters">${deaths.map(d => `<li><button data-t="${Math.max(0, d.t)}"><span class="t">${clock(Math.max(0, d.t))}</span>${esc(d.name)} <span class="sub">by ${esc(d.by)}${d.byGuild ? ' [' + esc(d.byGuild) + ']' : ''}</span></button></li>`).join('')}</ul></div>` : '<p class="note">No guildmate deaths.</p>';
     h += '</div></div>';
   }
   return h;
@@ -691,7 +762,7 @@ function statsOff() { statsShown = false; $('#statsBtn').setAttribute('aria-pres
 $('#setBtn').onclick = () => api('/api/settings', {method: 'POST'});
 $('#statsBtn').onclick = async () => {
   if (statsShown) { statsOff(); cur = null; refresh(); return; }
-  if (Ink.on) Ink.exit(); Shr.reset();
+  if (Ink.on) Ink.exit(); Shr.reset(); unloadMedia();
   statsShown = true; $('#statsBtn').setAttribute('aria-pressed', true);
   document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', false));
   cur = null;
@@ -738,19 +809,19 @@ function analysis() {
     if (r) {
       h += `<p class="score"><b class="k">${r.kills}</b> ${r.kills === 1 ? 'kill' : 'kills'} &nbsp;&middot;&nbsp; <b class="d">${r.deaths}</b> ${r.deaths === 1 ? 'death' : 'deaths'} &nbsp;&middot;&nbsp; ${Math.round(r.fameWon).toLocaleString()} kill fame &nbsp;&middot;&nbsp; ${Math.round(r.fameLost).toLocaleString()} fame given</p>`;
       if (job.startsWith('partial')) h += `<p class="note">${esc(job.replace(/^partial: /, ''))}</p>`;
-      h += `<h3>Takeaways</h3><ul class="take">${r.takeaways.map(t => `<li>${esc(t)}</li>`).join('')}</ul>`;
-      if (r.fights.length) {
+      h += `<h3>Takeaways</h3><ul class="take">${(r.takeaways || []).map(t => `<li>${esc(t)}</li>`).join('')}</ul>`;
+      if ((r.fights || []).length) {
         h += `<h3>Fights <span class="sub">&middot; click one to jump to it</span></h3><ol class="fights">`;
         for (const f of r.fights) h += `<li class="fight" data-t="${f.t}" tabindex="0">
           <div class="time">${clock(f.t)}</div>
           ${f.thumb && cur.reviewBase ? `<img class="shot" src="${url('/asset', {id: cur.reviewBase, f: f.thumb})}" alt="" loading="lazy">` : '<div></div>'}
           <div><h4><span class="tag ${f.kill ? 'k' : 'd'}">${f.kill ? 'Kill' : 'Death'}</span>${esc(f.who)}<span class="sub">${esc(f.sub)}</span></h4>
-          <p class="verdict">${esc(f.verdict)}</p><ul class="notes">${f.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>
+          <p class="verdict">${esc(f.verdict)}</p><ul class="notes">${(f.notes || []).map(n => `<li>${esc(n)}</li>`).join('')}</ul>
           <div class="gear">${gear(f.me)}<span>vs</span>${gear(f.them)}</div>
           ${(f.comms || []).map(c => `<p class="quote">&ldquo;${esc(c)}&rdquo;</p>`).join('')}</div></li>`;
         h += '</ol>';
       }
-      if (r.markers.length) h += `<h3>Markers</h3><ul class="chapters">${r.markers.map(m => `<li><button data-t="${m.t}"><span class="t">${clock(m.t)}</span>${esc(m.label)}</button></li>`).join('')}</ul>`;
+      if ((r.markers || []).length) h += `<h3>Markers</h3><ul class="chapters">${r.markers.map(m => `<li><button data-t="${m.t}"><span class="t">${clock(m.t)}</span>${esc(m.label)}</button></li>`).join('')}</ul>`;
       h += `<p style="margin-top:22px"><button class="btn" id="report">Open shareable report</button> <button class="btn" id="build">Rebuild review</button></p>`;
     }
   } else {
@@ -760,7 +831,7 @@ function analysis() {
   }
   h = comms() + h + battles();
   box.innerHTML = h;
-  const tk = $('#talk'); if (tk) tk.onclick = e => { const r = tk.querySelector('.row').getBoundingClientRect(); if (e.clientX >= r.left) seek((e.clientX - r.left) / r.width * dur() + 3); };
+  const tk = $('#talk'); if (tk) tk.onclick = e => { const row = tk.querySelector('.row'); if (!row) return; const r = row.getBoundingClientRect(); if (e.clientX >= r.left) seek((e.clientX - r.left) / r.width * dur() + 3); };
   box.querySelectorAll('.fight').forEach(f => { f.onclick = () => seek(+f.dataset.t); f.onkeydown = e => { if (e.key === 'Enter') seek(+f.dataset.t); }; });
   box.querySelectorAll('.chapters button').forEach(b => b.onclick = () => seek(+b.dataset.t));
   const b = $('#build'); if (b) b.onclick = async () => { await api('/api/analyze?id=' + cur.id, {method: 'POST'}); cur.job = 'running'; analysis(); };
@@ -859,7 +930,7 @@ const Ink = (() => {
   function attach() {
     v = $('#v'); pl = $('#pl'); cv = $('#ink'); g = cv.getContext('2d');
     marks = (cur.drawings || []).map(m => ({t: m.t, shapes: m.shapes || []}));
-    on = false; edit = null; live = null;
+    on = false; edit = null; live = null; armed = false; prevT = 0; clearTimeout(saveTimer);
     if (ro) ro.disconnect(); ro = new ResizeObserver(fit); ro.observe(pl);
     ['loadedmetadata', 'seeked', 'pause', 'play'].forEach(e => v.addEventListener(e, show));
     v.addEventListener('loadedmetadata', fit);
@@ -1022,18 +1093,20 @@ const Ink = (() => {
     if (s.k === 'call') { const p = px(s.p); return Math.abs(x - p[0]) < (s.text.length * u * 1.5 + u * 3.4) / 2 + u && Math.abs(y - p[1]) < u * 2.8; }
   }
 
-  function changed() { show(); bar(); clearTimeout(saveTimer); saveTimer = setTimeout(save, 400); }
-  function save() {
+  function changed() { show(); bar(); clearTimeout(saveTimer); saveTimer = setTimeout(() => save(false), 400); }
+  function save(keepalive) {
     clearTimeout(saveTimer);
+    if (!cur) return;
+    const forId = cur.id;
     const keep = marks.filter(m => m.shapes.length).sort((a, b) => a.t - b.t);
     cur.drawings = keep;
     Timeline.render();
-    return api('/api/draw?id=' + cur.id, {method: 'POST', body: JSON.stringify(keep)}).catch(() => toast('Couldn\'t save the drawing'));
+    return api('/api/draw?id=' + forId, {method: 'POST', body: JSON.stringify(keep), keepalive: !!keepalive}).catch(() => toast('Couldn\'t save the drawing'));
   }
 
   // ---------- mode ----------
   function enter() {
-    if (!v || !v.videoWidth) return;
+    if (!v || !v.videoWidth) { toast('Wait a moment for the video to load.'); return; }
     if (Shr.on) Shr.close();
     v.pause(); on = true;
     edit = near() || marks.find(m => !m.shapes.length && Math.abs(m.t - v.currentTime) < .3);
@@ -1098,10 +1171,10 @@ const Ink = (() => {
   function summary(m) {
     const parts = [], roles = {};
     for (const s of m.shapes) {
-      if (s.k === 'call') parts.push(s.text);
-      else if (s.k === 'zone') parts.push(ZONES[s.z].label + ' zone');
-      else if (s.k === 'arrow' && s.st !== 'move') parts.push(ARROWS[s.st].label);
-      else if (s.k === 'role') { const k = (s.team === 'enemy' ? 'enemy ' : '') + ROLES[s.r].label.toLowerCase(); roles[k] = (roles[k] || 0) + 1; }
+      if (s.k === 'call') parts.push(s.text || 'Call');
+      else if (s.k === 'zone') parts.push((ZONES[s.z] || ZONES.danger).label + ' zone');
+      else if (s.k === 'arrow' && s.st !== 'move') parts.push((ARROWS[s.st] || ARROWS.move).label);
+      else if (s.k === 'role') { const k = (s.team === 'enemy' ? 'enemy ' : '') + (ROLES[s.r] || ROLES.dps).label.toLowerCase(); roles[k] = (roles[k] || 0) + 1; }
     }
     for (const k in roles) parts.push(roles[k] > 1 ? `${roles[k]} ${k}${/s$/.test(k) ? '' : 's'}` : k);
     const uniq = [...new Set(parts)];
@@ -1121,7 +1194,7 @@ const Ink = (() => {
   }
   function go(m) { if (on) exit(); v.pause(); prevT = m.t; v.currentTime = m.t; pl.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
   async function out(m, copy) {
-    if (!m.shapes.length) return;
+    if (!m.shapes.length || !v || !v.videoWidth) { toast('Wait a moment for the video to load.'); return; }
     if (Math.abs(v.currentTime - m.t) > .05) { v.pause(); await new Promise(r => { v.addEventListener('seeked', r, {once: true}); v.currentTime = m.t; }); }
     const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
     const x = c.getContext('2d'); x.drawImage(v, 0, 0, c.width, c.height);
@@ -1157,6 +1230,7 @@ const Ink = (() => {
     if (!cur || !v || !document.body.contains(v)) return;
     const k = e.key.toLowerCase();
     if (Shr.on) {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
       else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
       else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
@@ -1178,10 +1252,10 @@ const Ink = (() => {
     if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'y') { doRedo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
-    else if (k === 'escape' || k === 'd') { exit(); e.preventDefault(); }
-    else if (k >= '1' && k <= String(TOOLS.length)) { tool = TOOLS[+k - 1][0]; bar(); }
+    else if (!e.ctrlKey && !e.altKey && !e.metaKey && (k === 'escape' || k === 'd')) { exit(); e.preventDefault(); }
+    else if (!e.ctrlKey && !e.altKey && !e.metaKey && k >= '1' && k <= String(TOOLS.length)) { tool = TOOLS[+k - 1][0]; bar(); }
   });
-  addEventListener('beforeunload', () => { if (on) save(); });
+  addEventListener('beforeunload', () => { if (on) save(true); });
 
   function overlays(a, b) {
     return marks.filter(m => m.shapes.length && m.t >= a && m.t < b).map(m => {
@@ -1228,7 +1302,7 @@ const Shr = (() => {
   function maxFor() { return Math.floor(limit * 8 * 1024 * .92 / (250 + 64)); }
 
   function open() {
-    if (!v() || !v().videoWidth) return;
+    if (!v() || !v().videoWidth) { toast('Wait a moment for the video to load.'); return; }
     if (Ink.on) Ink.exit();
     on = true; done = null; v().pause();
     const n = (cur.tracks || []).length;
@@ -1237,14 +1311,19 @@ const Shr = (() => {
     const t = v().currentTime, D = dur();
     if (cur.kind === 'clip' && D <= 120) set(0, D);
     else { const f = fightNear(t); if (f && t >= f.t - 25 && t <= f.t + 8) set(f.t - 25, f.t + 8); else set(t - 20, t + 10); }
-    if (Mixer.on) { Mixer.stop(); audTrack = 0; if (audGain) audGain.gain.value = 1; else v().muted = false; }
+    if (Mixer.on) {
+      Mixer.stop(); audTrack = 0;
+      if (audGain) audGain.gain.value = 1; else v().muted = false;
+      document.querySelectorAll('#tracks .seg button').forEach((x, i) => x.setAttribute('aria-pressed', String(i === 0)));
+    }
     $('#tracks').hidden = true; $('#sharebar').hidden = false;
     const s = $('#share'); if (s) s.textContent = 'Close';
     render();
     Timeline.render();
   }
   function close() {
-    on = false; previewing = false;
+    on = false;
+    if (previewing) { previewing = false; if (v()) v().pause(); }
     const sb = $('#sharebar'), tb = $('#tracks'); if (sb) sb.hidden = true; if (tb) tb.hidden = false;
     const s = $('#share'); if (s) s.textContent = 'Share';
     Timeline.render();
@@ -1254,8 +1333,8 @@ const Shr = (() => {
     const D = dur();
     if (na != null) a = Math.max(0, Math.min(na, b - 1));
     if (nb != null) b = Math.min(D, Math.max(nb, a + 1));
-    changed();
   }
+  function commitDrag() { changed(); }
 
   function render() {
     const box = $('#sharebar'); if (!box || !on) return;
@@ -1308,9 +1387,22 @@ const Shr = (() => {
   function preview() {
     const vid = v();
     if (previewing) { previewing = false; vid.pause(); render(); return; }
-    previewing = true; vid.currentTime = a; vid.play(); render();
-    const stop = () => { if (!previewing || vid.currentTime >= b || vid.paused) { vid.removeEventListener('timeupdate', stop); if (previewing && vid.currentTime >= b) vid.pause(); previewing = false; render(); } };
-    vid.addEventListener('timeupdate', stop);
+    previewing = true; render();
+    const cleanup = () => {
+      vid.removeEventListener('timeupdate', checkEnd);
+      vid.removeEventListener('pause', onPause);
+    };
+    const onPause = () => { cleanup(); if (previewing) { previewing = false; render(); } };
+    const checkEnd = () => { if (!previewing) { cleanup(); return; } if (vid.currentTime >= b) { cleanup(); previewing = false; vid.pause(); render(); } };
+    vid.currentTime = a;
+    const p = vid.play();
+    const armStop = () => {
+      if (!previewing) return;
+      vid.addEventListener('timeupdate', checkEnd);
+      vid.addEventListener('pause', onPause);
+    };
+    if (p && p.then) p.then(armStop, () => { previewing = false; render(); });
+    else armStop();
   }
 
   function smartLabel() {
@@ -1322,7 +1414,8 @@ const Shr = (() => {
   async function start() {
     previewing = false; v().pause(); done = null;
     const body = {start: a, end: b, tracks, limitMB: limit, label: smartLabel(), freeze: freeze && Ink.count(a, b) > 0, height: v().videoHeight, overlays: freeze ? Ink.overlays(a, b) : []};
-    const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)});
+    const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
+    if (id === 'err') { toast('Couldn\'t start Share. Try a shorter clip or fewer drawings.'); return; }
     if (!id) { toast('Already making a clip. Wait for it to finish.'); return; }
     job = {state: 'running', progress: 0}; render();
     const forId = cur.id;
@@ -1339,14 +1432,15 @@ const Shr = (() => {
 
   document.addEventListener('keydown', e => {
     if (!on || (e.target.closest && e.target.closest('input,textarea'))) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
     const k = e.key.toLowerCase();
-    if (k === 'escape' || (k === 's' && !e.ctrlKey)) { close(); e.preventDefault(); }
+    if (k === 'escape' || k === 's') { close(); e.preventDefault(); }
     else if (k === 'i') { $('#sIn').click(); e.preventDefault(); }
     else if (k === 'o') { $('#sOut').click(); e.preventDefault(); }
-    else if (k === 'enter') { const g = $('#sGo'); if (g && !g.disabled) g.click(); e.preventDefault(); }
+    else if (k === 'enter' && !(e.target.closest && e.target.closest('button,a'))) { const g = $('#sGo'); if (g && !g.disabled) g.click(); e.preventDefault(); }
   });
 
-  return {open, close, reset, dragRange, range: () => [a, b], get on() { return on; }};
+  return {open, close, reset, dragRange, commitDrag, range: () => [a, b], get on() { return on; }};
 })();
 
 async function refresh(force) {
@@ -1374,22 +1468,45 @@ function showUpdate() {
 }
 $('#updGo').onclick = async () => { const r = await api('/api/update', {method: 'POST'}); if (r !== 'ok') { toast(r); return; } updating = true; showUpdate(); };
 $('#updLater').onclick = () => { skipUpd = state.update && state.update.version; $('#upd').hidden = true; };
+let polling = false, lastAccent = '', lastStore = '';
+function applyAccent(hex) {
+  if (!hex || hex === lastAccent) return;
+  lastAccent = hex;
+  document.documentElement.style.setProperty('--accent', hex);
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (m) {
+    const n = parseInt(m[1], 16), r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    document.documentElement.style.setProperty('--accent-fg', lum > 0.58 ? '#111' : '#fff');
+  }
+}
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
     state = await api('/api/state');
     if (appVer && state.app !== appVer) { location.reload(); return; } // updated: load the new page
     appVer = state.app; showUpdate();
     if (offline) { offline = false; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
-    document.documentElement.style.setProperty('--accent', state.accent);
+    applyAccent(state.accent);
     $('#status').textContent = state.status;
     $('#statsBtn').hidden = !feat('stats');
-    const sg = state.storage; if (sg) { const p = Math.min(100, sg.used / sg.limit * 100); const st = $('#store'); st.hidden = false; st.className = 'store' + (p > 95 ? ' full' : '');
-      st.innerHTML = `${size(sg.used)} of ${size(sg.limit)} used<div class="bar" role="meter" aria-label="Storage used" aria-valuenow="${Math.round(p)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`; }
+    const sg = state.storage;
+    if (sg) {
+      const sk = sg.used + '|' + sg.limit;
+      if (sk !== lastStore) {
+        lastStore = sk;
+        const p = Math.min(100, sg.used / Math.max(1, sg.limit) * 100);
+        const st = $('#store'); st.hidden = false; st.className = 'store' + (p > 95 ? ' full' : '');
+        st.innerHTML = `${size(sg.used)} of ${size(sg.limit)} used<div class="bar" role="meter" aria-label="Storage used" aria-valuenow="${Math.round(p)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
+      }
+    }
     $('#dot').className = 'dot' + (/Recording/.test(state.status) ? ' rec' : /Keeping/.test(state.status) ? ' live' : '');
     if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
     else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
-    if (state.select) { await refresh(); select(state.select); }
+    if (state.select) { statsOff(); await refresh(); select(state.select); }
   } catch (e) { offline = true; $('#status').textContent = 'ZergVOD is not running'; $('#dot').className = 'dot'; }
+  finally { polling = false; }
 }
 poll(); setInterval(() => { if (!document.hidden) poll(); }, 2500);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); }); // brought to front by the tray or a toast: catch up at once

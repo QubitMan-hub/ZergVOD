@@ -156,11 +156,12 @@ namespace ZergVOD
                 p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.Start();
-                p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                Job.Assign(p);
+                try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
-                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } output = sb.ToString(); return -1; }
+                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } lock (sb) output = sb.ToString(); return -1; }
                 p.WaitForExit();
-                output = sb.ToString();
+                lock (sb) output = sb.ToString();
                 return p.ExitCode;
             }
         }
@@ -246,6 +247,8 @@ namespace ZergVOD
 
         static string CachePath { get { return Path.Combine(Program.DataDir, "encoder.txt"); } }
 
+        static bool? hevcPlayableCache;
+
         /// Whether Windows can play HEVC: the HEVC Video Extensions (either package name, including the
         /// device-manufacturer edition) are installed for this user or for all users. ZERGVOD_HEVC_PLAYABLE=1/0 overrides (tests).
         public static bool HevcPlayable()
@@ -253,23 +256,29 @@ namespace ZergVOD
             string o = Environment.GetEnvironmentVariable("ZERGVOD_HEVC_PLAYABLE");
             if (o == "1") return true;
             if (o == "0") return false;
+            if (hevcPlayableCache.HasValue) return hevcPlayableCache.Value;
+            bool found = false;
             foreach (var path in new[] {
                 @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages" })
             {
                 try
                 {
                     using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(path))
-                        if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) return true;
+                        if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) { found = true; break; }
                 }
                 catch { }
             }
-            try
+            if (!found)
             {
-                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"))
-                    if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) return true;
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"))
+                        if (k != null && k.GetSubKeyNames().Any(n => n.StartsWith("Microsoft.HEVCVideoExtension", StringComparison.OrdinalIgnoreCase))) found = true;
+                }
+                catch { }
             }
-            catch { }
-            return false;
+            hevcPlayableCache = found;
+            return found;
         }
 
         /// Cache key: the format setting, plus whether HEVC was playable (installing the extension re-picks).
@@ -326,6 +335,7 @@ namespace ZergVOD
             var all = Candidates(cfg);
             string want = (cfg.Encoder ?? "auto").Trim().ToLowerInvariant();
             if (want != "auto" && want.Length > 0) all = all.Where(p => p.Name.Contains("-" + want)).ToList();
+            string key = CacheKey(cfg, want);
             if (!forceProbe && File.Exists(CachePath))
             {
                 var cached = File.ReadAllLines(CachePath);
@@ -333,7 +343,7 @@ namespace ZergVOD
                 foreach (var line in cached)
                 {
                     var kv = line.Split('|');
-                    if (kv.Length == 2 && kv[0] == CacheKey(cfg, want))
+                    if (kv.Length == 2 && kv[0] == key)
                     {
                         var hit = all.FirstOrDefault(p => p.Name == kv[1]);
                         if (hit != null) return hit;
@@ -353,7 +363,6 @@ namespace ZergVOD
                 {
                     try
                     {
-                        string key = CacheKey(cfg, want);
                         var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
                         keep.Add(key + "|" + p.Name);
                         File.WriteAllLines(CachePath, keep);
@@ -665,17 +674,21 @@ namespace ZergVOD
             return best;
         }
 
+        readonly object maskLock = new object();
+        int maskBusy, copyRunning, lowDiskStopping;
+
         /// Screen mode only: cover the picture whenever Albion is not the window in front, so alt-tabbed
-        /// windows are masked within ~50 ms of a focus change.
+        /// windows are masked within ~50 ms of a focus change without blocking on segment copies.
         void UpdateMask()
         {
+            if (Interlocked.CompareExchange(ref maskBusy, 1, 0) != 0) return;
             try
             {
                 var p = ff;
                 if (p == null || !ScreenMode) return;
                 bool want = !IsGameForeground();
                 if (want == masked) return;
-                lock (lk)
+                lock (maskLock)
                 {
                     if (ff != p || p.HasExited || want == masked) return;
                     string cmd = gpuMask
@@ -687,6 +700,7 @@ namespace ZergVOD
                 }
             }
             catch { }
+            finally { Interlocked.Exchange(ref maskBusy, 0); }
         }
 
         const int MaxSide = 4096;
@@ -727,10 +741,14 @@ namespace ZergVOD
 
         System.Drawing.Size ScreenSizeOfGame()
         {
+            System.Drawing.Size sz; bool min;
+            return ScreenSizeOfWindow(FindGameWindow(out sz, out min));
+        }
+
+        static System.Drawing.Size ScreenSizeOfWindow(IntPtr h)
+        {
             try
             {
-                System.Drawing.Size sz; bool min;
-                IntPtr h = FindGameWindow(out sz, out min);
                 if (h != IntPtr.Zero)
                 {
                     IntPtr mon = MonitorFromWindow(h, 2 /* MONITOR_DEFAULTTONEAREST */);
@@ -752,10 +770,11 @@ namespace ZergVOD
         }
 
         /// True when the game window fills its whole monitor (fullscreen of either kind).
-        bool GameFillsScreen(System.Drawing.Size client)
+        bool GameFillsScreen(System.Drawing.Size client) { System.Drawing.Size sz; bool min; return GameFillsScreen(FindGameWindow(out sz, out min), client); }
+        bool GameFillsScreen(IntPtr h, System.Drawing.Size client)
         {
             if (client.IsEmpty) return true; // minimized: no evidence either way
-            var mon = ScreenSizeOfGame();
+            var mon = ScreenSizeOfWindow(h);
             if (!mon.IsEmpty && mon.Width == client.Width && mon.Height == client.Height) return true;
             foreach (var sc in System.Windows.Forms.Screen.AllScreens)
                 if (sc.Bounds.Width == client.Width && sc.Bounds.Height == client.Height) return true;
@@ -995,14 +1014,15 @@ namespace ZergVOD
             });
         }
 
-        /// Called every ~2 s. Returns false if ffmpeg died (caller decides whether to re-arm).
+        /// Called every ~2 s on the UI thread. Returns false if ffmpeg died (caller decides whether to re-arm).
         public bool Tick()
         {
+            bool needCopy = false, needLowDiskStop = false;
             lock (lk)
             {
                 if (ff == null) return true;
                 ticks++;
-                if (InSession) CopyNewParts(ReadList());
+                if (InSession && Interlocked.CompareExchange(ref copyRunning, 1, 0) == 0) needCopy = true;
                 if (!blackChecked)
                 {
                     // two separate 10 s stretches must both be black, so a long loading screen is not mistaken for it
@@ -1012,8 +1032,8 @@ namespace ZergVOD
                 }
                 // window size changed: keep going letterboxed; restart for the new size once no session is running
                 // minimized longer than the audio buffer holds: restart capture once it is back (never mid-session)
-                bool iconic;
-                var sz = GameWindow(out iconic);
+                System.Drawing.Size sz; bool iconic;
+                IntPtr gameHwnd = FindGameWindow(out sz, out iconic);
                 if (iconic) minimizedTicks++;
                 else { if (minimizedTicks >= 40 && !InSession) { Log.Info("game was minimized for a long time, restarting capture"); RestartWanted = true; } minimizedTicks = 0; }
                 // only restart when the window got clearly bigger: a restart empties the clip buffer, while a smaller
@@ -1027,24 +1047,23 @@ namespace ZergVOD
                 if (ScreenMode && !cfg.ScreenFallback && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1" && !InSession) { ScreenMode = false; SaveRememberedScreenMode(false); RestartWanted = true; Log.Info("screen recording turned off, back to window capture"); }
                 if (ScreenMode && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1")
                 {
-                    if (!GameFillsScreen(sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
+                    if (!GameFillsScreen(gameHwnd, sz)) notFullscreenTicks++; else notFullscreenTicks = 0;
                     if (notFullscreenTicks >= 3 && !InSession) { Log.Info("game is windowed again, back to window capture"); ScreenMode = false; SaveRememberedScreenMode(false); RestartWanted = true; }
                 }
-                // disk guard: never fill the drive
+                // disk guard: never fill the drive (stop session off the UI thread so ffprobe/file copies never stall UI)
                 if (InSession && ticks % 5 == 0)
                 {
                     long free = Ff.FreeBytes(cfg.ResolvedOutputDir);
-                    if (free > 0 && free < (long)cfg.MinFreeGB << 30)
+                    if (free > 0 && free < (long)cfg.MinFreeGB << 30 && Interlocked.CompareExchange(ref lowDiskStopping, 1, 0) == 0)
                     {
                         Log.Info("low disk space (" + (free >> 20) + " MB), stopping session");
-                        StopSessionLocked();
-                        Notify("Disk almost full: session recording stopped.", true);
+                        needLowDiskStop = true;
                     }
                 }
                 if (!ff.HasExited)
                 {
                     try { ff.Refresh(); long ws = ff.WorkingSet64; if (ws > ffPeakWs) ffPeakWs = ws; } catch { }
-                    return true;
+                    goto done;
                 }
                 LastError = "ffmpeg exited (" + ff.ExitCode + "): " + Tail();
                 Log.Info(LastError);
@@ -1059,8 +1078,28 @@ namespace ZergVOD
                     RestartWanted = true;
                 }
                 Cleanup();
+                if (needCopy) Interlocked.Exchange(ref copyRunning, 0);
+                if (needLowDiskStop) Interlocked.Exchange(ref lowDiskStopping, 0);
                 return false;
             }
+        done:
+            if (needCopy)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { lock (lk) { if (InSession && ff != null) CopyNewParts(ReadList()); } }
+                    finally { Interlocked.Exchange(ref copyRunning, 0); }
+                });
+            }
+            if (needLowDiskStop)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { StopSession(); Notify("Disk almost full: session recording stopped.", true); }
+                    finally { Interlocked.Exchange(ref lowDiskStopping, 0); }
+                });
+            }
+            return true;
         }
 
         void Cleanup()
@@ -1089,11 +1128,10 @@ namespace ZergVOD
                 catch { }
                 try
                 {
-                    ff.StandardInput.Write("q");
-                    ff.StandardInput.Flush();
-                    if (!ff.WaitForExit(8000)) ff.Kill();
+                    lock (maskLock) { ff.StandardInput.Write("q"); ff.StandardInput.Flush(); }
+                    if (!ff.WaitForExit(8000)) { ff.Kill(); ff.WaitForExit(2000); }
                 }
-                catch { try { ff.Kill(); } catch { } }
+                catch { try { ff.Kill(); ff.WaitForExit(2000); } catch { } }
                 Cleanup();
                 Log.Info("disarmed" + perf + "; ffmpeg said: " + Tail());
             }
@@ -1182,6 +1220,10 @@ namespace ZergVOD
         string SaveRange(double from, double to, string name, string label, int lastSeconds)
         {
             List<SegEntry> chosen; SegEntry cur;
+            string snapBufDir, snapTag;
+            DateTime snapArmedUtc;
+            string[] snapTrackNames;
+            List<KeyValuePair<DateTime, string>> snapMarkers;
             lock (lk)
             {
                 if (ff == null) { LastError = "Not recording"; return null; }
@@ -1197,10 +1239,15 @@ namespace ZergVOD
                 if (end - start < 1) { LastError = "That moment is too long ago to save"; return null; }
                 chosen = all.Where(s => s.End > start && s.Start < end).ToList();
                 from = start; to = end;
+                snapBufDir = bufDir;
+                snapArmedUtc = armedUtc;
+                snapTag = Tag;
+                snapTrackNames = audio != null ? audio.ActiveTrackNames : AudioEngine.TrackNames;
+                lock (Markers) snapMarkers = new List<KeyValuePair<DateTime, string>>(Markers);
             }
             string staged = null;
             // copy the files out first: the ring keeps rotating underneath us
-            string tmp = Path.Combine(bufDir, "clip_" + Guid.NewGuid().ToString("N"));
+            string tmp = Path.Combine(snapBufDir, "clip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
             try
             {
@@ -1208,7 +1255,8 @@ namespace ZergVOD
                 for (int i = 0; i < chosen.Count; i++)
                 {
                     string dst = Path.Combine(tmp, "p" + i + ".ts");
-                    CopyShared(chosen[i].File, dst);
+                    try { CopyShared(chosen[i].File, dst); }
+                    catch (IOException) { LastError = "Recording restarted while saving clip"; return null; }
                     files.Add(dst);
                 }
                 double ss = from - chosen[0].Start, len = to - from;
@@ -1218,19 +1266,23 @@ namespace ZergVOD
                     double shift = lead - ss;
                     from += shift; ss = lead; len -= shift;
                 }
-                var marks = MarkersBetween(from, to);
+                var marks = new List<KeyValuePair<double, string>>();
+                foreach (var m in snapMarkers)
+                {
+                    double t = (m.Key - snapArmedUtc).TotalSeconds;
+                    if (t >= from && t <= to) marks.Add(new KeyValuePair<double, string>(t - from, m.Value));
+                }
                 if (label != null) marks.Add(new KeyValuePair<double, string>(Math.Max(0, len - cfg.HighlightPostSeconds), label));
                 string meta = Path.Combine(tmp, "meta.txt");
                 Ff.WriteChapters(meta, marks, len);
 
                 string dir = Path.Combine(cfg.ResolvedOutputDir, "Clips");
                 Directory.CreateDirectory(dir);
-                string outp = Path.Combine(dir, (name ?? "Albion_" + UtcAt(from).ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss")) + ".mp4");
+                string outp = Path.Combine(dir, (name ?? "Albion_" + snapArmedUtc.AddSeconds(from).ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss")) + ".mp4");
                 staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
                 string o;
-                string[] trackNames = audio != null ? audio.ActiveTrackNames : AudioEngine.TrackNames;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + Tag + Ff.TrackTitles(trackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
+                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
                 outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
@@ -1309,7 +1361,8 @@ namespace ZergVOD
             {
                 var st = new Dictionary<string, object>();
                 st["armedUtc"] = armedUtc.ToString("o");
-                lock (Markers) st["markers"] = Markers.Select(m => new Dictionary<string, object> { { "utc", m.Key.ToString("o") }, { "label", m.Value } }).ToList();
+                st["sessionStartUtc"] = sessionStartUtc.ToString("o");
+                lock (Markers) st["markers"] = Markers.Where(m => m.Key >= sessionStartUtc).Select(m => new Dictionary<string, object> { { "utc", m.Key.ToString("o") }, { "label", m.Value } }).ToList();
                 File.WriteAllText(Path.Combine(partsDir, "state.json"), new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(st));
             }
             catch { }
@@ -1351,12 +1404,15 @@ namespace ZergVOD
             Interlocked.Increment(ref pendingBuilds);
             ThreadPool.QueueUserWorkItem(delegate
             {
+                string outp = null;
                 try
                 {
-                    string outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify);
-                    if (outp != null) { LastSaved = outp; AfterSession(outp); }
+                    outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify);
+                    if (outp != null) LastSaved = outp;
                 }
                 finally { Interlocked.Decrement(ref pendingBuilds); }
+                // Dispatch post-session review/battles/cleanup separately so Quit()/auto-update never hangs waiting on HTTP APIs.
+                if (outp != null) ThreadPool.QueueUserWorkItem(delegate { try { AfterSession(outp); } catch (Exception e) { Log.Info("after session: " + e.Message); } });
             });
         }
 
@@ -1482,6 +1538,7 @@ namespace ZergVOD
         /// After a crash or power loss: finish any session whose parts are still on disk.
         public static void Recover(Config cfg, Action<string, bool> notify, Action<string> after)
         {
+            if (string.IsNullOrEmpty(Ff.Ffmpeg) || string.IsNullOrEmpty(Ff.Ffprobe)) return;
             string root = Path.Combine(cfg.ResolvedOutputDir, "Sessions");
             if (!Directory.Exists(root)) return;
             foreach (var dir in Directory.GetDirectories(root, ".parts_*"))
@@ -1499,7 +1556,6 @@ namespace ZergVOD
                         // interrupted while building: what was built so far is a valid file; the rest becomes part 2
                         string p1 = Path.Combine(root, name + "_part1.mp4");
                         p1 = Ff.Publish(building, p1);
-                        name += "_part2";
                         startUtc = startUtc.AddSeconds(Ff.Duration(p1));
                     }
                     if (files.Count == 0) { Directory.Delete(dir, true); continue; }
@@ -1510,13 +1566,13 @@ namespace ZergVOD
                         string o; double st, d;
                         Ff.Run(Ff.Ffprobe, "-v error -show_entries format=start_time,duration -of csv=p=0 \"" + f + "\"", out o, 15000);
                         var c = o.Trim().Split(',');
-                        if (c.Length < 2 || !double.TryParse(c[1], NumberStyles.Float, CultureInfo.InvariantCulture, out d) || d <= 0) continue;
+                        if (c.Length < 2 || !double.TryParse(c[1], NumberStyles.Float, CultureInfo.InvariantCulture, out d) || d <= 0) { Log.Info("recover: skipping unreadable segment " + Path.GetFileName(f)); continue; }
                         if (!double.TryParse(c[0], NumberStyles.Float, CultureInfo.InvariantCulture, out st)) st = t;
                         parts.Add(new SegEntry { File = f, Start = st, End = st + d }); t = st + d;
                     }
-                    if (parts.Count != files.Count)
+                    if (parts.Count == 0)
                     {
-                        notify("Recovery found an unreadable segment. Session parts are kept in " + dir, true);
+                        notify("Recovery found no readable segments. Session parts are kept in " + dir, true);
                         continue;
                     }
                     var marks = new List<KeyValuePair<double, string>>();
@@ -1526,7 +1582,9 @@ namespace ZergVOD
                         var ms = Json.Get(st, "markers") as System.Collections.IEnumerable;
                         if (ms != null) foreach (var m in ms)
                             {
-                                DateTime u; if (DateTime.TryParse(Json.Str(m, "utc"), null, DateTimeStyles.RoundtripKind, out u)) marks.Add(new KeyValuePair<double, string>((u - startUtc).TotalSeconds, Json.Str(m, "label")));
+                                DateTime u; double mt;
+                                if (DateTime.TryParse(Json.Str(m, "utc"), null, DateTimeStyles.RoundtripKind, out u) && (mt = (u - startUtc).TotalSeconds) >= 0)
+                                    marks.Add(new KeyValuePair<double, string>(mt, Json.Str(m, "label")));
                             }
                     }
                     catch { }

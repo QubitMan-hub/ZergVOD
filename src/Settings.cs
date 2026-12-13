@@ -22,13 +22,15 @@ namespace ZergVOD
         Toggle micMix, trGame, trDis, trTs, trMic, sound, startup, shrink, screenFb, autoRec, updates, installApps;
         ComboBox whPost;
         readonly Dictionary<string, Toggle> feats = new Dictionary<string, Toggle>();
-        Label ffStatus;
+        Label ffStatus, autoRecLabel;
         LinkLabel ffInstall, ffLocate;
         TableLayoutPanel rootLayout;
         Panel pageHost;
         Control[] pageList;
         Size baseHostSize;
         readonly float dpi;
+        Icon appIcon;
+        string pendingFfmpegPath;
         public bool NeedsRestart;
         public bool InstallToApps { get { return installApps != null && installApps.Checked; } }
         public Action RequestUninstall;
@@ -70,7 +72,7 @@ namespace ZergVOD
             this.welcome = welcome;
             using (var g = CreateGraphics()) dpi = g.DpiX / 96f;
             Text = welcome ? "Welcome to ZergVOD" : "ZergVOD settings";
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); Icon = appIcon; } catch { }
             Font = Theme.Body;
             BackColor = Theme.Bg; ForeColor = Theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -140,7 +142,7 @@ namespace ZergVOD
             // footer: FFmpeg state on the left, actions on the right
             Add(o, new Panel { Height = 1, Dock = DockStyle.Fill, BackColor = Theme.Border, Margin = new Padding(0, S(24), 0, S(14)) });
             var foot = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0) };
-            foot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); foot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            foot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); foot.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             Add(o, foot);
             var left = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Left };
             ffStatus = new Label { AutoSize = true, ForeColor = Theme.SubText, Margin = new Padding(0, S(7), S(6), 0) };
@@ -152,13 +154,13 @@ namespace ZergVOD
             ffLocate.LinkClicked += (s, e) =>
             {
                 using (var d = new OpenFileDialog { Title = "Find ffmpeg.exe", Filter = "ffmpeg.exe|ffmpeg.exe" })
-                    if (d.ShowDialog(this) == DialogResult.OK) { cfg.FfmpegPath = d.FileName; Ff.Ffmpeg = null; UpdateFf(); }
+                    if (d.ShowDialog(this) == DialogResult.OK) { pendingFfmpegPath = d.FileName; UpdateFf(); Refit(); }
             };
             left.Controls.Add(ffStatus); left.Controls.Add(ffInstall); left.Controls.Add(ffLocate);
-            var right = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Right };
-            var ok = new FlatBtn(welcome ? "Start" : "Save", true) { DialogResult = DialogResult.OK, Margin = new Padding(S(8), 0, 0, 0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
+            var right = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = new Padding(S(12), 0, 0, 0), Anchor = AnchorStyles.Right };
+            var ok = new FlatBtn(welcome ? "Start" : "Save", true) { Margin = new Padding(S(8), 0, 0, 0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
             var cancel = new FlatBtn(welcome ? "Later" : "Cancel", false) { DialogResult = DialogResult.Cancel, Margin = new Padding(0), Height = S(32), MinimumSize = new Size(S(96), S(32)) };
-            ok.Click += (s, e) => { Apply(); Close(); };
+            ok.Click += (s, e) => { if (!ValidateBeforeApply()) return; Apply(); DialogResult = DialogResult.OK; Close(); };
             cancel.Click += (s, e) => Close();
             right.Controls.Add(ok); right.Controls.Add(cancel);
             foot.Controls.Add(left, 0, 0);
@@ -220,7 +222,8 @@ namespace ZergVOD
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
             startup = ToggleRow(t, "Start with Windows", IsStartup());
-            autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm);
+            autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm, out autoRecLabel);
+            clipLen.SelectedIndexChanged += (s, e) => { if (autoRecLabel != null && clipLen.SelectedIndex >= 0) autoRecLabel.Text = "Always keep the last " + Minutes(Lengths[clipLen.SelectedIndex]) + " while Albion is open"; };
             Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 5% CPU) runs the whole time Albion is open.");
             updates = ToggleRow(t, "Tell me when a new version is out", cfg.CheckUpdates);
 
@@ -250,22 +253,26 @@ namespace ZergVOD
             StyleLink(testAudio);
             testAudio.LinkClicked += async (s, e) =>
             {
-                testAudio.Enabled = false; testAudio.Text = "Listening (1.5 s)...";
+                testAudio.Enabled = false; testAudio.Text = "Listening (1.5 s)..."; Refit();
                 string oid = outDev.SelectedIndex >= 0 && outDev.SelectedIndex < outDevIds.Count ? outDevIds[outDev.SelectedIndex] : "";
                 string mid = micDev.SelectedIndex >= 0 && micDev.SelectedIndex < micDevIds.Count ? micDevIds[micDev.SelectedIndex] : "";
-                string report = await System.Threading.Tasks.Task.Run(() => AudioEngine.ProbeLive(cfg, oid, mid));
+                string report;
+                try { report = await System.Threading.Tasks.Task.Run(() => AudioEngine.ProbeLive(cfg, oid, mid)); }
+                catch (Exception ex) { report = "Audio check failed: " + ex.Message; }
                 if (IsDisposed) return;
-                testAudio.Enabled = true; testAudio.Text = "Test audio";
+                testAudio.Enabled = true; testAudio.Text = "Test audio"; Refit();
                 MessageBox.Show(this, report, "ZergVOD audio check");
             };
             var tune = new LinkLabel { Text = "Fine-tune audio sync", AutoSize = true, Margin = new Padding(0) };
             StyleLink(tune);
             tune.LinkClicked += async (s, e) =>
             {
-                tune.Enabled = false; tune.Text = "Listening for the test tone...";
-                string msg = await System.Threading.Tasks.Task.Run(() => AudioSync.Calibrate(cfg));
+                tune.Enabled = false; tune.Text = "Listening for the test tone..."; Refit();
+                string msg;
+                try { msg = await System.Threading.Tasks.Task.Run(() => AudioSync.Calibrate(cfg)); }
+                catch (Exception ex) { msg = "Audio sync check failed: " + ex.Message; }
                 if (IsDisposed) return;
-                tune.Enabled = true; tune.Text = "Fine-tune audio sync";
+                tune.Enabled = true; tune.Text = "Fine-tune audio sync"; Refit();
                 MessageBox.Show(this, msg, "ZergVOD");
             };
             audioRow.Controls.Add(testAudio); audioRow.Controls.Add(tune);
@@ -341,7 +348,16 @@ namespace ZergVOD
             w.Margin = new Padding(0, S(8), 0, 0);
             webhook = Field(w, "Webhook URL", cfg.WebhookUrl, "https://discord.com/api/webhooks/...");
             whPost = Combo(w, "Post", new[] { "Kills and deaths", "Kills only", "Deaths only" }, cfg.WebhookKills && cfg.WebhookDeaths ? 0 : cfg.WebhookKills ? 1 : cfg.WebhookDeaths ? 2 : 0, 0);
-            Action sync = () => { bool on = feats["FeatWebhook"].Checked; webhook.Parent.Enabled = whPost.Enabled = on; webhook.Parent.Invalidate(); };
+            Action sync = () =>
+            {
+                bool on = feats["FeatWebhook"].Checked;
+                webhook.ReadOnly = !on;
+                webhook.ForeColor = on ? Theme.Text : Theme.SubText;
+                webhook.BackColor = Theme.Surface;
+                whPost.Enabled = on;
+                whPost.Invalidate();
+                webhook.Parent.Invalidate();
+            };
             feats["FeatWebhook"].CheckedChanged += (s, e) => sync();
             sync();
             return page;
@@ -407,27 +423,46 @@ namespace ZergVOD
             return inner;
         }
 
-        Toggle FeatureRow(TableLayoutPanel t, string label, string desc, bool value)
-        {
-            var box = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Margin = new Padding(0, S(6), S(12), S(4)), BackColor = Theme.Bg };
-            var l = new Label { Text = label, AutoSize = true, Margin = new Padding(0) };
-            var d = new Label { Text = desc, AutoSize = true, Font = Theme.Small, ForeColor = Theme.SubText, MaximumSize = new Size(S(330), 0), Margin = new Padding(0, S(1), 0, 0) };
-            box.Controls.Add(l, 0, 0); box.Controls.Add(d, 0, 1);
-            var tg = new Toggle { Checked = value, Size = new Size(S(40), S(20)), Anchor = AnchorStyles.Right | AnchorStyles.Top, AccessibleName = label, AccessibleDescription = desc, Margin = new Padding(0, S(8), 0, S(4)) };
-            l.Click += (s, e) => tg.Checked = !tg.Checked;
-            t.RowCount++;
-            t.Controls.Add(box, 0, t.RowCount - 1);
-            t.Controls.Add(tg, 1, t.RowCount - 1);
-            return tg;
-        }
-
         void HintIn(TableLayoutPanel t, string text)
         {
             Span(t, new Label { Text = text, Font = Theme.Small, ForeColor = Theme.SubText, AutoSize = true, MaximumSize = new Size(S(400), 0), Margin = new Padding(0, 0, 0, S(6)) });
         }
 
+        bool ValidateBeforeApply()
+        {
+            if (welcome) return true;
+            // Catch duplicate hotkeys before closing so user can fix them in place.
+            var bound = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in new[] { hkClip.Text, hkSession.Text, hkMarker.Text })
+            {
+                if (string.IsNullOrEmpty(h) || h == "None") continue;
+                if (!bound.Add(h))
+                {
+                    MessageBox.Show(this, "Two hotkeys are both set to " + h + ". Give each action a different hotkey (or clear one with Backspace).", "ZergVOD");
+                    return false;
+                }
+            }
+            if (feats["FeatWebhook"].Checked && !Webhook.Valid(webhook.Text.Trim()))
+            {
+                MessageBox.Show(this, "That doesn't look like a Discord webhook URL.\n\nIn Discord: channel settings > Integrations > Webhooks > Copy Webhook URL.\n\nFix the URL or turn off Discord webhook before saving.", "ZergVOD");
+                return false;
+            }
+            string dir = outDir.Text.Trim();
+            if (dir.Length > 0)
+            {
+                try { Path.GetFullPath(dir); }
+                catch
+                {
+                    MessageBox.Show(this, "The recordings folder path isn't valid. Pick a valid folder before saving.", "ZergVOD");
+                    return false;
+                }
+            }
+            return true;
+        }
+
         void Apply()
         {
+            if (!string.IsNullOrEmpty(pendingFfmpegPath)) { cfg.FfmpegPath = pendingFfmpegPath; Ff.Ffmpeg = null; }
             if (welcome)
             {
                 cfg.PlayerName = player.Text.Trim();
@@ -443,7 +478,7 @@ namespace ZergVOD
             int mg = MicGains[Math.Max(0, micGain.SelectedIndex)], sg = SysGains[Math.Max(0, sysGain.SelectedIndex)];
             bool autoClips = feats["FeatAutoClips"].Checked, comms = feats["FeatComms"].Checked;
             NeedsRestart = q != cfg.Quality || f != cfg.Fps || len != cfg.BufferSeconds || micMix.Checked != cfg.MicInMix || enc != (cfg.Encoder ?? "auto").ToLowerInvariant()
-                || cod != (cfg.Codec ?? "auto") || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
+                || cod != (cfg.Codec ?? "auto").ToLowerInvariant() || autoClips != cfg.FeatAutoClips || comms != cfg.FeatComms
                 || oid != (cfg.OutputDeviceId ?? "") || mid != (cfg.MicDeviceId ?? "")
                 || mg != cfg.MicGainDb || sg != cfg.SystemGainDb
                 || trGame.Checked != cfg.TrackGame || trDis.Checked != cfg.TrackDiscord || trTs.Checked != cfg.TrackTeamSpeak || trMic.Checked != cfg.TrackMic;
@@ -457,11 +492,6 @@ namespace ZergVOD
             cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
             foreach (var kv in feats) typeof(Config).GetProperty(kv.Key).SetValue(cfg, kv.Value.Checked, null);
             cfg.WebhookUrl = webhook.Text.Trim(); cfg.WebhookKills = whPost.SelectedIndex != 2; cfg.WebhookDeaths = whPost.SelectedIndex != 1;
-            if (cfg.FeatWebhook && !Webhook.Valid(cfg.WebhookUrl))
-            {
-                cfg.FeatWebhook = false;
-                MessageBox.Show(this, "That doesn't look like a Discord webhook URL, so the webhook stays off.\n\nIn Discord: channel settings > Integrations > Webhooks > Copy Webhook URL.", "ZergVOD");
-            }
             cfg.StorageLimitGB = limits[Math.Max(0, limit.SelectedIndex)];
             cfg.SessionKeepDays = KeepDays[Math.Max(0, keepDays.SelectedIndex)];
             cfg.MinFreeGB = MinFree[Math.Max(0, minFree.SelectedIndex)];
@@ -474,16 +504,22 @@ namespace ZergVOD
 
         static bool IsStartup()
         {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("ZergVOD") != null;
+            try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("ZergVOD") != null; }
+            catch { return false; }
         }
 
         static void SetStartup(bool on)
         {
-            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+            try
             {
-                if (on) k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\" --background");
-                else if (k.GetValue("ZergVOD") != null) k.DeleteValue("ZergVOD");
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue("ZergVOD", "\"" + Application.ExecutablePath + "\" --background");
+                    else if (k.GetValue("ZergVOD") != null) k.DeleteValue("ZergVOD");
+                }
             }
+            catch (Exception e) { Log.Info("startup registry: " + e.Message); }
         }
 
         /// Settings page tab on the left: accent bar and soft fill when selected.
@@ -541,6 +577,12 @@ namespace ZergVOD
             Location = new Point(wa.Left + Math.Max(0, (wa.Width - Width) / 2), wa.Top + Math.Max(0, (wa.Height - Height) / 2));
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && appIcon != null) { appIcon.Dispose(); appIcon = null; }
+            base.Dispose(disposing);
+        }
+
         TableLayoutPanel Column()
         {
             var c = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0), BackColor = Theme.Bg };
@@ -549,16 +591,14 @@ namespace ZergVOD
             return c;
         }
 
-        void Wide(TableLayoutPanel o, Control c)
-        {
-            o.RowCount++;
-            o.Controls.Add(c, 0, o.RowCount - 1);
-            o.SetColumnSpan(c, 3);
-        }
-
         void UpdateFf()
         {
-            bool found = Ff.Ffmpeg != null || Ff.Locate(cfg);
+            bool found;
+            if (!string.IsNullOrEmpty(pendingFfmpegPath))
+            {
+                found = File.Exists(pendingFfmpegPath);
+            }
+            else found = Ff.Ffmpeg != null || Ff.Locate(cfg);
             if (welcome) ((Control)AcceptButton).Enabled = found;
             ffStatus.Text = found ? "FFmpeg ready" : Ff.TooOld ? "FFmpeg is too old (needs 8.1+)." : "FFmpeg is needed to record.";
             ffStatus.ForeColor = found ? Theme.SubText : Theme.Rec;
@@ -658,7 +698,7 @@ namespace ZergVOD
                 bool sel2 = (e.State & DrawItemState.Selected) != 0 && !edit;
                 using (var b = new SolidBrush(sel2 ? Theme.Hover : Theme.Surface)) e.Graphics.FillRectangle(b, e.Bounds);
                 var r = new Rectangle(e.Bounds.X + S(6), e.Bounds.Y, e.Bounds.Width - S(6), e.Bounds.Height);
-                TextRenderer.DrawText(e.Graphics, c.Items[e.Index].ToString(), Theme.Body, r, Theme.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(e.Graphics, c.Items[e.Index].ToString(), Theme.Body, r, c.Enabled ? Theme.Text : Theme.SubText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             };
             Row(t, label, c);
             return c;
@@ -694,12 +734,18 @@ namespace ZergVOD
             var b = new TextBox { Text = string.IsNullOrEmpty(value) ? "None" : value, ReadOnly = true, ShortcutsEnabled = false, Cursor = Cursors.Hand };
             b.KeyDown += (s, e) =>
             {
+                // Keep Tab, Escape, and unmodified Enter working for normal dialog navigation/close.
+                if (e.KeyCode == Keys.Tab || e.KeyCode == Keys.Escape || (e.KeyCode == Keys.Return && !e.Control && !e.Alt && !e.Shift)) return;
                 e.SuppressKeyPress = true; e.Handled = true;
-                if (e.KeyCode == Keys.Back || e.KeyCode == Keys.Delete || e.KeyCode == Keys.Escape) { b.Text = "None"; return; }
+                if (e.KeyCode == Keys.Back || e.KeyCode == Keys.Delete) { b.Text = "None"; return; }
                 if (e.KeyCode == Keys.ControlKey || e.KeyCode == Keys.ShiftKey || e.KeyCode == Keys.Menu || e.KeyCode == Keys.LWin || e.KeyCode == Keys.RWin) return;
                 b.Text = (e.Control ? "Ctrl+" : "") + (e.Alt ? "Alt+" : "") + (e.Shift ? "Shift+" : "") + e.KeyCode;
             };
-            b.PreviewKeyDown += (s, e) => e.IsInputKey = true; // let F10, Tab etc. reach KeyDown
+            b.PreviewKeyDown += (s, e) =>
+            {
+                if (e.KeyCode != Keys.Tab && e.KeyCode != Keys.Escape && !(e.KeyCode == Keys.Return && !e.Control && !e.Alt && !e.Shift))
+                    e.IsInputKey = true; // let F10, arrows, etc. reach KeyDown without stealing Tab/Escape
+            };
             Row(t, label, Frame(b));
             b.BackColor = Theme.Surface; // read-only boxes default to grey
             return b;
@@ -717,11 +763,13 @@ namespace ZergVOD
             return tg;
         }
 
-        Toggle ToggleRow(TableLayoutPanel t, string label, bool value)
+        Toggle ToggleRow(TableLayoutPanel t, string label, bool value) { Label unused; return ToggleRow(t, label, value, out unused); }
+
+        Toggle ToggleRow(TableLayoutPanel t, string label, bool value, out Label labelCtrl)
         {
             var tg = new Toggle { Checked = value, Size = new Size(S(40), S(20)), Anchor = AnchorStyles.Right, AccessibleName = label };
             t.RowCount++;
-            var l = RowLabel(label);
+            var l = labelCtrl = RowLabel(label);
             l.Click += (s, e) => tg.Checked = !tg.Checked;
             t.Controls.Add(l, 0, t.RowCount - 1);
             tg.Margin = new Padding(0, S(6), 0, S(6));

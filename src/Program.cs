@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.2.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.1.1";
+        public const string Version = "2.1.2";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -119,8 +119,11 @@ namespace ZergVOD
                 // opened from the Desktop or Start menu (not by Windows at sign-in, not the first run): show Recordings
                 else if (!firstRun && !afterInstall && si < 0 && Array.IndexOf(args, "--background") < 0) app.OpenRecordings(null);
                 // a second launch while running opens Recordings here instead of showing a message
-                new Thread(() => { while (show.WaitOne()) app.OpenRecordingsSoon(); }) { IsBackground = true, Name = "show" }.Start();
+                bool exiting = false;
+                new Thread(() => { try { while (!exiting && show.WaitOne()) if (!exiting) app.OpenRecordingsSoon(); } catch (ObjectDisposedException) { } }) { IsBackground = true, Name = "show" }.Start();
                 Application.Run(app);
+                exiting = true;
+                try { show.Set(); } catch { }
             }
             return 0;
         }
@@ -184,9 +187,11 @@ namespace ZergVOD
         readonly Library lib;
         readonly Killboard kb;
         ToolStripMenuItem miActivity;
+        readonly Font boldMenuFont;
         int nextHousekeeping;
         string toastOpens; // file to open when the current toast is clicked
-        bool manualArm, busy, gameSeen;
+        bool manualArm, gameSeen;
+        int busy;
         int lastIconState = -1, retryAt = Environment.TickCount;
 
         public TrayApp(Config cfg, bool firstRun, bool afterInstall)
@@ -220,8 +225,9 @@ namespace ZergVOD
             }
             miActivity.DropDown.Renderer = new MenuRenderer();
             miActivity.DropDown.Font = Theme.Body;
+            boldMenuFont = new Font(Theme.Body, FontStyle.Bold);
             menu.Items.AddRange(new ToolStripItem[] {
-                miStatus, new ToolStripMenuItem("Recordings", null, (s, e) => OpenRecordings(null)) { Font = new Font(Theme.Body, FontStyle.Bold) },
+                miStatus, new ToolStripMenuItem("Recordings", null, (s, e) => OpenRecordings(null)) { Font = boldMenuFont },
                 new ToolStripSeparator(), miClip, miSession, miMarker, miActivity, new ToolStripSeparator(), miArm,
                 new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings()),
                 new ToolStripSeparator(),
@@ -301,8 +307,9 @@ namespace ZergVOD
         void Toast(string msg, bool error)
         {
             toastOpens = null;
+            if (string.IsNullOrEmpty(msg)) return;
             tray.BalloonTipTitle = "ZergVOD";
-            tray.BalloonTipText = msg;
+            tray.BalloonTipText = msg.Length > 255 ? msg.Substring(0, 252) + "..." : msg;
             tray.BalloonTipIcon = error ? ToolTipIcon.Warning : ToolTipIcon.None;
             tray.ShowBalloonTip(3000);
         }
@@ -314,7 +321,8 @@ namespace ZergVOD
             var old = tray.Icon;
             tray.Icon = MakeIcon(state, SystemInformation.SmallIconSize.Width);
             if (old != null) old.Dispose();
-            tray.Text = state == 2 ? "ZergVOD - recording" : state == 1 ? "ZergVOD - keeping the last " + Clip(cfg.BufferSeconds) : cfg.AutoArm ? "ZergVOD - waiting for Albion" : "ZergVOD - press " + cfg.HotkeyToggleSession + " to record";
+            string tip = state == 2 ? "ZergVOD - recording" : state == 1 ? "ZergVOD - keeping the last " + Clip(cfg.BufferSeconds) : cfg.AutoArm ? "ZergVOD - waiting for Albion" : "ZergVOD - press " + cfg.HotkeyToggleSession + " to record";
+            tray.Text = tip.Length > 63 ? tip.Substring(0, 60) + "..." : tip;
         }
 
         /// The ZergVOD mark: crossed swords (ZvZ) with a camera lens where they cross. In the tray the mark takes the
@@ -356,26 +364,28 @@ namespace ZergVOD
                 }
                 float cx = o + s / 2, cy = o + s / 2;
                 // ZvZ: two crossed swords, with a camera lens where they cross. The lens centre carries the state.
-                var oldTf = g.Transform;
-                for (int k = 0; k < 2; k++)
+                using (var oldTf = g.Transform)
                 {
-                    g.TranslateTransform(cx, cy);
-                    g.RotateTransform(k == 0 ? 45 : -45);
-                    float len = s * 1.22f, bw = Math.Max(1.6f, s * 0.09f), tip = s * 0.14f;
-                    float top = -len / 2, bottom = len / 2, guardY = bottom - s * 0.24f;
-                    using (var br = new SolidBrush(ink))
+                    for (int k = 0; k < 2; k++)
                     {
-                        // blade with a point
-                        g.FillPolygon(br, new[] { new PointF(-bw / 2, top + tip), new PointF(0, top), new PointF(bw / 2, top + tip),
-                            new PointF(bw / 2, guardY), new PointF(-bw / 2, guardY) });
-                        // crossguard, grip, pommel
-                        float gw = s * 0.30f, gh = Math.Max(1.5f, s * 0.07f);
-                        g.FillRectangle(br, -gw / 2, guardY, gw, gh);
-                        g.FillRectangle(br, -bw * 0.4f, guardY + gh, bw * 0.8f, s * 0.11f);
-                        float pm = Math.Max(1.8f, s * 0.10f);
-                        g.FillEllipse(br, -pm / 2, guardY + gh + s * 0.10f, pm, pm);
+                        g.TranslateTransform(cx, cy);
+                        g.RotateTransform(k == 0 ? 45 : -45);
+                        float len = s * 1.22f, bw = Math.Max(1.6f, s * 0.09f), tip = s * 0.14f;
+                        float top = -len / 2, bottom = len / 2, guardY = bottom - s * 0.24f;
+                        using (var br = new SolidBrush(ink))
+                        {
+                            // blade with a point
+                            g.FillPolygon(br, new[] { new PointF(-bw / 2, top + tip), new PointF(0, top), new PointF(bw / 2, top + tip),
+                                new PointF(bw / 2, guardY), new PointF(-bw / 2, guardY) });
+                            // crossguard, grip, pommel
+                            float gw = s * 0.30f, gh = Math.Max(1.5f, s * 0.07f);
+                            g.FillRectangle(br, -gw / 2, guardY, gw, gh);
+                            g.FillRectangle(br, -bw * 0.4f, guardY + gh, bw * 0.8f, s * 0.11f);
+                            float pm = Math.Max(1.8f, s * 0.10f);
+                            g.FillEllipse(br, -pm / 2, guardY + gh + s * 0.10f, pm, pm);
+                        }
+                        g.Transform = oldTf;
                     }
-                    g.Transform = oldTf;
                 }
                 // the lens: a ring cut out of the swords, then the state in the middle
                 float lr = s * 0.23f;
@@ -461,6 +471,13 @@ namespace ZergVOD
             miClip.Enabled = miMarker.Enabled = rec.Armed;
             miArm.Text = rec.Armed ? "Stop buffer" : "Start buffer now";
             miArm.Visible = cfg.AutoArm && !(rec.Armed && gameSeen); // hotkey mode: "Record session" is the only switch
+            miActivity.Visible = cfg.FeatActivities;
+            if (cfg.FeatActivities)
+                foreach (ToolStripItem it in miActivity.DropDownItems)
+                {
+                    var mi = it as ToolStripMenuItem;
+                    if (mi != null) mi.Checked = string.Equals(mi.Tag as string, cfg.Activity, StringComparison.OrdinalIgnoreCase);
+                }
         }
 
         void Background(Action a)
@@ -499,20 +516,25 @@ namespace ZergVOD
 
         void Tick()
         {
-            if (busy) return;
+            if (Volatile.Read(ref busy) != 0) return;
             bool running = GameRunning();
-            if (!rec.Tick() && (running || manualArm))
+            if (!rec.Tick())
             {
-                retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
+                if (running || manualArm) retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
+                if (!cfg.AutoArm && manualArm && !rec.RestartWanted)
+                {
+                    manualArm = false; gameSeen = false;
+                    Toast("Recording stopped unexpectedly: " + (string.IsNullOrEmpty(rec.LastError) ? "encoder exited" : rec.LastError), true);
+                }
             }
             if (!cfg.AutoArm && manualArm && rec.Armed)
             {
                 // hotkey recording: when Albion closes, finish and save instead of recording an empty screen
                 if (running) gameSeen = true;
-                else if (gameSeen)
+                else if (gameSeen && Interlocked.CompareExchange(ref busy, 1, 0) == 0)
                 {
-                    gameSeen = false; manualArm = false; busy = true;
-                    Background(() => { try { if (rec.InSession) rec.StopSession(); rec.Disarm(); } finally { busy = false; } });
+                    gameSeen = false; manualArm = false;
+                    Background(() => { try { if (rec.InSession) rec.StopSession(); rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
                     Toast("Albion closed: recording stopped and saved.", false);
                 }
             }
@@ -522,7 +544,7 @@ namespace ZergVOD
                 else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); guard.Reset(); guardWarned = false; }
             }
             kb.Tick();
-            if (rec.RestartWanted && !busy && !guard.Allow(Environment.TickCount))
+            if (rec.RestartWanted && Volatile.Read(ref busy) == 0 && !guard.Allow(Environment.TickCount))
             {
                 // backing off: try again on a later tick. Once over the limit: stop restarting, say so once
                 if (guard.Tripped)
@@ -536,9 +558,9 @@ namespace ZergVOD
                     }
                 }
             }
-            else if (rec.RestartWanted && !busy)
+            else if (rec.RestartWanted && Interlocked.CompareExchange(ref busy, 1, 0) == 0)
             {
-                busy = true; // window resized, windowed again, or fullscreen detected: restart capture
+                // window resized, windowed again, or fullscreen detected: restart capture
                 Background(() =>
                 {
                     try
@@ -547,7 +569,7 @@ namespace ZergVOD
                         rec.Disarm();
                         if (rec.Arm() && resume) rec.StartSession();
                     }
-                    finally { busy = false; }
+                    finally { Interlocked.Exchange(ref busy, 0); }
                 });
             }
             if (Environment.TickCount - nextHousekeeping >= 0)
@@ -559,14 +581,14 @@ namespace ZergVOD
             }
             SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
             // waiting for Albion: tick every 5 s and keep memory trimmed; recording: every 2 s
-            int want = rec.Armed || busy ? 2000 : 5000;
+            int want = rec.Armed || Volatile.Read(ref busy) != 0 ? 2000 : 5000;
             if (!trimmedAtStart && !rec.Armed && Environment.TickCount - startedAt > 15000 && Application.OpenForms.Count == 0) { trimmedAtStart = true; TrimMemory(); }
             if (timer.Interval != want) { timer.Interval = want; if (want == 5000) TrimMemory(); }
         }
 
         void Arm()
         {
-            busy = true;
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
             Background(() =>
             {
                 try
@@ -574,18 +596,19 @@ namespace ZergVOD
                     if (!rec.Arm()) { retryAt = Environment.TickCount + 30000; ui.Post(_ => Toast(rec.LastError, true), null); }
                     else { Log.Info("armed"); if (Activities.StartsSession(cfg) && !rec.InSession) rec.StartSession(); }
                 }
-                finally { busy = false; }
+                finally { Interlocked.Exchange(ref busy, 0); }
             });
         }
 
         void Disarm()
         {
-            busy = true;
-            Background(() => { try { rec.Disarm(); } finally { busy = false; } });
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
+            Background(() => { try { rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
         }
 
         void ToggleArm()
         {
+            if (Volatile.Read(ref busy) != 0) return;
             if (rec.Armed) { manualArm = false; Disarm(); }
             else { manualArm = true; Arm(); }
         }
@@ -609,18 +632,17 @@ namespace ZergVOD
 
         void ToggleSession()
         {
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
             if (rec.InSession)
             {
                 bool stopAll = !cfg.AutoArm && manualArm; // hotkey mode: the same key stops everything
-                if (stopAll) { manualArm = false; gameSeen = false; busy = true; }
-                Background(() => { try { rec.StopSession(); if (stopAll) rec.Disarm(); } finally { if (stopAll) busy = false; } });
+                if (stopAll) { manualArm = false; gameSeen = false; }
+                Background(() => { try { rec.StopSession(); if (stopAll) rec.Disarm(); } finally { Interlocked.Exchange(ref busy, 0); } });
                 if (cfg.ClipSound) Sfx.Play("stop");
                 Toast(stopAll ? "Recording stopped - saving..." : "Session stopped - saving...", false);
             }
             else
             {
-                if (busy) return;
-                busy = true;
                 Background(() =>
                 {
                     try
@@ -636,7 +658,7 @@ namespace ZergVOD
                             Toast(cfg.AutoArm ? "Session recording started" : "Recording. " + cfg.HotkeySaveClip + " saves a clip, " + cfg.HotkeyToggleSession + " stops.", false);
                         }, null);
                     }
-                    finally { busy = false; }
+                    finally { Interlocked.Exchange(ref busy, 0); }
                 });
             }
         }
@@ -719,21 +741,20 @@ namespace ZergVOD
                 }
                 RegisterKeys();
                 Ff.Locate(cfg);
-                if (!cfg.AutoArm && rec.Armed && !rec.InSession && !manualArm) Disarm();
                 if (restart) rec.ResetEncoder();
-                if (restart && rec.Armed && !rec.InSession)
+                if (!cfg.AutoArm && rec.Armed && !rec.InSession && !manualArm) Disarm();
+                else if (restart && rec.Armed && !rec.InSession && Interlocked.CompareExchange(ref busy, 1, 0) == 0)
                 {
-                    busy = true;
                     Background(() =>
-                {
-                    try
                     {
-                        bool resume = rec.ResumeSession; rec.ResumeSession = false;
-                        rec.Disarm();
-                        if (rec.Arm() && resume) rec.StartSession();
-                    }
-                    finally { busy = false; }
-                });
+                        try
+                        {
+                            bool resume = rec.ResumeSession; rec.ResumeSession = false;
+                            rec.Disarm();
+                            if (rec.Arm() && resume) rec.StartSession();
+                        }
+                        finally { Interlocked.Exchange(ref busy, 0); }
+                    });
                 }
                 lastIconState = -1;
                 SetIcon(!rec.Armed ? 0 : rec.InSession ? 2 : 1);
@@ -751,6 +772,11 @@ namespace ZergVOD
             rec.Disarm();
             keys.Dispose();
             for (int i = 0; i < 1200 && rec.PendingBuilds > 0; i++) Thread.Sleep(250); // let a session finish saving
+            try { if (tray.Icon != null) tray.Icon.Dispose(); } catch { }
+            try { if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose(); } catch { }
+            try { tray.Dispose(); } catch { }
+            try { timer.Dispose(); } catch { }
+            try { if (boldMenuFont != null) boldMenuFont.Dispose(); } catch { }
             ExitThread();
         }
     }
@@ -835,7 +861,8 @@ namespace ZergVOD
                 string instDir = Path.GetDirectoryName(InstallPath);
                 if (IsInstalled(Application.ExecutablePath))
                 {
-                    string cmd = "/c timeout /t 2 /nobreak >nul & del /f /q \"" + InstallPath + "\" & rmdir \"" + instDir + "\"";
+                    // ping works reliably without a console stdin (timeout.exe fails in winexe processes)
+                    string cmd = "/c ping -n 3 127.0.0.1 >nul & del /f /q \"" + InstallPath + "\" & rmdir \"" + instDir + "\"";
                     Process.Start(new ProcessStartInfo("cmd.exe", cmd) { UseShellExecute = false, CreateNoWindow = true });
                 }
                 else if (File.Exists(InstallPath))
@@ -913,7 +940,7 @@ namespace ZergVOD
         {
             int ai = Array.IndexOf(args, "--after-install"), pid;
             if (ai >= 0 && ai + 1 < args.Length && int.TryParse(args[ai + 1], out pid))
-                try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(10000); } catch { }
+                try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(30000); } catch { }
         }
     }
 

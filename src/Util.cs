@@ -177,12 +177,14 @@ namespace ZergVOD
         public static Config Load(string path)
         {
             Config c;
-            if (File.Exists(path))
+            bool dirty = !File.Exists(path);
+            if (!dirty)
             {
-                try { c = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(path)); }
-                catch (Exception e) { Log.Info("config parse error, using defaults: " + e.Message); c = new Config(); }
+                try { c = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(path)); if (c == null) { c = new Config(); dirty = true; } }
+                catch (Exception e) { Log.Info("config parse error, using defaults: " + e.Message); c = new Config(); dirty = true; }
             }
             else { c = new Config(); c.ConfigVersion = CurrentVersion; }
+            if (c.ConfigVersion < CurrentVersion) dirty = true;
             if (c.ConfigVersion < 2)
             {
                 // settings from before features were optional: keep what this person already used
@@ -226,14 +228,26 @@ namespace ZergVOD
                 c.MicGainDb = 0; c.SystemGainDb = 0;
                 c.ConfigVersion = CurrentVersion;
             }
-            c.Save(path); // writes new keys back so friends can see every option
+            if (dirty) c.Save(path); // writes new/migrated keys back without clobbering on read-only second launch
             return c;
         }
 
         public void Save(string path)
         {
-            try { File.WriteAllText(path, Json.Pretty(new JavaScriptSerializer().Serialize(this))); }
-            catch (Exception e) { Log.Info("config save failed: " + e.Message); }
+            string tmp = path + ".tmp." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + System.Threading.Thread.CurrentThread.ManagedThreadId;
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(tmp, Json.Pretty(new JavaScriptSerializer().Serialize(this)));
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null); }
+                    catch { File.Copy(tmp, path, true); try { File.Delete(tmp); } catch { } }
+                }
+                else File.Move(tmp, path);
+            }
+            catch (Exception e) { Log.Info("config save failed: " + e.Message); try { File.Delete(tmp); } catch { } }
         }
     }
 
@@ -324,7 +338,7 @@ namespace ZergVOD
             lock (snapshotLock)
             {
                 int now = Environment.TickCount;
-                if (recentSnapshot == null || unchecked((uint)(now - snapshotAt)) >= 250)
+                if (recentSnapshot == null || unchecked((uint)(now - snapshotAt)) >= 1000)
                 {
                     recentSnapshot = Snapshot();
                     snapshotAt = now;
@@ -342,7 +356,7 @@ namespace ZergVOD
                 var parts = new List<string>();
                 foreach (var p in patterns.Split(';'))
                     if (p.Trim().Length > 0) parts.Add("^" + Regex.Escape(p.Trim()).Replace("\\*", ".*").Replace("\\?", ".") + "$");
-                rx = new Regex(string.Join("|", parts.ToArray()), RegexOptions.IgnoreCase | RegexOptions.Compiled);
+                rx = new Regex(parts.Count == 0 ? "(?!)" : string.Join("|", parts.ToArray()), RegexOptions.IgnoreCase | RegexOptions.Compiled);
                 rxCache[patterns] = rx;
                 return rx;
             }
@@ -418,24 +432,35 @@ namespace ZergVOD
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string name);
         [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, int len);
         [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+        static readonly object jobLock = new object();
         static IntPtr job;
 
         public static void Assign(System.Diagnostics.Process p)
         {
             try
             {
-                if (job == IntPtr.Zero)
+                IntPtr h;
+                lock (jobLock)
                 {
-                    job = CreateJobObject(IntPtr.Zero, null);
-                    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: LimitFlags lives at offset 16 on x64 (8 on x86)
-                    int size = IntPtr.Size == 8 ? 144 : 112;
-                    IntPtr info = Marshal.AllocHGlobal(size);
-                    for (int i = 0; i < size; i++) Marshal.WriteByte(info, i, 0);
-                    Marshal.WriteInt32(info, 16, 0x2000); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                    SetInformationJobObject(job, 9, info, size);
-                    Marshal.FreeHGlobal(info);
+                    if (job == IntPtr.Zero)
+                    {
+                        IntPtr created = CreateJobObject(IntPtr.Zero, null);
+                        if (created == IntPtr.Zero) return;
+                        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: LimitFlags lives at offset 16 on x64 (8 on x86)
+                        int size = IntPtr.Size == 8 ? 144 : 112;
+                        IntPtr info = Marshal.AllocHGlobal(size);
+                        try
+                        {
+                            for (int i = 0; i < size; i++) Marshal.WriteByte(info, i, 0);
+                            Marshal.WriteInt32(info, 16, 0x2000); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                            SetInformationJobObject(created, 9, info, size);
+                        }
+                        finally { Marshal.FreeHGlobal(info); }
+                        job = created;
+                    }
+                    h = job;
                 }
-                AssignProcessToJobObject(job, p.Handle);
+                AssignProcessToJobObject(h, p.Handle);
             }
             catch (Exception e) { Log.Info("job object: " + e.Message); }
         }

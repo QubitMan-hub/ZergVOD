@@ -243,6 +243,20 @@ namespace ZergVOD
             Check("CleanNote strips newlines and trims", Library.CleanNote("  Hello\r\nZvZ  ", 80) == "Hello  ZvZ" || Library.CleanNote("  Hello\nZvZ  ", 80) == "Hello ZvZ");
             string kdl = Installer.KnownDownloadsPath();
             Check("KnownDownloadsPath resolves", !string.IsNullOrEmpty(kdl) && Installer.ShouldSuggestInstall(Path.Combine(kdl, "ZergVOD.exe")));
+
+            // v2.1.2: empty/semicolon process pattern never matches arbitrary exes; current config isn't rewritten on read-only load
+            Check("ProcessScan empty semicolon pattern matches nothing", !ProcessScan.Matches("Albion-Online.exe", " ; ; "));
+            string cfgTmp = Path.Combine(Path.GetTempPath(), "zv_ro_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var c0 = new Config { ConfigVersion = Config.CurrentVersion, PlayerName = "AuditTest" };
+                c0.Save(cfgTmp);
+                DateTime stamp0 = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(cfgTmp, stamp0);
+                var c1 = Config.Load(cfgTmp);
+                Check("Config.Load skips write when already current", c1.PlayerName == "AuditTest" && File.GetLastWriteTimeUtc(cfgTmp) == stamp0);
+            }
+            finally { try { File.Delete(cfgTmp); } catch { } }
         }
     }
 }

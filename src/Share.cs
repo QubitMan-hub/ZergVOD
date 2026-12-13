@@ -54,6 +54,11 @@ namespace ZergVOD
 
         public static ShareJob Start(Config cfg, string video, string json, string outDir, Action<string> copied)
         {
+            return Start(cfg, video, json, outDir, copied, null);
+        }
+
+        public static ShareJob Start(Config cfg, string video, string json, string outDir, Action<string> copied, Action onFail)
+        {
             var req = Json.Parse(json);
             if (!(req is Dictionary<string, object>)) throw new ArgumentException("invalid share request");
             lock (gate)
@@ -70,28 +75,49 @@ namespace ZergVOD
                     if (Directory.Exists(work)) Directory.Delete(work, true);
                     Directory.CreateDirectory(work);
                     Run(cfg, job, video, req, work, outDir);
+                    if (copied != null) copied(job.Output);
                     job.State = "done";
-                    copied(job.Output);
                     Log.Info("shared " + job.Output + " (" + job.Bytes / 1024 + " KB)");
                 }
-                catch (Exception e) { job.Error = e.Message; job.State = "error"; Log.Info("share failed: " + e); }
+                catch (Exception e)
+                {
+                    job.Error = e.Message; job.State = "error"; Log.Info("share failed: " + e);
+                    if (onFail != null) try { onFail(); } catch { }
+                }
                 finally { try { Directory.Delete(work, true); } catch { } }
             });
             return job;
         }
 
+        static int AudioStreamCount(string video)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(Ff.Ffprobe)) return 1;
+                string o;
+                if (Ff.Run(Ff.Ffprobe, "-v error -select_streams a -show_entries stream=index -of csv=p=0 \"" + video + "\"", out o, 10000) != 0) return 1;
+                return (o ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+            }
+            catch { return 1; }
+        }
+
         static void Run(Config cfg, ShareJob job, string video, object req, string work, string outDir)
         {
-            double s = Json.Num(req, "start"), e = Json.Num(req, "end");
+            if (Ff.Ffmpeg == null && !Ff.Locate(cfg)) throw new Exception("FFmpeg not found.");
+            double s = Math.Max(0, Json.Num(req, "start")), e = Json.Num(req, "end");
             int limit = Json.Get(req, "limitMB") != null ? (int)Json.Num(req, "limitMB") : 10;
             if (limit < 0) limit = 0;
             bool original = limit == 0;
             bool freeze = Json.Get(req, "freeze") is bool && (bool)Json.Get(req, "freeze");
-            var tracks = ((Json.Get(req, "tracks") as System.Collections.IEnumerable) ?? new object[0]).Cast<object>().Select(t => Convert.ToInt32(t, Inv)).ToList();
-            if (tracks.Count == 0) tracks.Add(0);
+            int audioCount = AudioStreamCount(video);
+            var tracks = ((Json.Get(req, "tracks") as System.Collections.IEnumerable) ?? new object[0]).Cast<object>()
+                .Select(t => Convert.ToInt32(t, Inv)).Where(t => t >= 0 && t < audioCount).Distinct().OrderBy(t => t).ToList();
+            if (tracks.Count == 0 && audioCount > 0) tracks.Add(0);
+            bool hasAudio = tracks.Count > 0;
             if (e - s < 1) throw new Exception("Pick at least one second.");
 
-            // callouts inside the range, written out as transparent PNGs
+            double dur = e - s;
+            // callouts inside the range, written out as transparent PNGs (clamped away from segment edges)
             var shots = new List<KeyValuePair<double, string>>();
             var ov = Json.Get(req, "overlays") as System.Collections.IEnumerable;
             if (freeze && ov != null)
@@ -101,13 +127,15 @@ namespace ZergVOD
                     string data = Json.Str(o, "png");
                     int comma = data.IndexOf(',');
                     if (t < s || t >= e || comma < 0) continue;
+                    double rel = Math.Max(0.05, Math.Min(dur - 0.1, t - s));
+                    if (shots.Any(x => Math.Abs(x.Key - rel) < 0.08)) continue;
                     string p = Path.Combine(work, "ov" + shots.Count + ".png");
                     File.WriteAllBytes(p, Convert.FromBase64String(data.Substring(comma + 1)));
-                    shots.Add(new KeyValuePair<double, string>(t - s, p));
+                    shots.Add(new KeyValuePair<double, string>(rel, p));
                 }
             shots = shots.OrderBy(x => x.Key).ToList();
 
-            double dur = e - s, outDur = dur + shots.Count * Freeze;
+            double outDur = dur + shots.Count * Freeze;
             int srcH = (int)Json.Num(req, "height");
             var plan = Plan(outDur, limit, srcH);
             if (plan == null) throw new Exception("Too long for " + limit + " MB. Shorten it or pick a bigger size.");
@@ -127,7 +155,12 @@ namespace ZergVOD
             if (shots.Count == 0 && (original || FitsForStreamCopy(video, dur, max)))
             {
                 string copyArgs;
-                if (tracks.Count == 1)
+                if (!hasAudio)
+                {
+                    copyArgs = "-hide_banner -loglevel error -y -nostats -progress pipe:1 -ss " + F(s) + " -t " + F(dur)
+                        + " -i \"" + video + "\" -map 0:v:0 -an -c:v copy -avoid_negative_ts make_zero -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
+                }
+                else if (tracks.Count == 1)
                 {
                     copyArgs = "-hide_banner -loglevel error -y -nostats -progress pipe:1 -ss " + F(s) + " -t " + F(dur)
                         + " -i \"" + video + "\" -map 0:v:0 -map 0:a:" + tracks[0]
@@ -154,9 +187,10 @@ namespace ZergVOD
             }
 
             // ---- Filter graphs ----
-            string audioGraph = tracks.Count == 1
-                ? "[0:a:" + tracks[0] + "]anull[am]"
-                : string.Concat(tracks.Select(t => "[0:a:" + t + "]")) + "amix=inputs=" + tracks.Count + ":normalize=0:duration=longest[am]";
+            string audioGraph = !hasAudio ? ""
+                : tracks.Count == 1
+                    ? ";[0:a:" + tracks[0] + "]anull[am]"
+                    : ";" + string.Concat(tracks.Select(t => "[0:a:" + t + "]")) + "amix=inputs=" + tracks.Count + ":normalize=0:duration=longest[am]";
 
             string simpleFc = null, qsvFc = null;
             StringBuilder drawFc = null;
@@ -165,38 +199,51 @@ namespace ZergVOD
             {
                 // Clean, direct filtergraph: zero split/trim/concat overhead and fast bicubic or GPU vpp_qsv scaling.
                 string sc = needScale ? ",scale=-2:" + h + ":flags=bicubic" : "";
-                simpleFc = "[0:v]fps=" + fps + sc + ",format={FMT}[vout];" + audioGraph;
+                simpleFc = "[0:v]fps=" + fps + sc + ",format={FMT}[vout]" + audioGraph;
                 string qsvVpp = needScale ? "vpp_qsv=w=-2:h=" + h + ":framerate=" + fps : "vpp_qsv=framerate=" + fps;
-                qsvFc = "[0:v]" + qsvVpp + "[vout];" + audioGraph;
+                qsvFc = "[0:v]" + qsvVpp + "[vout]" + audioGraph;
             }
             else
             {
                 drawFc = new StringBuilder();
                 int parts = shots.Count * 2 + 1;
-                drawFc.Append("[0:v]fps=" + fps + ",format=yuv420p,split=" + parts + string.Concat(Enumerable.Range(0, parts).Select(i => "[s" + i + "]")) + ";");
-                drawFc.Append(audioGraph + ";[am]aresample=48000,asplit=" + (shots.Count + 1) + string.Concat(Enumerable.Range(0, shots.Count + 1).Select(i => "[a" + i + "]")) + ";");
+                // Scale BEFORE split so concat buffers frames at output resolution instead of multi-GB full source frames.
+                string scIn = needScale ? ",scale=-2:" + h + ":flags=bicubic" : "";
+                string scOv = needScale ? "scale=-2:" + h + ":flags=bicubic," : "";
+                drawFc.Append("[0:v]fps=" + fps + scIn + ",format=yuv420p,split=" + parts + string.Concat(Enumerable.Range(0, parts).Select(i => "[s" + i + "]")) + ";");
+                if (hasAudio)
+                    drawFc.Append(audioGraph.TrimStart(';') + ";[am]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=" + (shots.Count + 1) + string.Concat(Enumerable.Range(0, shots.Count + 1).Select(i => "[a" + i + "]")) + ";");
                 var concat = new StringBuilder();
                 double prev = 0; int si = 0;
                 for (int i = 0; i <= shots.Count; i++)
                 {
                     double end = i < shots.Count ? shots[i].Key : dur;
                     drawFc.Append("[s" + si++ + "]trim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 1.0 / fps, end)) + ",setpts=PTS-STARTPTS[v" + i + "];");
-                    drawFc.Append("[a" + i + "]atrim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 0.02, end)) + ",asetpts=PTS-STARTPTS[x" + i + "];");
-                    concat.Append("[v" + i + "][x" + i + "]");
+                    if (hasAudio)
+                    {
+                        drawFc.Append("[a" + i + "]atrim=start=" + F(prev) + ":end=" + F(Math.Max(prev + 0.02, end)) + ",asetpts=PTS-STARTPTS[x" + i + "];");
+                        concat.Append("[v" + i + "][x" + i + "]");
+                    }
+                    else concat.Append("[v" + i + "]");
                     if (i < shots.Count)
                     {
                         int frames = (int)(Freeze * fps);
-                        drawFc.Append("[s" + si++ + "]trim=start=" + F(end) + ":duration=" + F(1.0 / fps) + ",setpts=PTS-STARTPTS,loop=loop=" + (frames - 1) + ":size=1:start=0,setpts=N/" + fps + "/TB[fz" + i + "];");
-                        drawFc.Append("[" + (i + 1) + ":v]format=rgba[ovs" + i + "];");
+                        // trim=start=end,trim=end_frame=1 guarantees exactly 1 frame even at 30 fps (where 0.033 < 1/30).
+                        drawFc.Append("[s" + si++ + "]trim=start=" + F(end) + ",trim=end_frame=1,setpts=PTS-STARTPTS,loop=loop=" + (frames - 1) + ":size=1:start=0,setpts=N/" + fps + "/TB[fz" + i + "];");
+                        drawFc.Append("[" + (i + 1) + ":v]" + scOv + "format=rgba[ovs" + i + "];");
                         drawFc.Append("[fz" + i + "][ovs" + i + "]overlay=0:0:format=auto,format=yuv420p[f" + i + "];");
-                        drawFc.Append("aevalsrc=exprs=0|0:channel_layout=stereo:sample_rate=48000:duration=" + F(Freeze) + "[z" + i + "];");
-                        concat.Append("[f" + i + "][z" + i + "]");
+                        if (hasAudio)
+                        {
+                            drawFc.Append("aevalsrc=exprs=0|0:channel_layout=stereo:sample_rate=48000:duration=" + F(Freeze) + ",aformat=sample_fmts=fltp:channel_layouts=stereo[z" + i + "];");
+                            concat.Append("[f" + i + "][z" + i + "]");
+                        }
+                        else concat.Append("[f" + i + "]");
                         prev = end;
                     }
                 }
                 int n = shots.Count * 2 + 1;
-                string sc = needScale ? "scale=-2:" + h + ":flags=bicubic," : "";
-                drawFc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]" + sc + "format={FMT}[vout]");
+                if (hasAudio) drawFc.Append(concat + "concat=n=" + n + ":v=1:a=1[cv][ca];[cv]format={FMT}[vout]");
+                else drawFc.Append(concat + "concat=n=" + n + ":v=1:a=0[cv];[cv]format={FMT}[vout]");
             }
 
             string baseInputs = "-ss " + F(s) + " -t " + F(dur) + " -i \"" + video + "\"" + string.Concat(shots.Select(x => " -i \"" + x.Value + "\""));
@@ -204,10 +251,11 @@ namespace ZergVOD
             string family = "x264";
             try { var p = Ff.PickEncoder(cfg, false); if (p != null) family = Ff.EncoderFamily(p); } catch { }
             bool tryQsvFullGpu = family == "qsv" && shots.Count == 0;
-            string audioMap = shots.Count == 0 ? "[am]" : "[ca]";
+            string audioOut = !hasAudio ? "-an" : "-map " + (shots.Count == 0 ? "[am]" : "[ca]") + " -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2";
 
             for (int attempt = 0; attempt < 4; attempt++)
             {
+                job.Progress = 0;
                 string enc, fmt, hwIn = "", fc;
                 Encoder(family, videoK, fps, out enc, out fmt);
                 if (tryQsvFullGpu)
@@ -221,15 +269,16 @@ namespace ZergVOD
                     fc = (shots.Count == 0 ? simpleFc : drawFc.ToString()).Replace("{FMT}", fmt);
                 }
                 string args = "-hide_banner -loglevel error -y -nostats -progress pipe:1 " + hwIn + baseInputs
-                    + " -filter_complex \"" + fc + "\" -map [vout] -map " + audioMap + " " + enc
-                    + " -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2 -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
+                    + " -filter_complex \"" + fc + "\" -map [vout] " + enc
+                    + " " + audioOut + " -map_metadata -1 -map_chapters -1 -movflags +faststart \"" + tmp + "\"";
                 string err;
                 int rc = Encode(args, outDur, job, out err);
                 if (rc != 0)
                 {
                     if (tryQsvFullGpu) { Log.Info("share: full-gpu qsv decode/vpp failed, retrying standard qsv: " + err.Trim()); tryQsvFullGpu = false; continue; }
                     if (family != "x264") { Log.Info("share: " + family + " failed, using x264: " + err.Trim()); family = "x264"; continue; }
-                    throw new Exception("FFmpeg failed: " + err.Split('\n').FirstOrDefault(l => l.Trim().Length > 0));
+                    string errLine = (err ?? "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0);
+                    throw new Exception("FFmpeg failed: " + (errLine ?? "exit " + rc));
                 }
                 long size = new FileInfo(tmp).Length;
                 if (original || size <= max * 0.98) break;
@@ -286,23 +335,29 @@ namespace ZergVOD
         {
             var psi = new ProcessStartInfo(Ff.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             var sb = new StringBuilder();
+            bool timedOut = false;
             using (var p = Process.Start(psi))
             {
                 Job.Assign(p);
+                try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                 p.ErrorDataReceived += (o, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.BeginErrorReadLine();
-                string line;
-                while ((line = p.StandardOutput.ReadLine()) != null)
+                // Safety watchdog: never allow a hung GPU encoder to zombie the Share lock forever
+                using (var watchdog = new System.Threading.Timer(_ => { timedOut = true; try { if (!p.HasExited) p.Kill(); } catch { } }, null, 300000, Timeout.Infinite))
                 {
-                    if (line.StartsWith("out_time_us="))
+                    string line;
+                    while ((line = p.StandardOutput.ReadLine()) != null)
                     {
-                        long us;
-                        if (long.TryParse(line.Substring(12), out us)) job.Progress = Math.Min(0.99, us / 1e6 / Math.Max(1, total));
+                        if (line.StartsWith("out_time_us="))
+                        {
+                            long us;
+                            if (long.TryParse(line.Substring(12), out us)) job.Progress = Math.Min(0.99, us / 1e6 / Math.Max(1, total));
+                        }
                     }
+                    p.WaitForExit();
                 }
-                p.WaitForExit();
-                lock (sb) err = sb.ToString();
-                return p.ExitCode;
+                lock (sb) err = timedOut ? "encoding timed out" : sb.ToString();
+                return timedOut ? -1 : p.ExitCode;
             }
         }
 

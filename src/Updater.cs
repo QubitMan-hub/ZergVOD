@@ -48,6 +48,7 @@ namespace ZergVOD
             }
         }
 
+        static readonly object gate = new object();
         public static string Latest;   // newer version on GitHub, or null
         public static string Notes;    // short release notes shown in the Recordings update card
         public static string Status = ""; // "", "downloading", "error: ..."
@@ -93,8 +94,8 @@ namespace ZergVOD
                         else if (name == "ZergVOD.exe.sig") sig = url;
                     }
                 if (exe == null || sha == null || sig == null) { Log.Info("update " + tag + " is missing ZergVOD.exe, its checksum or its signature: not offered"); return; }
-                exeUrl = exe; shaUrl = sha; sigUrl = sig; Latest = tag;
-                Notes = SummarizeNotes(Json.Get(d, "body") as string);
+                string notes = SummarizeNotes(Json.Get(d, "body") as string);
+                lock (gate) { exeUrl = exe; shaUrl = sha; sigUrl = sig; Notes = notes; Latest = tag; }
                 Log.Info("update available: " + tag);
             }
             catch (Exception e) { Log.Info("update check: " + e.Message); }
@@ -122,7 +123,9 @@ namespace ZergVOD
         /// Downloads and installs in the background; quit is called on success so the new copy can take over.
         public static void Install(Config cfg, Action quit)
         {
-            if (Latest == null || Interlocked.Exchange(ref installing, 1) == 1) return;
+            string snapVer, snapExe, snapSha, snapSig;
+            lock (gate) { snapVer = Latest; snapExe = exeUrl; snapSha = shaUrl; snapSig = sigUrl; }
+            if (snapVer == null || snapExe == null || snapSha == null || snapSig == null || Interlocked.Exchange(ref installing, 1) == 1) return;
             Status = "downloading";
             new Thread(() =>
             {
@@ -133,10 +136,10 @@ namespace ZergVOD
                     Directory.CreateDirectory(dir);
                     string file = Path.Combine(dir, "ZergVOD.exe");
                     string want;
-                    using (var resp = Http.Request(cfg, shaUrl).GetResponse())
+                    using (var resp = Http.Request(cfg, snapSha).GetResponse())
                     using (var sr = new StreamReader(resp.GetResponseStream()))
                         want = sr.ReadToEnd().Trim().Split(' ', '\t')[0].ToLowerInvariant();
-                    using (var resp = Http.Request(cfg, exeUrl).GetResponse())
+                    using (var resp = Http.Request(cfg, snapExe).GetResponse())
                     using (var rs = resp.GetResponseStream())
                     using (var fs = File.Create(file))
                         rs.CopyTo(fs);
@@ -145,7 +148,7 @@ namespace ZergVOD
                         got = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
                     if (got != want) throw new Exception("the download didn't match its checksum");
                     string signature;
-                    using (var resp = Http.Request(cfg, sigUrl).GetResponse())
+                    using (var resp = Http.Request(cfg, snapSig).GetResponse())
                     using (var sr = new StreamReader(resp.GetResponseStream()))
                         signature = sr.ReadToEnd();
                     if (!Signature.Verify(File.ReadAllBytes(file), signature, Signature.PinnedKey))
@@ -153,7 +156,7 @@ namespace ZergVOD
                         try { File.Delete(file); } catch { }
                         throw new Exception("its signature isn't from ZergVOD's release key, so it was not installed");
                     }
-                    if (AssemblyName.GetAssemblyName(file).Version < Version.Parse(Latest)) throw new Exception("the download is an older version");
+                    if (AssemblyName.GetAssemblyName(file).Version < Version.Parse(snapVer)) throw new Exception("the download is an older version");
 
                     // a running exe can be renamed but not overwritten: move it aside, put the new one in its place
                     try { File.Delete(old); } catch { }
@@ -161,7 +164,7 @@ namespace ZergVOD
                     try { File.Copy(file, exe, true); }
                     catch { File.Move(old, exe); throw; }
                     try { File.Delete(file); } catch { }
-                    Log.Info("updated to " + Latest + ", restarting");
+                    Log.Info("updated to " + snapVer + ", restarting");
                     Process.Start(exe, "--after-update " + Process.GetCurrentProcess().Id);
                     quit();
                 }
