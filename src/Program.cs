@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.1.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.6.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.7.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.1.6";
+        public const string Version = "2.1.7";
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
@@ -598,7 +598,7 @@ namespace ZergVOD
             hud.SetRecording(rec.InSession);
             // waiting for Albion: tick every 5 s and keep memory trimmed; recording: every 2 s
             int want = rec.Armed || Volatile.Read(ref busy) != 0 ? 2000 : 5000;
-            if (!trimmedAtStart && !rec.Armed && Environment.TickCount - startedAt > 15000 && Application.OpenForms.Count == 0) { trimmedAtStart = true; TrimMemory(); }
+            if (!trimmedAtStart && !rec.Armed && Environment.TickCount - startedAt > 5000 && Application.OpenForms.Count == 0) { trimmedAtStart = true; TrimMemory(); }
             if (timer.Interval != want) { timer.Interval = want; if (want == 5000) TrimMemory(); }
         }
 
@@ -688,6 +688,15 @@ namespace ZergVOD
             }
             else
             {
+                // When running silently in tray 24/7, ignore accidental Alt+F9 if Albion Online isn't open yet (zero ffmpeg spawn).
+                if (!rec.Armed && string.IsNullOrEmpty(cfg.CaptureWindowExe)
+                    && Environment.GetEnvironmentVariable("ZERGVOD_SCREEN") != "1"
+                    && ProcessScan.FindRoot(cfg.GameExe) == 0)
+                {
+                    Interlocked.Exchange(ref busy, 0);
+                    hud.Flash("Open Albion to record", StatusHud.Amber, 2000);
+                    return;
+                }
                 // Instant feedback on keypress (<5 ms sound, tray icon, and HUD pill)
                 if (cfg.ClipSound) Sfx.Play("start");
                 hud.Flash("Starting...", StatusHud.Red, 4000);

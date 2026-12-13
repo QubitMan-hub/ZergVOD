@@ -98,6 +98,9 @@ namespace ZergVOD
                 Section(t, "Storage");
                 Hint(t, "Oldest recordings go to the Recycle Bin when ZergVOD passes this. Kept ones stay.");
                 limit = Combo(t, "Use up to", limits.Select(x => x + " GB" + (x == suggested ? " (suggested)" : "")).ToArray(), Array.IndexOf(limits, cfg.StorageLimitGB > 0 ? cfg.StorageLimitGB : suggested), 0);
+                Section(t, "Background recording");
+                startup = ToggleRow(t, "Run silently in tray with Windows", true);
+                Hint(t, "Idles at 0.01% CPU (~8 MB RAM) with no window open — just open Albion and press " + cfg.HotkeyToggleSession + " to record anytime.");
                 if (!Installer.IsInstalled(Application.ExecutablePath))
                 {
                     Section(t, "Install");
@@ -221,7 +224,7 @@ namespace ZergVOD
             codec = Combo(t, "Format", new[] { "Automatic", "Compatible (H.264)", "Efficient (HEVC)", "Smallest (AV1, newer GPUs)" }, Array.IndexOf(Codecs, (cfg.Codec ?? "auto").ToLowerInvariant()), 0);
             Hint(t, "Automatic: AV1 if your graphics card records it, then HEVC if Windows can play it, else H.264. Per hour at High: H.264 about 4.4 GB, HEVC about 2.7 GB.");
             micMix = ToggleRow(t, "Include mic in the mix", cfg.MicInMix);
-            startup = ToggleRow(t, "Start with Windows", IsStartup());
+            startup = ToggleRow(t, "Run silently in tray with Windows", IsStartup());
             autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm, out autoRecLabel);
             clipLen.SelectedIndexChanged += (s, e) => { if (autoRecLabel != null && clipLen.SelectedIndex >= 0) autoRecLabel.Text = "Always keep the last " + Minutes(Lengths[clipLen.SelectedIndex]) + " while Albion is open"; };
             Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 5% CPU) runs the whole time Albion is open.");
@@ -471,6 +474,7 @@ namespace ZergVOD
                 cfg.Server = Servers[Math.Max(0, server.SelectedIndex)];
                 cfg.StorageLimitGB = limits[Math.Max(0, limit.SelectedIndex)];
                 cfg.FirstRunDone = true;
+                if (startup != null) SetStartup(startup.Checked);
                 return;
             }
             int q = Qualities[Math.Max(0, quality.SelectedIndex)], f = Fpss[Math.Max(0, fps.SelectedIndex)], len = Lengths[Math.Max(0, clipLen.SelectedIndex)];
