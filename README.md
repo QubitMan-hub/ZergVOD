@@ -43,4 +43,8 @@ it works out is shown **after the fight**, never during it. [The details](docs/G
 
 [Field guide](docs/GUIDE.md): every setting, the review, sharing, storage, measured cost, building from source.
 
+<p align="center">
+  Enjoying ZergVOD? <a href="https://github.com/sponsors/QubitMan-hub"><b>&#9829; Sponsor on GitHub</b></a> to support development.
+</p>
+
 <p align="center"><sub>Code under the <a href="LICENSE">MIT License</a>. Banner art and sounds made with <a href="https://elevenlabs.io">ElevenLabs</a> and used under ElevenLabs' terms, not the MIT License. Not affiliated with Sandbox Interactive.</sub></p>
