@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v2.1.4</a></b> &middot; Windows 10/11 (64-bit) &middot; 488 KB single exe &middot; Steam, Native &amp; Epic Games</sub>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v2.1.5</a></b> &middot; Windows 10/11 (64-bit) &middot; 488 KB single exe &middot; Steam, Native &amp; Epic Games</sub>
 </p>
 
 Press a key and ZergVOD records your Albion fights, lets you clip the last 2 minutes, and turns the session into a

@@ -373,9 +373,9 @@ async function select(id, keepTime) {
   if (!it || gen !== selectGen) return;
   cur = {...meta, ...it}; curJob = it.job;
   if (!same) tracks();
+  Ink.load(cur.drawings);
   analysis();
   Timeline.render();
-  if (Ink.redraw) Ink.redraw();
 }
 
 function bindMetaEdit() {
@@ -1281,7 +1281,13 @@ const Ink = (() => {
   }
   const count = (a, b) => marks.filter(m => m.shapes.length && m.t >= a && m.t < b).length;
 
-  return {attach, toggle, exit, overlays, count, get on() { return on; }};
+  function load(d) {
+    marks = (d || []).map(m => ({t: m.t, shapes: m.shapes || []}));
+    list();
+    show();
+  }
+
+  return {attach, load, toggle, exit, overlays, count, get on() { return on; }};
 })();
 
 // ---------- share: a small, Discord-ready clip on the clipboard ----------

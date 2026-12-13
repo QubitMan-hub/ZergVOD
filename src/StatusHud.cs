@@ -38,6 +38,7 @@ namespace ZergVOD
         [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hDC);
         [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObj);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObj);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
 
         readonly Config cfg;
         readonly Timer tick;
@@ -148,10 +149,21 @@ namespace ZergVOD
             Render(text, dot, bgAlpha);
         }
 
+        static Rectangle TargetMonitorBounds()
+        {
+            try
+            {
+                IntPtr h = FindWindow("UnityWndClass", null);
+                if (h != IntPtr.Zero) return Screen.FromHandle(h).Bounds;
+            }
+            catch { }
+            return Screen.PrimaryScreen.Bounds;
+        }
+
         void Render(string text, Color dot, byte bgAlpha)
         {
-            // Whisper-small pill tucked cleanly at top-center (y=8), well clear of Albion HUD elements.
-            Rectangle area = Screen.PrimaryScreen.Bounds;
+            // Whisper-small pill tucked cleanly at top-center (y=8) of Albion's monitor, well clear of game HUD elements.
+            Rectangle area = TargetMonitorBounds();
             Size textSz;
             using (var tmp = new Bitmap(1, 1))
             using (var g = Graphics.FromImage(tmp))
