@@ -216,19 +216,30 @@ namespace ZergVOD
         {
             Dictionary<string, object> m;
             string stamp = f.Length + "|" + f.LastWriteTimeUtc.Ticks;
-            lock (meta) if (meta.TryGetValue(f.FullName, out m) && (string)m["stamp"] == stamp && m.ContainsKey("audio")) return m;
+            lock (meta) if (meta.TryGetValue(f.FullName, out m) && (string)m["stamp"] == stamp && m.ContainsKey("trackNames")) return m;
             string o;
             if (Ff.Ffprobe == null) Ff.Locate(cfg);
-            Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
+            Ff.Run(Ff.Ffprobe, "-v error -show_entries format=duration:stream=codec_type:stream_tags=title,handler_name -show_chapters -of json \"" + f.FullName + "\"", out o, 20000);
             object j = null;
             try { j = Json.Parse(o); } catch { }
             var chapters = new List<object>();
             var ch = Json.Get(j, "chapters") as System.Collections.IEnumerable;
             if (ch != null) foreach (var c in ch) chapters.Add(new Dictionary<string, object> { { "t", Json.Num(c, "start_time") }, { "title", Json.Str(c, "tags", "title") } });
             int audio = 0;
+            var trackNames = new List<string>();
             var st = Json.Get(j, "streams") as System.Collections.IEnumerable;
-            if (st != null) foreach (var x in st) if (Json.Str(x, "codec_type") == "audio") audio++;
-            m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Json.Num(j, "format", "duration") }, { "chapters", chapters }, { "audio", audio } };
+            if (st != null) foreach (var x in st) if (Json.Str(x, "codec_type") == "audio")
+                    {
+                        string title = Json.Str(x, "tags", "title");
+                        if (title.Length == 0)
+                        {
+                            string hn = Json.Str(x, "tags", "handler_name");
+                            if (hn.Length > 0 && !string.Equals(hn, "SoundHandler", StringComparison.OrdinalIgnoreCase)) title = hn;
+                        }
+                        trackNames.Add(title.Length > 0 ? title : (audio < AudioEngine.TrackNames.Length ? AudioEngine.TrackNames[audio] : "Track " + (audio + 1)));
+                        audio++;
+                    }
+            m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Json.Num(j, "format", "duration") }, { "chapters", chapters }, { "audio", audio }, { "trackNames", trackNames.ToArray() } };
             lock (meta) { meta[f.FullName] = m; if (save) SaveMetaLocked(); }
             return m;
         }
@@ -389,7 +400,7 @@ namespace ZergVOD
                         { "hotkeys", new Dictionary<string, object> { { "clip", cfg.HotkeySaveClip }, { "session", cfg.HotkeyToggleSession }, { "marker", cfg.HotkeyMarker } } },
                         { "features", new Dictionary<string, object> { { "review", cfg.FeatReview }, { "draw", cfg.FeatDraw }, { "stats", cfg.FeatStats }, { "battles", cfg.FeatBattles }, { "comms", cfg.FeatComms }, { "silver", cfg.FeatSilver } } },
                         { "storage", StorageInfo() }, { "app", Program.Version },
-                        { "update", Updater.Latest == null ? null : new Dictionary<string, object> { { "version", Updater.Latest }, { "status", Updater.Status } } }
+                        { "update", Updater.Latest == null ? null : new Dictionary<string, object> { { "version", Updater.Latest }, { "status", Updater.Status }, { "notes", Updater.Notes } } }
                     });
                     return;
                 case "/api/list":
@@ -415,10 +426,15 @@ namespace ZergVOD
                 case "/api/item":
                     if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
                     var fi = new FileInfo(file);
+                    var mi = Meta(fi);
                     var rd = ReviewDir(file);
+                    object rawNames;
+                    string[] tracksArr = mi.TryGetValue("trackNames", out rawNames) && rawNames is System.Collections.IEnumerable
+                        ? ((System.Collections.IEnumerable)rawNames).Cast<object>().Select(x => Convert.ToString(x)).ToArray()
+                        : AudioEngine.TrackNames.Take(Convert.ToInt32(mi["audio"])).ToArray();
                     SendJson(s, new Dictionary<string, object>
                     {
-                        { "id", id }, { "chapters", Meta(fi)["chapters"] }, { "tracks", AudioEngine.TrackNames.Take(Convert.ToInt32(Meta(fi)["audio"])).ToArray() },
+                        { "id", id }, { "chapters", mi["chapters"] }, { "tracks", tracksArr },
                         { "review", Review(file) }, { "reviewBase", Directory.Exists(rd) ? Id(rd) : null },
                         { "canReview", File.Exists(Sidecar(file)) }, { "job", ReviewJobs.Status(Sidecar(file)) },
                         { "drawings", TryReadJson(DrawFile(file)) },

@@ -432,10 +432,13 @@ namespace ZergVOD
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
 
-        public static string TrackTitles()
+        public static string TrackTitles() { return TrackTitles(AudioEngine.TrackNames); }
+        public static string TrackTitles(string[] names)
         {
             var sb = new StringBuilder();
-            for (int i = 0; i < AudioEngine.Tracks; i++) sb.Append(" -metadata:s:a:" + i + " title=\"" + AudioEngine.TrackNames[i] + "\"");
+            if (names == null) return "";
+            for (int i = 0; i < names.Length; i++)
+                sb.Append(" -metadata:s:a:" + i + " title=\"" + names[i] + "\" -metadata:s:a:" + i + " handler_name=\"" + names[i] + "\"");
             return sb.ToString();
         }
 
@@ -487,6 +490,7 @@ namespace ZergVOD
         // capture health
         System.Drawing.Size armedSize;
         int sizeChangedTicks, ticks, minimizedTicks, armGen;
+        long ffPeakWs;
         bool blackChecked;
         public bool RestartWanted { get; private set; }
         /// Set when a restart should carry on the session that was running (switching to screen capture).
@@ -862,10 +866,15 @@ namespace ZergVOD
                 // while already-connected audio tracks accumulate samples from before the first frame.
                 foreach (var p in audio.Pipes) a.Append(" -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ch_layout stereo -i \"" + p.Path + "\"");
                 a.Append(" -map [v]");
-                for (int i = 0; i < AudioEngine.Tracks; i++) a.Append(" -map " + i + ":a");
+                for (int i = 0; i < audio.Pipes.Length; i++) a.Append(" -map " + i + ":a");
                 a.Append(" " + pipeline.Encoder + " -g " + (Fps * 2) + " -force_key_frames \"expr:gte(t,n_forced*2)\"" + (pipeline.Name.Contains("qsv") ? " -forced_idr 1" : "") + " -fps_mode:v vfr");
-                // mix and game in stereo; voice tracks (Discord, TeamSpeak, mic) in mono at speech bitrates
-                a.Append(" -c:a aac -aac_coder fast -b:a:0 " + cfg.AudioBitrateKbps + "k -b:a:1 128k -ac:a:2 1 -b:a:2 80k -ac:a:3 1 -b:a:3 80k -ac:a:4 1 -b:a:4 80k");
+                // mix and game in stereo; enabled voice tracks (Discord, TeamSpeak, mic) in mono at speech bitrates
+                a.Append(" -c:a aac -aac_coder fast");
+                for (int i = 0; i < audio.Pipes.Length; i++)
+                {
+                    if (audio.ActiveTrackMono[i]) a.Append(" -ac:a:" + i + " 1");
+                    a.Append(" -b:a:" + i + " " + audio.ActiveTrackBitrateKbps[i] + "k");
+                }
                 a.Append(" -max_interleave_delta 500000 -f segment -segment_time " + seg + " -segment_wrap " + wrap + " -segment_format mpegts");
                 // segments keep the stream's own timestamps, so joined byte for byte they are the original stream:
                 // a minimized game leaves a real gap in the video while audio stays continuous and in sync
@@ -893,6 +902,7 @@ namespace ZergVOD
                 nextEntry = 0;
                 segmentIndex.Clear(); indexOffset = 0;
                 armGen++;
+                ffPeakWs = 0;
                 armedSize = GameWindowSize();
                 sizeChangedTicks = 0; ticks = 0; blackChecked = ScreenMode; blackStage = 0; RestartWanted = false; notFullscreenTicks = 0; // in screen mode the cover is black on purpose
                 masked = initMasked;
@@ -1004,7 +1014,11 @@ namespace ZergVOD
                         Notify("Disk almost full: session recording stopped.", true);
                     }
                 }
-                if (!ff.HasExited) return true;
+                if (!ff.HasExited)
+                {
+                    try { ff.Refresh(); long ws = ff.WorkingSet64; if (ws > ffPeakWs) ffPeakWs = ws; } catch { }
+                    return true;
+                }
                 LastError = "ffmpeg exited (" + ff.ExitCode + "): " + Tail();
                 Log.Info(LastError);
                 // Safety net: if GPU zero-copy screen mask exited right after startup (e.g. unusual multi-GPU adapter),
@@ -1036,6 +1050,16 @@ namespace ZergVOD
             lock (lk)
             {
                 if (ff == null) return;
+                string perf = "";
+                try
+                {
+                    ff.Refresh();
+                    double secs = Math.Max(0.1, (DateTime.UtcNow - armedUtc).TotalSeconds);
+                    double cpuPct = 100.0 * ff.TotalProcessorTime.TotalSeconds / (secs * Environment.ProcessorCount);
+                    long peakMb = Math.Max(ffPeakWs, ff.WorkingSet64) >> 20;
+                    perf = string.Format(CultureInfo.InvariantCulture, " ({0:0} s, ffmpeg avg {1:0.1}% CPU, peak {2} MB)", secs, cpuPct, peakMb);
+                }
+                catch { }
                 try
                 {
                     ff.StandardInput.Write("q");
@@ -1044,7 +1068,7 @@ namespace ZergVOD
                 }
                 catch { try { ff.Kill(); } catch { } }
                 Cleanup();
-                Log.Info("disarmed; ffmpeg said: " + Tail());
+                Log.Info("disarmed" + perf + "; ffmpeg said: " + Tail());
             }
         }
 
@@ -1171,8 +1195,9 @@ namespace ZergVOD
                 string outp = Path.Combine(dir, (name ?? "Albion_" + UtcAt(from).ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss")) + ".mp4");
                 staged = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".partial");
                 string o;
+                string[] trackNames = audio != null ? audio.ActiveTrackNames : AudioEngine.TrackNames;
                 int rc = Ff.Run(Ff.Ffmpeg, "-hide_banner -loglevel error -y -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -i \"concat:" + string.Join("|", files.ToArray()) + "\" -i \"" + meta
-                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + Tag + Ff.TrackTitles() + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
+                    + "\" -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + Tag + Ff.TrackTitles(trackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"", out o, 60000);
                 if (rc != 0) { LastError = "clip failed: " + o; Log.Info(LastError); return null; }
                 outp = Ff.Publish(staged, outp);
                 Log.Info("clip saved " + outp);
@@ -1289,12 +1314,13 @@ namespace ZergVOD
             DateTime fileStartUtc = UtcAt(first);
             var talk = audio != null && cfg.FeatComms ? audio.TalkSpans().Select(t => new object[] { Math.Round(StreamTime(t.Start) - first, 1), Math.Round(StreamTime(t.End) - first, 1), t.Who }).Where(t => (double)t[1] > 0).ToList() : null;
             string tag = Tag;
+            string[] trackNames = audio != null ? audio.ActiveTrackNames : AudioEngine.TrackNames;
             Interlocked.Increment(ref pendingBuilds);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    string outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, Notify);
+                    string outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify);
                     if (outp != null) { LastSaved = outp; AfterSession(outp); }
                 }
                 finally { Interlocked.Decrement(ref pendingBuilds); }
@@ -1313,7 +1339,7 @@ namespace ZergVOD
     {
         /// Fragmented MP4: playable up to the last fragment even if building is interrupted.
         /// Each part is deleted as soon as ffmpeg has read past it, so the peak is about 1x the session, not 2x.
-        public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, Action<string, bool> notify)
+        public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify)
         {
             try
             {
@@ -1333,7 +1359,7 @@ namespace ZergVOD
                 bool partialTail = parts[parts.Count - 1].Partial;
                 string durationLimit = partialTail ? " -t " + Ff.F(total) : "";
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -nostats -progress pipe:1 -y -f mpegts -i pipe:0 -i \"" + meta
-                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles() + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
+                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
                 int deleted = 0;
@@ -1461,7 +1487,7 @@ namespace ZergVOD
                     Log.Info("recovering session " + dir + " (" + parts.Count + " parts)");
                     string probe;
                     Ff.Run(Ff.Ffprobe, "-v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 \"" + parts[0].File + "\"", out probe, 15000);
-                    string outp = Build(cfg, parts, dir, startUtc, marks, null, probe.Trim() == "hevc" ? " -tag:v hvc1" : "", notify);
+                    string outp = Build(cfg, parts, dir, startUtc, marks, null, probe.Trim() == "hevc" ? " -tag:v hvc1" : "", null, notify);
                     if (outp != null) { notify("Recovered a session that was interrupted: " + Path.GetFileName(outp), false); after(outp); }
                 }
                 catch (Exception e) { Log.Info("recover " + dir + ": " + e.Message); }

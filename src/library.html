@@ -112,8 +112,11 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,8px);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;display:flex;gap:12px;align-items:center;z-index:9}
 .toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}
 .toast button{color:var(--bg);font-weight:600;text-decoration:underline;text-underline-offset:3px}
-.upd{position:fixed;right:20px;bottom:20px;width:310px;background:var(--side);border:1px solid var(--line);border-radius:10px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:40}
-.upd b{font-size:14px;font-weight:600}.upd p{margin:6px 0 12px;color:var(--muted);font-size:13px;line-height:1.5}.upd div{display:flex;gap:8px}
+.upd{position:fixed;right:20px;bottom:20px;width:330px;background:var(--side);border:1px solid var(--line);border-radius:10px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:40}
+.upd b{font-size:14px;font-weight:600}.upd p{margin:6px 0 10px;color:var(--muted);font-size:13px;line-height:1.5}.upd div{display:flex;gap:8px}
+.upd-notes{margin:6px 0 10px;padding:8px 10px;border-radius:6px;background:var(--bg);border:1px solid var(--line);color:var(--fg);font-size:12.5px;line-height:1.45;white-space:pre-wrap;max-height:130px;overflow:auto}
+.pbar{height:4px;border-radius:2px;background:var(--tag);margin-top:8px;overflow:hidden}.pbar i{display:block;height:100%;background:var(--accent);transition:width .25s}
+.keys-hint{margin-left:auto;color:var(--muted);font-size:12px}
 .store{padding:10px 18px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
 .store .bar{height:4px;border-radius:2px;background:var(--tag);margin-top:6px;overflow:hidden}
 .store .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
@@ -156,7 +159,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 </aside>
 <main id="main"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<div class="upd" id="upd" role="dialog" aria-labelledby="updT" hidden><b id="updT"></b><p id="updP"></p><div><button class="btn primary" id="updGo">Update now</button><button class="btn" id="updLater">Later</button></div></div>
+<div class="upd" id="upd" role="dialog" aria-labelledby="updT" hidden><b id="updT"></b><pre class="upd-notes" id="updN" hidden></pre><p id="updP"></p><div><button class="btn primary" id="updGo">Update now</button><button class="btn" id="updLater">Later</button></div></div>
 <script>
 const T = new URLSearchParams(location.search).get('t');
 const $ = s => document.querySelector(s);
@@ -240,9 +243,11 @@ function actions(confirming) {
 
 function tracks() {
   const box = $('#tracks'), names = cur.tracks || [];
-  if (!box || names.length < 2) { if (box) box.innerHTML = ''; return; }
+  if (!box) return;
+  const hint = '<span class="keys-hint">J/K/L seek &middot; ,/. frame &middot; [/] speed &middot; D draw &middot; S share</span>';
+  if (names.length < 2) { box.innerHTML = hint; return; }
   box.innerHTML = `<span>Audio</span><div class="seg" role="group" aria-label="Audio track">` +
-    names.map((n, i) => `<button data-t="${i}" aria-pressed="${i === 0}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('') + '</div><span id="tstat"></span>';
+    names.map((n, i) => `<button data-t="${i}" aria-pressed="${i === 0}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('') + '</div><span id="tstat"></span>' + hint;
   box.querySelectorAll('button').forEach(b => b.onclick = () => {
     const v = $('#v'), t = v.currentTime, playing = !v.paused, n = +b.dataset.t;
     box.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
@@ -729,13 +734,45 @@ const Ink = (() => {
     toast((copy ? 'Couldn\'t copy, so it was saved' : 'Saved') + ' to the Callouts folder.', 'Show', () => api('/api/reveal?id=' + id, {method: 'POST'}));
   }
 
+  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2];
+  function stepFrame(dir) {
+    if (!v || !isFinite(v.duration)) return;
+    v.pause();
+    v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + dir / 60));
+  }
+  function stepSpeed(dir) {
+    if (!v) return;
+    let i = SPEEDS.findIndex(x => Math.abs(x - v.playbackRate) < 0.05);
+    if (i < 0) i = 3;
+    i = Math.max(0, Math.min(SPEEDS.length - 1, i + dir));
+    v.playbackRate = SPEEDS[i];
+    toast('Playback speed: ' + SPEEDS[i] + 'x');
+  }
+
   document.addEventListener('keydown', e => {
     if (!cur || !v || !document.body.contains(v)) return;
     const typing = e.target.closest && e.target.closest('input,textarea');
     if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
     const k = e.key.toLowerCase();
-    if (Shr.on) return;
-    if (!on) { if (k === 'd' && !e.ctrlKey && !e.altKey && feat('draw')) { enter(); e.preventDefault(); } else if (k === 's' && !e.ctrlKey && !e.altKey) { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); } return; }
+    if (Shr.on) {
+      if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
+      else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
+      else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
+      else if (k === 'k') { v.paused ? v.play() : v.pause(); e.preventDefault(); }
+      return;
+    }
+    if (!on) {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (k === 'd' && feat('draw')) { enter(); e.preventDefault(); }
+      else if (k === 's') { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); }
+      else if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
+      else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
+      else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
+      else if (k === 'k') { v.paused ? v.play() : v.pause(); e.preventDefault(); }
+      else if (k === '[') { stepSpeed(-1); e.preventDefault(); }
+      else if (k === ']') { stepSpeed(1); e.preventDefault(); }
+      return;
+    }
     if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'y') { doRedo(); e.preventDefault(); }
     else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
@@ -821,9 +858,10 @@ const Shr = (() => {
     h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[1]} &middot; ${z[0]} MB</button>`).join('');
     if (nCall) h += `<span class="sep"></span><button class="chip" id="sFz" aria-pressed="${freeze}" title="Freeze 3 s on each drawing so people can read it">Pause on drawings (${nCall})</button>`;
     h += '</div>';
-    const busy = job && !done;
+    const busy = job && job.state === 'running';
     let msg;
-    if (busy) msg = `<span class="spin"></span>Making your clip... ${Math.round((job.progress || 0) * 100)}%`;
+    const pct = Math.round(((job && job.progress) || 0) * 100);
+    if (busy) msg = `<span class="spin"></span>Making your clip... ${pct}%`;
     else if (done) msg = `<b>Copied ${esc(done.name)}</b> (${(done.bytes / 1048576).toFixed(1)} MB). Paste it into Discord with Ctrl+V.`;
     else if (job && job.error) msg = `<b>Couldn't make it.</b> ${esc(job.error)}`;
     else if (!p) msg = `<b>Too long for ${limit} MB.</b> Keep it under ${mins(maxFor())} or pick a bigger size.`;
@@ -833,6 +871,7 @@ const Shr = (() => {
     if (done) h += `<button class="btn" id="sAgain">Copy again</button><button class="btn" id="sShow">Show in folder</button>`;
     else h += `<button class="btn primary" id="sGo" ${busy || !p || !tracks.length ? 'disabled' : ''}>Share</button>`;
     h += '</div>';
+    if (busy) h += `<div class="pbar"><i style="width:${Math.max(4, pct)}%"></i></div>`;
     box.innerHTML = h;
     $('#sIn').onclick = () => { set(v().currentTime, b > v().currentTime + 1 ? b : v().currentTime + 10); changed(); };
     $('#sOut').onclick = () => { set(a < v().currentTime - 1 ? a : v().currentTime - 10, v().currentTime); changed(); };
@@ -902,8 +941,11 @@ function showUpdate() {
   $('#updT').textContent = 'ZergVOD ' + u.version + ' is out';
   const err = u.status && u.status.indexOf('error: ') === 0;
   if (err) updating = false;
-  $('#updP').textContent = err ? u.status.slice(7) : updating || u.status === 'downloading' ? 'Downloading. ZergVOD restarts by itself in a few seconds.' : 'Updating takes a few seconds. Your settings and recordings stay as they are.';
-  $('#updGo').disabled = updating || u.status === 'downloading';
+  const dl = updating || u.status === 'downloading';
+  const notes = $('#updN');
+  if (u.notes && !err && !dl) { notes.textContent = u.notes; notes.hidden = false; } else notes.hidden = true;
+  $('#updP').textContent = err ? u.status.slice(7) : dl ? 'Downloading. ZergVOD restarts by itself in a few seconds.' : 'Updating takes a few seconds. Your settings and recordings stay as they are.';
+  $('#updGo').disabled = dl;
 }
 $('#updGo').onclick = async () => { const r = await api('/api/update', {method: 'POST'}); if (r !== 'ok') { toast(r); return; } updating = true; showUpdate(); };
 $('#updLater').onclick = () => { skipUpd = state.update && state.update.version; $('#upd').hidden = true; };
