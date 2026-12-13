@@ -173,6 +173,27 @@ namespace ZergVOD
             return double.TryParse(o.Trim(), NumberStyles.Float, Inv, out d) ? d : 0;
         }
 
+        /// Returns how many seconds audio starts ahead of video in a segment (e.g. ~2.2 s on seg_000.ts during
+        /// startup). Trimming this lead-in prevents MP4 players from freezing frame 0 for 2+ seconds at startup.
+        public static double VideoLeadIn(string file)
+        {
+            if (string.IsNullOrEmpty(file) || !File.Exists(file)) return 0;
+            string o;
+            Run(Ffprobe, "-v error -show_entries stream=codec_type,start_time -of csv=p=0 \"" + file + "\"", out o, 15000);
+            double vStart = double.NaN, aStart = double.MaxValue;
+            foreach (var raw in (o ?? "").Split('\n'))
+            {
+                var c = raw.Trim().Split(',');
+                double t;
+                if (c.Length < 2 || !double.TryParse(c[1], NumberStyles.Float, Inv, out t)) continue;
+                if (c[0] == "video" && double.IsNaN(vStart)) vStart = t;
+                else if (c[0] == "audio" && t < aStart) aStart = t;
+            }
+            if (double.IsNaN(vStart) || aStart == double.MaxValue) return 0;
+            double lead = vStart - aStart;
+            return lead > 0.05 && lead < 10.0 ? lead : 0;
+        }
+
         public static string F(double d) { return d.ToString("0.###", Inv); }
 
         /// The encoder quality value for a codec at a ZergVOD quality level (16 Ultra, 20 High, 25 Balanced).
@@ -1185,6 +1206,12 @@ namespace ZergVOD
                     files.Add(dst);
                 }
                 double ss = from - chosen[0].Start, len = to - from;
+                double lead = Ff.VideoLeadIn(files[0]);
+                if (lead > ss && len - (lead - ss) >= 1.0)
+                {
+                    double shift = lead - ss;
+                    from += shift; ss = lead; len -= shift;
+                }
                 var marks = MarkersBetween(from, to);
                 if (label != null) marks.Add(new KeyValuePair<double, string>(Math.Max(0, len - cfg.HighlightPostSeconds), label));
                 string meta = Path.Combine(tmp, "meta.txt");
@@ -1348,6 +1375,17 @@ namespace ZergVOD
                 double first = parts[0].Start;
                 var ends = parts.Select(p => p.End - first).ToList();
                 double total = ends[ends.Count - 1];
+                // Skip any audio-only startup lead-in before video frame 0 so playback starts smoothly at 0.000 s
+                // instead of holding frame 0 frozen for ~2 s.
+                double lead = Ff.VideoLeadIn(parts[0].File);
+                if (lead > 0 && total - lead >= 1.0)
+                {
+                    fileStartUtc = fileStartUtc.AddSeconds(lead);
+                    total -= lead;
+                    if (marks != null) marks = marks.Select(m => new KeyValuePair<double, string>(m.Key - lead, m.Value)).Where(m => m.Key >= 0).ToList();
+                    if (talk != null) talk = talk.Select(t => new object[] { Math.Max(0, Math.Round((double)t[0] - lead, 1)), Math.Round((double)t[1] - lead, 1), t[2] }).Where(t => (double)t[1] > 0).ToList();
+                }
+                else lead = 0;
                 string meta = Path.Combine(dir, "meta.txt");
                 Ff.WriteChapters(meta, marks, total);
                 string name = "Albion_" + fileStartUtc.ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss");
@@ -1357,9 +1395,10 @@ namespace ZergVOD
                 // InProgress measured a safe endpoint before the live segment was copied.
                 // The copy can end inside a later AAC packet.
                 bool partialTail = parts[parts.Count - 1].Partial;
+                string leadSeek = lead > 0 ? " -ss " + lead.ToString("0.######", CultureInfo.InvariantCulture) : "";
                 string durationLimit = partialTail ? " -t " + Ff.F(total) : "";
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -nostats -progress pipe:1 -y -f mpegts -i pipe:0 -i \"" + meta
-                    + "\"" + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
+                    + "\"" + leadSeek + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
                 int deleted = 0;

@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("1.9.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.9.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.9.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.9.1.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "1.9.0";
+        public const string Version = "1.9.1";
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZergVOD");
@@ -709,8 +709,8 @@ namespace ZergVOD
         }
     }
 
-    /// Four tiny sounds made with ElevenLabs Sound Effects (27 KB together, MS ADPCM): a coin for a saved clip,
-    /// a war horn when a session starts, a sheathed sword when it stops, a drum tap for a marker.
+    /// Four light UI chimes made with ElevenLabs Sound Effects (~22 KB together, MS ADPCM): ascending glass chime on start,
+    /// descending chime on stop, airy sparkle ping on saved clip, and a soft tap for a marker.
     /// Each is read from the exe only when first played.
     static class Sfx
     {
