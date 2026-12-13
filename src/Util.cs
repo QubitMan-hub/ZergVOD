@@ -123,7 +123,7 @@ namespace ZergVOD
             SystemGainDb = 0;
             TrackGame = true;
             TrackDiscord = true;
-            TrackTeamSpeak = true;
+            TrackTeamSpeak = false; // off by default for new installs (saves ~15% audio CPU & ~40 MB/hr); 1-click toggle in Settings
             TrackMic = true;
             ClipSound = true;
             ShowHud = true;

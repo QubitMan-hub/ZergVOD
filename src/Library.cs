@@ -488,7 +488,7 @@ namespace ZergVOD
             return n + "." + v.ToString("x");
         }
 
-        // ---------- HTTP ----------
+        // ---------- HTTP (HTTP/1.1 Keep-Alive + TCP_NODELAY) ----------
         void Handle(TcpClient c)
         {
             try
@@ -497,42 +497,58 @@ namespace ZergVOD
                 using (c)
                 using (var ns = c.GetStream())
                 {
-                    ns.ReadTimeout = 15000;
-                    ns.WriteTimeout = 30000;
-                    byte[] leftover;
-                    string head = ReadHead(ns, out leftover);
-                    if (head == null) return;
-                    var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                    var req = lines[0].Split(' ');
-                    if (req.Length < 2) return;
-                    var hdr = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var l in lines.Skip(1)) { int i = l.IndexOf(':'); if (i > 0) hdr[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim(); }
-                    string method = req[0], target = req[1], path = target, query = "";
-                    int qi = target.IndexOf('?'); if (qi >= 0) { path = target.Substring(0, qi); query = target.Substring(qi + 1); }
-                    var q = new Dictionary<string, string>();
-                    foreach (var kv in query.Split('&')) { int i = kv.IndexOf('='); if (i > 0) q[kv.Substring(0, i)] = Uri.UnescapeDataString(kv.Substring(i + 1).Replace('+', ' ')); }
+                    byte[] leftover = new byte[0];
+                    for (int reqNum = 0; reqNum < 200; reqNum++)
+                    {
+                        ns.ReadTimeout = reqNum == 0 ? 15000 : 10000;
+                        ns.WriteTimeout = 30000;
+                        string head = ReadHead(ns, ref leftover);
+                        if (head == null) return;
+                        var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                        var req = lines[0].Split(' ');
+                        if (req.Length < 2) return;
+                        var hdr = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var l in lines.Skip(1)) { int i = l.IndexOf(':'); if (i > 0) hdr[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim(); }
+                        string method = req[0], target = req[1], path = target, query = "";
+                        int qi = target.IndexOf('?'); if (qi >= 0) { path = target.Substring(0, qi); query = target.Substring(qi + 1); }
+                        var q = new Dictionary<string, string>();
+                        foreach (var kv in query.Split('&')) { int i = kv.IndexOf('='); if (i > 0) q[kv.Substring(0, i)] = Uri.UnescapeDataString(kv.Substring(i + 1).Replace('+', ' ')); }
 
-                    string host; hdr.TryGetValue("Host", out host);
-                    string tk; if (!q.TryGetValue("t", out tk)) hdr.TryGetValue("X-Token", out tk);
-                    // loopback only, exact Host (blocks DNS rebinding), and a per-run secret (blocks other web pages)
-                    if (host != "127.0.0.1:" + port || tk != token) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("forbidden"), null, method); return; }
-                    byte[] body = new byte[0];
-                    string cl;
-                    if (method == "POST" && hdr.TryGetValue("Content-Length", out cl))
-                    {
-                        int len;
-                        if (!int.TryParse(cl, out len) || len < 0 || len > (32 << 20)) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("invalid length"), null, method); return; }
-                        body = new byte[len];
-                        int got = Math.Min(len, leftover.Length);
-                        if (got > 0) Buffer.BlockCopy(leftover, 0, body, 0, got);
-                        while (got < len) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
-                    }
-                    try { Route(ns, method, path, q, hdr, body); }
-                    catch (IOException) { }
-                    catch (Exception ex)
-                    {
-                        Log.Info("library route " + path + ": " + ex.Message);
-                        try { Send(ns, 500, "text/plain", Encoding.UTF8.GetBytes(ex.Message), null, method); } catch { }
+                        string host; hdr.TryGetValue("Host", out host);
+                        string tk; if (!q.TryGetValue("t", out tk)) hdr.TryGetValue("X-Token", out tk);
+                        // loopback only, exact Host (blocks DNS rebinding), and a per-run secret (blocks other web pages)
+                        if (host != "127.0.0.1:" + port || tk != token) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("forbidden"), null, method, false); return; }
+                        string connHdr; hdr.TryGetValue("Connection", out connHdr);
+                        bool keepAlive = !string.Equals(connHdr, "close", StringComparison.OrdinalIgnoreCase);
+                        byte[] body = new byte[0];
+                        string cl;
+                        if (method == "POST" && hdr.TryGetValue("Content-Length", out cl))
+                        {
+                            int len;
+                            if (!int.TryParse(cl, out len) || len < 0 || len > (32 << 20)) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("invalid length"), null, method, false); return; }
+                            body = new byte[len];
+                            int got = Math.Min(len, leftover.Length);
+                            if (got > 0)
+                            {
+                                Buffer.BlockCopy(leftover, 0, body, 0, got);
+                                int rem = leftover.Length - got;
+                                if (rem > 0) { var nl = new byte[rem]; Buffer.BlockCopy(leftover, got, nl, 0, rem); leftover = nl; }
+                                else leftover = new byte[0];
+                            }
+                            while (got < len) { int n = ns.Read(body, got, len - got); if (n <= 0) return; got += n; }
+                        }
+                        try
+                        {
+                            if (!Route(ns, method, path, q, hdr, body, keepAlive)) return;
+                        }
+                        catch (IOException) { return; }
+                        catch (Exception ex)
+                        {
+                            Log.Info("library route " + path + ": " + ex.Message);
+                            try { Send(ns, 500, "text/plain", Encoding.UTF8.GetBytes(ex.Message), null, method, false); } catch { }
+                            return;
+                        }
+                        if (!keepAlive) return;
                     }
                 }
             }
@@ -540,20 +556,20 @@ namespace ZergVOD
             catch (Exception e) { Log.Info("library http: " + e.Message); }
         }
 
-        static string ReadHead(Stream s, out byte[] leftover)
+        static string ReadHead(Stream s, ref byte[] leftover)
         {
-            leftover = new byte[0];
             var buf = new byte[4096];
             var all = new MemoryStream(1024);
+            if (leftover != null && leftover.Length > 0)
+            {
+                all.Write(leftover, 0, leftover.Length);
+                leftover = new byte[0];
+            }
             while (all.Length < 16384)
             {
-                int n = s.Read(buf, 0, Math.Min(buf.Length, 16384 - (int)all.Length));
-                if (n <= 0) return null;
-                int startSearch = Math.Max(0, (int)all.Length - 3);
-                all.Write(buf, 0, n);
                 byte[] raw = all.GetBuffer();
                 int total = (int)all.Length;
-                for (int i = startSearch; i + 3 < total; i++)
+                for (int i = 0; i + 3 < total; i++)
                 {
                     if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
                     {
@@ -562,27 +578,31 @@ namespace ZergVOD
                         return Encoding.ASCII.GetString(raw, 0, i);
                     }
                 }
+                int n = s.Read(buf, 0, Math.Min(buf.Length, 16384 - total));
+                if (n <= 0) return null;
+                all.Write(buf, 0, n);
             }
             return null;
         }
 
-        static void Send(Stream s, int code, string type, byte[] body, string extra, string method)
+        static void Send(Stream s, int code, string type, byte[] body, string extra, string method, bool keepAlive)
         {
             string reason = code == 200 ? "OK" : code == 206 ? "Partial Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 416 ? "Range Not Satisfiable" : code == 500 ? "Internal Server Error" : "Forbidden";
+            string conn = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=200\r\n" : "Connection: close\r\n";
             string h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length
-                + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n" + (extra ?? "") + "\r\n";
+                + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" + conn + (extra ?? "") + "\r\n";
             var hb = Encoding.ASCII.GetBytes(h);
             s.Write(hb, 0, hb.Length);
             if (method != "HEAD") s.Write(body, 0, body.Length);
         }
 
-        void SendJson(Stream s, object o) { Send(s, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(ToJson(o)), null, "GET"); }
+        void SendJson(Stream s, object o, bool keepAlive) { Send(s, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(ToJson(o)), null, "GET", keepAlive); }
 
-        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method) { SendFile(s, path, type, hdr, method, "private, max-age=3600"); }
+        bool SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method, bool keepAlive) { return SendFile(s, path, type, hdr, method, "private, max-age=3600", keepAlive); }
 
-        void SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method, string cacheControl)
+        bool SendFile(Stream s, string path, string type, Dictionary<string, string> hdr, string method, string cacheControl, bool keepAlive)
         {
-            if (path == null || !File.Exists(path)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+            if (path == null || !File.Exists(path)) { Send(s, 404, "text/plain", new byte[0], null, method, keepAlive); return keepAlive; }
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 18, FileOptions.SequentialScan))
             {
                 long len = f.Length, start = 0, end = len - 1;
@@ -598,24 +618,26 @@ namespace ZergVOD
                     }
                     else if (r.Length > 1 && r[1].Length > 0 && long.TryParse(r[1], out v1) && v1 > 0) start = Math.Max(0, len - v1);
                     else partial = false;
-                    if (partial && start >= len) { Send(s, 416, "text/plain", new byte[0], "Content-Range: bytes */" + len + "\r\n", method); return; }
+                    if (partial && start >= len) { Send(s, 416, "text/plain", new byte[0], "Content-Range: bytes */" + len + "\r\n", method, keepAlive); return keepAlive; }
                 }
                 long count = end - start + 1;
+                string conn = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=200\r\n" : "Connection: close\r\n";
                 string h = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\nContent-Type: " + type + "\r\nContent-Length: " + count
-                    + "\r\nAccept-Ranges: bytes\r\nCache-Control: " + cacheControl + "\r\nConnection: close\r\n"
+                    + "\r\nAccept-Ranges: bytes\r\nCache-Control: " + cacheControl + "\r\n" + conn
                     + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "") + "\r\n";
                 var hb = Encoding.ASCII.GetBytes(h);
                 s.Write(hb, 0, hb.Length);
-                if (method == "HEAD") return;
+                if (method == "HEAD") return keepAlive;
                 f.Position = start;
                 var buf = new byte[1 << 18];
                 while (count > 0)
                 {
                     int n = f.Read(buf, 0, (int)Math.Min(buf.Length, count));
-                    if (n <= 0) break;
+                    if (n <= 0) return false; // file truncated mid-stream: close connection cleanly
                     s.Write(buf, 0, n);
                     count -= n;
                 }
+                return keepAlive;
             }
         }
 
@@ -657,18 +679,18 @@ namespace ZergVOD
             }
         }
 
-        void Route(Stream s, string method, string path, Dictionary<string, string> q, Dictionary<string, string> hdr, byte[] body)
+        bool Route(Stream s, string method, string path, Dictionary<string, string> q, Dictionary<string, string> hdr, byte[] body, bool ka)
         {
             string id; q.TryGetValue("id", out id);
             string file = id != null ? FromId(id) : null;
             switch (path)
             {
                 case "/":
-                    Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method);
-                    return;
+                    Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method, ka);
+                    return ka;
                 case "/favicon.png":
-                    Send(s, 200, "image/png", Favicon(), null, method);
-                    return;
+                    Send(s, 200, "image/png", Favicon(), null, method, ka);
+                    return ka;
                 case "/api/state":
                     lastPing = DateTime.UtcNow;
                     string sel = Interlocked.Exchange(ref pendingSelect, null);
@@ -680,8 +702,8 @@ namespace ZergVOD
                         { "features", new Dictionary<string, object> { { "review", cfg.FeatReview }, { "draw", cfg.FeatDraw }, { "stats", cfg.FeatStats }, { "battles", cfg.FeatBattles }, { "comms", cfg.FeatComms }, { "silver", cfg.FeatSilver } } },
                         { "storage", StorageInfo() }, { "app", Program.Version },
                         { "update", Updater.Latest == null ? null : new Dictionary<string, object> { { "version", Updater.Latest }, { "status", Updater.Status }, { "notes", Updater.Notes } } }
-                    });
-                    return;
+                    }, ka);
+                    return ka;
                 case "/api/list":
                     var vids = Videos().OrderByDescending(v => Recorded(v)).ToList();
                     // Pre-probe any uncached videos concurrently (up to 4) so large folders never stall sequentially.
@@ -728,10 +750,10 @@ namespace ZergVOD
                         if (stale.Count > 0) { foreach (var k in stale) meta.Remove(k); metaDirty = true; }
                         if (metaDirty) SaveMetaLocked();
                     }
-                    SendJson(s, list);
-                    return;
+                    SendJson(s, list, ka);
+                    return ka;
                 case "/api/item":
-                    if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+                    if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
                     var fi = new FileInfo(file);
                     var mi = Meta(fi);
                     var rd = ReviewDir(file);
@@ -757,118 +779,116 @@ namespace ZergVOD
                         { "talk", cfg.FeatComms ? Json.Get(TryReadJson(Sidecar(file)), "talk") : null },
                         { "battles", cfg.FeatBattles ? TryReadJson(BattlesFile(file)) : null },
                         { "star", Storage.IsStarred(file) }
-                    });
-                    return;
+                    }, ka);
+                    return ka;
                 case "/media":
                     string a; int ai;
-                    if (q.TryGetValue("a", out a) && int.TryParse(a, out ai) && ai > 0) { SendFile(s, TrackCopy(file, ai), "video/mp4", hdr, method); return; }
-                    SendFile(s, file, file != null && file.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method);
-                    return;
+                    if (q.TryGetValue("a", out a) && int.TryParse(a, out ai) && ai > 0) return SendFile(s, TrackCopy(file, ai), "video/mp4", hdr, method, ka);
+                    return SendFile(s, file, file != null && file.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method, ka);
                 case "/audio":
                     string aa; int aai;
-                    if (q.TryGetValue("a", out aa) && int.TryParse(aa, out aai) && aai >= 0) { SendFile(s, AudioTrack(file, aai), "audio/mp4", hdr, method); return; }
-                    Send(s, 404, "text/plain", new byte[0], null, method);
-                    return;
+                    if (q.TryGetValue("a", out aa) && int.TryParse(aa, out aai) && aai >= 0) return SendFile(s, AudioTrack(file, aai), "audio/mp4", hdr, method, ka);
+                    Send(s, 404, "text/plain", new byte[0], null, method, ka);
+                    return ka;
                 case "/asset": // a file inside a review folder, e.g. thumbnails and fight clips
                     string name; q.TryGetValue("f", out name);
                     string dir = id != null ? FromId(id) : null;
                     string asset = dir != null && name != null && name.IndexOfAny(new[] { '/', '\\' }) < 0 ? Path.Combine(dir, name) : null;
-                    SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method, "no-cache");
-                    return;
+                    return SendFile(s, asset, name != null && name.EndsWith(".jpg") ? "image/jpeg" : "video/mp4", hdr, method, "no-cache", ka);
                 case "/api/sharejob":
                     string jid; q.TryGetValue("job", out jid);
                     var job = jid != null ? Share.Get(jid) : null;
-                    if (job == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+                    if (job == null) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
                     SendJson(s, new Dictionary<string, object>
                     {
                         { "state", job.State }, { "progress", job.Progress }, { "error", job.Error }, { "res", job.Res },
                         { "bytes", job.Bytes }, { "out", job.Output != null ? Id(job.Output) : null }, { "name", job.Output != null ? Path.GetFileName(job.Output) : null }
-                    });
-                    return;
+                    }, ka);
+                    return ka;
                 case "/api/update":
-                    if (method != "POST") { SendJson(s, "ok"); return; }
-                    if (Updater.Latest == null) { SendJson(s, "You already have the latest version."); return; }
-                    if (Recording()) { SendJson(s, "Stop recording first (" + cfg.HotkeyToggleSession + "), then update."); return; }
+                    if (method != "POST") { SendJson(s, "ok", ka); return ka; }
+                    if (Updater.Latest == null) { SendJson(s, "You already have the latest version.", ka); return ka; }
+                    if (Recording()) { SendJson(s, "Stop recording first (" + cfg.HotkeyToggleSession + "), then update.", ka); return ka; }
                     Updater.Install(cfg, Quit);
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/settings":
                     if (method == "POST") onUi(OpenSettings);
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/stats":
-                    SendJson(s, cfg.FeatStats ? Stats.Summary() : null);
-                    return;
+                    SendJson(s, cfg.FeatStats ? Stats.Summary() : null, ka);
+                    return ka;
                 case "/thumb":
-                    SendFile(s, Thumb(file), "image/jpeg", hdr, method, "no-cache");
-                    return;
+                    return SendFile(s, Thumb(file), "image/jpeg", hdr, method, "no-cache", ka);
             }
-            if (method != "POST" || file == null) { Send(s, 404, "text/plain", new byte[0], null, method); return; }
+            if (method != "POST" || file == null) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
             switch (path)
             {
                 case "/api/star":
                     string on; q.TryGetValue("on", out on);
                     Storage.SetStar(file, on == "1");
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/analyze":
-                    if (!cfg.FeatReview) { SendJson(s, null); return; }
+                    if (!cfg.FeatReview) { SendJson(s, null, ka); return ka; }
                     ReviewJobs.Start(cfg, Sidecar(file));
-                    SendJson(s, "started");
-                    return;
+                    SendJson(s, "started", ka);
+                    return ka;
                 case "/api/reveal":
                     Process.Start("explorer.exe", "/select,\"" + file + "\"");
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/report":
                     var html = Path.Combine(ReviewDir(file), "review.html");
                     if (File.Exists(html)) Process.Start(html);
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/draw": // callouts drawn on the video, kept next to it
                     string dj = Encoding.UTF8.GetString(body);
                     System.Collections.ICollection parsed = null;
                     try { parsed = Json.Parse(dj) as System.Collections.ICollection; } catch { }
-                    if (parsed == null) { Send(s, 400, "text/plain", new byte[0], null, method); return; }
+                    if (parsed == null) { Send(s, 400, "text/plain", new byte[0], null, method, ka); return ka; }
                     if (parsed.Count == 0) { if (File.Exists(DrawFile(file))) File.Delete(DrawFile(file)); }
                     else File.WriteAllText(DrawFile(file), dj, new UTF8Encoding(false));
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/share":
                     ShareJob sj;
                     try { sj = Share.Start(cfg, file, Encoding.UTF8.GetString(body), Path.Combine(Root, "Shared"), CopyFile); }
-                    catch { Send(s, 400, "text/plain", new byte[0], null, method); return; }
-                    SendJson(s, sj == null ? null : sj.Id);
-                    return;
+                    catch { Send(s, 400, "text/plain", new byte[0], null, method, ka); return ka; }
+                    SendJson(s, sj == null ? null : sj.Id, ka);
+                    return ka;
                 case "/api/copyfile":
                     CopyFile(file);
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/snapshot": // PNG of a frame + drawing, for Discord
                     string at; q.TryGetValue("at", out at);
                     string cdir = Path.Combine(Root, "Callouts");
                     Directory.CreateDirectory(cdir);
                     string png = Path.Combine(cdir, Path.GetFileNameWithoutExtension(file) + "_" + new string((at ?? "0").Where(char.IsDigit).ToArray()) + ".png");
                     File.WriteAllBytes(png, body);
-                    SendJson(s, Id(png));
-                    return;
+                    SendJson(s, Id(png), ka);
+                    return ka;
                 case "/api/meta":
                     Dictionary<string, object> mp = null;
                     try { mp = Json.Parse(Encoding.UTF8.GetString(body)) as Dictionary<string, object>; } catch { }
-                    if (mp == null) { Send(s, 400, "text/plain", new byte[0], null, method); return; }
+                    if (mp == null) { Send(s, 400, "text/plain", new byte[0], null, method, ka); return ka; }
                     SetUserNote(file, Json.Str(mp, "title"), Json.Str(mp, "note"));
                     string nt, nn;
                     GetUserNote(file, out nt, out nn);
-                    SendJson(s, new Dictionary<string, object> { { "title", nt }, { "note", nn } });
-                    return;
+                    SendJson(s, new Dictionary<string, object> { { "title", nt }, { "note", nn } }, ka);
+                    return ka;
                 case "/api/delete": // to the Recycle Bin, never permanently
                     Storage.Recycle(file);
                     SetUserNote(file, "", "");
                     lock (meta) { if (meta.Remove(file)) SaveMetaLocked(); }
-                    SendJson(s, "ok");
-                    return;
+                    SendJson(s, "ok", ka);
+                    return ka;
             }
-            Send(s, 404, "text/plain", new byte[0], null, method);
+            Send(s, 404, "text/plain", new byte[0], null, method, ka);
+            return ka;
         }
 
         static readonly System.Text.RegularExpressions.Regex RecordedRx = new System.Text.RegularExpressions.Regex(@"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)", System.Text.RegularExpressions.RegexOptions.Compiled);

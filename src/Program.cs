@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("2.1.7.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.7.0")]
+[assembly: System.Reflection.AssemblyVersion("2.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.2.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "2.1.7";
+        public const string Version = "2.2.0";
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");

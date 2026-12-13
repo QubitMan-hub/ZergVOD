@@ -257,6 +257,11 @@ namespace ZergVOD
                 Check("Config.Load skips write when already current", c1.PlayerName == "AuditTest" && File.GetLastWriteTimeUtc(cfgTmp) == stamp0);
             }
             finally { try { File.Delete(cfgTmp); } catch { } }
+            // v2.2.0: fast first-frame VideoClock, lightweight default audio tracks, and ShowHud default
+            string vc = Recorder.VideoClock(DateTime.UtcNow);
+            Check("VideoClock uses fast 0.25s lead-in", vc.Contains("gte(t,0.25)"), vc);
+            var defCfg = new Config();
+            Check("New install defaults TrackTeamSpeak off and ShowHud on", !defCfg.TrackTeamSpeak && defCfg.TrackGame && defCfg.TrackDiscord && defCfg.TrackMic && defCfg.ShowHud);
         }
     }
 }

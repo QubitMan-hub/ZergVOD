@@ -836,7 +836,7 @@ namespace ZergVOD
         internal static string VideoClock(DateTime origin)
         {
             string epoch = (origin - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds.ToString("0.######", CultureInfo.InvariantCulture);
-            return ",select='gte(t,1)',setpts='if(eq(N,0),(time(0)-" + epoch + ")/TB,PREV_OUTPTS+PTS-PREV_INPTS)'";
+            return ",select='gte(t,0.25)',setpts='if(eq(N,0),(time(0)-" + epoch + ")/TB,PREV_OUTPTS+PTS-PREV_INPTS)'";
         }
         public bool Arm()
         {

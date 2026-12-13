@@ -421,7 +421,7 @@ function actions(confirming) {
   const a = $('#acts'); if (!a) return;
   a.innerHTML = confirming
     ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
-    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
+    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button><button class="btn" id="qclip" title="Instant 30s Discord clip around playhead (-20s/+10s) (C)">30s clip</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="csum" title="Copy Discord markdown VOD summary (notes, fights, silver & callouts)">Copy summary</button><button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
   if (confirming) { $('#yes').onclick = async () => {
       const id = cur.id;
       unloadMedia();
@@ -436,7 +436,90 @@ function actions(confirming) {
       }
     };
     $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); $('#keep').onclick = async () => { const targetId = cur.id, prev = !!cur.star, next = !prev; const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); try { await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); } catch (e) { if (it) it.star = prev; if (cur && cur.id === targetId) { cur.star = prev; actions(); } renderList(); } }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#qclip')) $('#qclip').onclick = () => quickClip(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); if ($('#csum')) $('#csum').onclick = () => copySummary(); $('#keep').onclick = async () => { const targetId = cur.id, prev = !!cur.star, next = !prev; const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); try { await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); } catch (e) { if (it) it.star = prev; if (cur && cur.id === targetId) { cur.star = prev; actions(); } renderList(); } }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+}
+
+let quickBusy = false;
+async function quickClip() {
+  const v = $('#v');
+  if (!cur || !v || quickBusy) return;
+  const total = v.duration || cur.dur || 0;
+  if (total < 1) { toast('Video still loading — try again in a second.'); return; }
+  const now = v.currentTime || 0;
+  const a = Math.max(0, now - 20);
+  const b = Math.min(total, Math.max(a + 1, now + 10));
+  const useTracks = audTrack > 0 ? [audTrack] : [0];
+  quickBusy = true;
+  const btn = $('#qclip'); if (btn) { btn.disabled = true; btn.textContent = 'Clipping...'; }
+  try {
+    const body = {start: a, end: b, tracks: useTracks, limitMB: 10, label: cur.title || '', freeze: false, height: v.videoHeight || 1080, overlays: []};
+    const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
+    if (id === 'err' || !id) { toast(id ? 'Could not start 30s clip.' : 'Already making a clip — wait for it to finish.'); return; }
+    toast('Clipping 30s for Discord...');
+    while (true) {
+      await new Promise(r => setTimeout(r, 400));
+      const st = await api('/api/sharejob?job=' + id).catch(() => null);
+      if (!st) return;
+      if (st.state === 'running' && btn) btn.textContent = `Clipping ${Math.round((st.progress || 0) * 100)}%`;
+      if (st.state === 'done') { toast(`30s clip copied (${size(st.bytes)}) — paste into Discord (Ctrl+V).`, 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'})); return; }
+      if (st.state !== 'running') { toast(st.error || 'Clip failed.'); return; }
+    }
+  } finally {
+    quickBusy = false;
+    const b2 = $('#qclip'); if (b2) { b2.disabled = false; b2.textContent = '30s clip'; }
+  }
+}
+
+async function copySummary() {
+  if (!cur) return;
+  const lines = [];
+  const title = cur.title || `${cur.kind === 'session' ? 'Session' : 'Clip'} · ${when(cur.name, cur.when)}`;
+  lines.push(`**${title}** (${mins(cur.dur)})`);
+  if (cur.note) lines.push(`> ${cur.note}`);
+  const rv = cur.review;
+  if (rv) {
+    const kd = `${rv.kills || 0}K / ${rv.deaths || 0}D`;
+    const fame = rv.fame ? ` · ${Number(rv.fame).toLocaleString()} fame` : '';
+    lines.push(`**Killboard:** ${kd}${fame}`);
+    if (rv.takeaways && rv.takeaways.length) {
+      for (const tk of rv.takeaways.slice(0, 4)) lines.push(`- ${tk}`);
+    }
+    if (rv.fights && rv.fights.length) {
+      lines.push('**Fights:**');
+      for (const f of rv.fights.slice(0, 12)) {
+        const w1 = f.me && f.me.weapon ? f.me.weapon : '';
+        const w2 = f.them && f.them.weapon ? f.them.weapon : '';
+        const match = w1 && w2 ? ` (${w1} vs ${w2})` : '';
+        const extra = f.sub ? ` · ${f.sub}` : '';
+        lines.push(`- \`${clock(f.t || 0)}\` **${f.kill ? 'Kill' : 'Death'}** ${f.who || ''}${match}${extra}`);
+      }
+    }
+  }
+  const draws = (cur.drawings || []).filter(m => m.shapes && m.shapes.length);
+  if (draws.length) {
+    lines.push('**Caller callouts:**');
+    for (const m of draws.slice(0, 15)) {
+      const desc = m.shapes.map(s => s.text || s.role || s.kind || s.tool).filter(Boolean).slice(0, 4).join(', ');
+      lines.push(`- \`${clock(m.t || 0)}\` ${desc || 'Drawing'}`);
+    }
+  }
+  const ch = (cur.chapters || []).filter(c => c.title && c.title !== 'Start' && !/^Kill:|^Death:/.test(c.title));
+  if (ch.length) {
+    lines.push('**Markers:**');
+    for (const c of ch.slice(0, 15)) lines.push(`- \`${clock(c.t || 0)}\` ${c.title}`);
+  }
+  const md = lines.join('\n');
+  try {
+    await navigator.clipboard.writeText(md);
+    toast('VOD summary copied — paste into Discord (Ctrl+V).');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = md; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('VOD summary copied — paste into Discord (Ctrl+V).'); }
+    catch { toast('Could not copy summary.'); }
+    ta.remove();
+  }
 }
 
 let audCtx = null, audGain = null, audTrack = 0, audVideoEl = null;
@@ -661,7 +744,7 @@ function tracks() {
   const box = $('#tracks'), names = cur.tracks || [], v = $('#v'), aud = $('#aud');
   audTrack = 0; audGain = null; audVideoEl = null; Mixer.stop();
   if (!box) return;
-  const hint = '<span class="keys-hint">J/K/L seek &middot; ,/. frame &middot; [/] speed &middot; D draw &middot; S share</span>';
+  const hint = '<span class="keys-hint">J/K/L seek &middot; ,/. frame &middot; [/] speed &middot; D draw &middot; S share &middot; C 30s clip</span>';
   if (names.length < 2) { box.innerHTML = hint; return; }
   const mixBtn = names.length > 2 ? `<button class="chip" id="mixBtn" aria-pressed="false" title="Mix multiple audio tracks with individual volume sliders">Mixer</button>` : '';
   box.innerHTML = `<span>Audio</span><div class="seg" role="group" aria-label="Audio track">` +
@@ -1256,6 +1339,7 @@ const Ink = (() => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (k === 'd' && feat('draw')) { enter(); e.preventDefault(); }
       else if (k === 's') { Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); }
+      else if (k === 'c') { quickClip(); e.preventDefault(); }
       else if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
       else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
       else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
