@@ -37,9 +37,9 @@ jobs:
           Get-Content $out
           if ($p.ExitCode -ne 0) { Write-Error "self-tests failed: not releasing"; exit 1 }
 
-      - name: Authenticode sign via SignPath (optional until SignPath secrets are configured)
+      - name: Authenticode sign via SignPath (enabled once vars.SIGNPATH_ORG_ID & secrets.SIGNPATH_API_TOKEN are set)
         id: signpath
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
