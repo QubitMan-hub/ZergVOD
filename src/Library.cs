@@ -686,6 +686,7 @@ namespace ZergVOD
             switch (path)
             {
                 case "/":
+                    Updater.CheckSoon(cfg, false);
                     Send(s, 200, "text/html; charset=utf-8", Page(), "Content-Security-Policy: default-src 'self'; img-src 'self' https://render.albiononline.com data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n", method, ka);
                     return ka;
                 case "/favicon.png":
@@ -814,6 +815,16 @@ namespace ZergVOD
                     if (Recording()) { SendJson(s, "Stop recording first (" + cfg.HotkeyToggleSession + "), then update.", ka); return ka; }
                     Updater.Install(cfg, Quit);
                     SendJson(s, "ok", ka);
+                    return ka;
+                case "/api/checkupdate":
+                    if (method != "POST") { SendJson(s, new Dictionary<string, object> { { "result", "latest" } }, ka); return ka; }
+                    string chk = Updater.CheckNow(cfg);
+                    SendJson(s, new Dictionary<string, object>
+                    {
+                        { "result", chk },
+                        { "app", Program.Version },
+                        { "update", Updater.Latest == null ? null : new Dictionary<string, object> { { "version", Updater.Latest }, { "status", Updater.Status }, { "notes", Updater.Notes } } }
+                    }, ka);
                     return ka;
                 case "/api/settings":
                     if (method == "POST") onUi(OpenSettings);

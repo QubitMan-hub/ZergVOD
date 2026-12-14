@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("3.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.0.2.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "3.0.1";
+        public const string Version = "3.0.2";
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
@@ -241,6 +241,7 @@ namespace ZergVOD
                 miStatus, new ToolStripMenuItem("Recordings", null, (s, e) => OpenRecordings(null)) { Font = boldMenuFont },
                 new ToolStripSeparator(), miClip, miSession, miMarker, miActivity, new ToolStripSeparator(), miArm,
                 new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings()),
+                new ToolStripMenuItem("Check for updates", null, (s, e) => CheckUpdatesNow()),
                 new ToolStripSeparator(),
                 new ToolStripMenuItem("Exit", null, (s, e) => Quit()) });
             menu.Opening += (s, e) => RefreshMenu();
@@ -314,7 +315,26 @@ namespace ZergVOD
 
         public void OpenRecordings(string select)
         {
+            Updater.CheckSoon(cfg, false);
             try { lib.Open(select); } catch (Exception e) { Log.Info("recordings: " + e); Toast("Couldn't open Recordings: " + e.Message, true); }
+        }
+
+        void CheckUpdatesNow()
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string res = Updater.CheckNow(cfg);
+                ui.Post(__ =>
+                {
+                    if (res.StartsWith("update:"))
+                    {
+                        Toast("ZergVOD " + res.Substring(7) + " is available! Opening Recordings to update.", false);
+                        OpenRecordings(null);
+                    }
+                    else if (res.StartsWith("error:")) Toast("Couldn't check for updates (" + res.Substring(6) + ").", true);
+                    else Toast("ZergVOD " + Program.Version + " is already up to date.", false);
+                }, null);
+            });
         }
 
         void Toast(string msg, bool error)

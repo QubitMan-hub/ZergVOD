@@ -123,7 +123,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .store .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
 .store.full .bar i{background:var(--death)}
 .head-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 12px}.head-row h1{margin:0}.head-acts{display:flex;align-items:center;gap:4px}
-.linkbtn{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}.linkbtn:hover{background:var(--hover);color:var(--fg)}.linkbtn[aria-pressed=true]{color:var(--fg);background:var(--sel)}
+.linkbtn{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}.linkbtn:hover{background:var(--hover);color:var(--fg)}.linkbtn[aria-pressed=true]{color:var(--fg);background:var(--sel)}.linkbtn.has-upd{color:var(--accent);font-weight:600}
 .star{color:var(--accent)}
 .btn[aria-pressed=true]{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
 .talk{position:relative;margin:4px 0 0;border-radius:6px;background:var(--side);border:1px solid var(--line);padding:6px 0}
@@ -239,7 +239,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 <body>
 <aside>
   <div class="side-head">
-    <div class="head-row"><h1>Recordings</h1><div class="head-acts"><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div></div>
+    <div class="head-row"><h1>Recordings</h1><div class="head-acts"><button class="linkbtn" id="statsBtn" hidden aria-pressed="false" title="Your kills and deaths across sessions">Stats</button><button class="linkbtn" id="chkUpdBtn" title="Check for ZergVOD updates now">Updates</button><button class="linkbtn" id="setBtn" title="Recording, hotkeys, Albion features and storage">Settings</button></div></div>
     <div class="seg" role="group" aria-label="Filter">
       <button data-f="all" aria-pressed="true">All</button><button data-f="session" aria-pressed="false">Sessions</button><button data-f="clip" aria-pressed="false">Clips</button><button data-f="fav" aria-pressed="false" title="Favourites (kept recordings)">&#9733;</button>
     </div>
@@ -2138,7 +2138,11 @@ async function refresh(force) {
 
 let appVer = null, skipUpd = null, updating = false;
 function showUpdate() {
-  const u = state.update, box = $('#upd');
+  const u = state.update, box = $('#upd'), btn = $('#chkUpdBtn');
+  if (btn) {
+    btn.classList.toggle('has-upd', !!u);
+    if (!btn.disabled) btn.textContent = u ? 'Update!' : 'Updates';
+  }
   if (!u || u.version === skipUpd) { box.hidden = true; return; }
   box.hidden = false;
   $('#updT').textContent = 'ZergVOD ' + u.version + ' is out';
@@ -2152,6 +2156,27 @@ function showUpdate() {
 }
 $('#updGo').onclick = async () => { const r = await api('/api/update', {method: 'POST'}); if (r !== 'ok') { toast(r); return; } updating = true; showUpdate(); };
 $('#updLater').onclick = () => { skipUpd = state.update && state.update.version; $('#upd').hidden = true; };
+$('#chkUpdBtn').onclick = async () => {
+  const btn = $('#chkUpdBtn'); if (!btn || btn.disabled) return;
+  btn.disabled = true; btn.textContent = 'Checking...';
+  try {
+    const r = await api('/api/checkupdate', {method: 'POST'});
+    if (r && r.update) {
+      state.update = r.update;
+      skipUpd = null;
+      showUpdate();
+    } else if (r && r.result && r.result.indexOf('error:') === 0) {
+      toast('Couldn\'t check for updates (' + r.result.slice(6) + ').');
+    } else {
+      toast('You\'re on the latest version (v' + ((r && r.app) || appVer || '') + ').');
+    }
+  } catch (e) {
+    toast('Couldn\'t check for updates.');
+  } finally {
+    btn.disabled = false;
+    showUpdate();
+  }
+};
 let polling = false, lastAccent = '', lastStore = '';
 function applyAccent(hex) {
   if (!hex || hex === lastAccent) return;

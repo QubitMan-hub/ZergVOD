@@ -52,24 +52,60 @@ namespace ZergVOD
         public static string Latest;   // newer version on GitHub, or null
         public static string Notes;    // short release notes shown in the Recordings update card
         public static string Status = ""; // "", "downloading", "error: ..."
+        public static string LastError;
         static string exeUrl, shaUrl, sigUrl;
-        static int installing;
+        static int installing, checking;
+        static DateTime lastCheckUtc = DateTime.MinValue;
 
         public static void Start(Config cfg)
         {
             new Thread(() =>
             {
-                Thread.Sleep(15000); // let the app settle first
+                Thread.Sleep(3000); // let the app settle first
                 while (true)
                 {
                     if (cfg.CheckUpdates) Check(cfg);
-                    Thread.Sleep(TimeSpan.FromHours(6));
+                    Thread.Sleep(TimeSpan.FromHours(1));
                 }
             }) { IsBackground = true, Name = "updates", Priority = ThreadPriority.BelowNormal }.Start();
         }
 
+        /// Triggers a non-blocking update check (e.g. when Recordings opens), throttled to once every 5 minutes
+        /// unless force is true so GitHub's public API rate limit is respected.
+        public static void CheckSoon(Config cfg, bool force)
+        {
+            if (cfg == null) return;
+            if (!force && !cfg.CheckUpdates) return;
+            if (Latest != null) return;
+            if (!force && (DateTime.UtcNow - lastCheckUtc).TotalMinutes < 5) return;
+            if (Interlocked.CompareExchange(ref checking, 1, 0) != 0) return;
+            new Thread(() =>
+            {
+                try { Check(cfg); }
+                finally { Interlocked.Exchange(ref checking, 0); }
+            }) { IsBackground = true, Name = "update-check", Priority = ThreadPriority.BelowNormal }.Start();
+        }
+
+        /// Runs an immediate check (called by the manual "Updates" button / tray item).
+        public static string CheckNow(Config cfg)
+        {
+            if (cfg == null) return "error: missing config";
+            if (Latest != null) return "update:" + Latest;
+            // Guard against rapid button mashing while still allowing a fresh check after 8 seconds
+            if ((DateTime.UtcNow - lastCheckUtc).TotalSeconds >= 8 && Interlocked.CompareExchange(ref checking, 1, 0) == 0)
+            {
+                try { Check(cfg); }
+                finally { Interlocked.Exchange(ref checking, 0); }
+            }
+            if (Latest != null) return "update:" + Latest;
+            if (!string.IsNullOrEmpty(LastError)) return "error:" + LastError;
+            return "latest";
+        }
+
         static void Check(Config cfg)
         {
+            lastCheckUtc = DateTime.UtcNow;
+            LastError = null;
             try
             {
                 var req = Http.Request(cfg, Api);
@@ -98,7 +134,7 @@ namespace ZergVOD
                 lock (gate) { exeUrl = exe; shaUrl = sha; sigUrl = sig; Notes = notes; Latest = tag; }
                 Log.Info("update available: " + tag);
             }
-            catch (Exception e) { Log.Info("update check: " + e.Message); }
+            catch (Exception e) { LastError = e.Message; Log.Info("update check: " + e.Message); }
         }
 
         internal static string SummarizeNotes(string body)
