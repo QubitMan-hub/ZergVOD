@@ -459,7 +459,9 @@ namespace ZergVOD
         void ApplyDcBlock(ref float l, ref float r)
         {
             if (!dcBlock) return;
-            const float R = 0.997f;
+            // ~80 Hz 1st-order high-pass at 48 kHz: removes analog mic DC bias, 50/60 Hz hum, and PC fan rumble
+            // without touching human voice fundamentals (~85+ Hz).
+            const float R = 0.9896f;
             float yl = l - dcInL + R * dcOutL;
             dcInL = l; dcOutL = yl; l = yl;
             float yr = r - dcInR + R * dcOutR;
@@ -1076,6 +1078,74 @@ namespace ZergVOD
         }
     }
 
+    /// Lightweight adaptive soft noise gate for open microphones: learns steady headset/preamp static floor
+    /// and smoothly attenuates it by ~34 dB while idle, opening in ~5 ms the instant the player speaks.
+    class MicGate
+    {
+        double floor = 0.006;   // initial ambient floor estimate (~-44 dBFS)
+        double gain = 0.02;     // current smooth linear gain (0.02 = -34 dB idle attenuation)
+        double winMin = 1.0;
+        int winBlocks;
+        int holdBlocks;
+        const double MinFloor = 0.001;  // -60 dBFS
+        const double MaxFloor = 0.045;  // -27 dBFS (covers loud analog headset hiss without eating speech)
+        const double IdleGain = 0.02;   // -34 dB soft floor (no abrupt digital silence clicks)
+        const int HoldCount = 22;       // 22 * 20 ms = 440 ms hold across natural pauses between words
+        const double AttackStep = 1.0 / 240.0;   // ~5 ms attack at 48 kHz
+        const double ReleaseStep = 1.0 / 8640.0; // ~180 ms smooth fade-out at 48 kHz
+
+        public void Process(byte[] pcm, int bytes)
+        {
+            if (pcm == null || bytes < 4) return;
+            int frames = bytes >> 2;
+            double sum = 0;
+            for (int i = 0; i + 1 < bytes; i += 2)
+            {
+                double s = (short)(pcm[i] | (pcm[i + 1] << 8)) / 32768.0;
+                sum += s * s;
+            }
+            double rms = Math.Sqrt(sum / (frames * 2));
+
+            // Track minimum energy over rolling 0.5 s windows so even loud steady -30 dB analog static
+            // is learned quickly while intermittent human speech never pulls the floor up.
+            if (rms < winMin) winMin = rms;
+            winBlocks++;
+            if (winBlocks >= 25) // 25 * 20 ms = 500 ms
+            {
+                double clamped = Math.Max(MinFloor, Math.Min(MaxFloor, winMin));
+                floor = clamped < floor ? floor * 0.55 + clamped * 0.45 : floor * 0.45 + clamped * 0.55;
+                winMin = 1.0;
+                winBlocks = 0;
+            }
+            else if (rms < floor)
+            {
+                floor = Math.Max(MinFloor, floor * 0.90 + rms * 0.10);
+            }
+
+            double openThresh = Math.Max(0.008, floor * 2.3);
+            double closeThresh = Math.Max(0.005, floor * 1.6);
+            if (rms >= openThresh) holdBlocks = HoldCount;
+            else if (holdBlocks > 0 && rms >= closeThresh) holdBlocks = Math.Max(holdBlocks, HoldCount / 2);
+            else if (holdBlocks > 0) holdBlocks--;
+
+            double target = holdBlocks > 0 ? 1.0 : IdleGain;
+            double g = gain;
+            for (int i = 0; i + 3 < bytes; i += 4)
+            {
+                if (g < target) { g += AttackStep; if (g > target) g = target; }
+                else if (g > target) { g -= ReleaseStep; if (g < target) g = target; }
+                if (g < 0.999)
+                {
+                    int sl = (int)Math.Round((short)(pcm[i] | (pcm[i + 1] << 8)) * g);
+                    int sr = (int)Math.Round((short)(pcm[i + 2] | (pcm[i + 3] << 8)) * g);
+                    pcm[i] = (byte)sl; pcm[i + 1] = (byte)(sl >> 8);
+                    pcm[i + 2] = (byte)sr; pcm[i + 3] = (byte)(sr >> 8);
+                }
+            }
+            gain = g;
+        }
+    }
+
     /// Owns the capture sources and paces active tracks into ffmpeg pipes.
     /// Turning off unused isolated tracks skips both WASAPI capture and AAC encoding, cutting CPU and file size.
     class AudioEngine
@@ -1084,6 +1154,7 @@ namespace ZergVOD
         public static readonly string[] TrackNames = { "Mix (all + mic)", "Albion", "Discord", "TeamSpeak", "Mic" };
         readonly CaptureSource sys, game, discord, ts, mic;
         readonly PipeOut pSys, pGame, pDis, pTs, pMic;
+        readonly MicGate micGate = new MicGate();
         readonly bool micInMix, vad;
         readonly int systemAdvanceFrames, gameAdvanceFrames;
         readonly int micScaleQ12, sysScaleQ12; // Q12 fixed-point gain (4096 = 0 dB); 0 extra CPU at default 0 dB
@@ -1222,7 +1293,11 @@ namespace ZergVOD
                     gotMic = mic.Buffer.Read(bMic, written);
                 }
 
-                if (gotMic && bMic != null && micScaleQ12 != 4096) ApplyGain(bMic, bytes, micScaleQ12);
+                if (gotMic && bMic != null)
+                {
+                    if (micScaleQ12 != 4096) ApplyGain(bMic, bytes, micScaleQ12);
+                    micGate.Process(bMic, bytes);
+                }
                 if (sysScaleQ12 != 4096) ApplyGain(bSys, bytes, sysScaleQ12);
                 if (micInMix && gotMic && bMic != null)
                 {

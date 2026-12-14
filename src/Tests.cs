@@ -398,6 +398,33 @@ namespace ZergVOD
             byte[] o24 = c24.ConvertBytes(raw24, 4096, out nf24);
             short tailDc = (short)(o24[(nf24 - 1) * 4] | (o24[(nf24 - 1) * 4 + 1] << 8));
             Check("PcmConverter 24-bit PCM + mic DC blocker removes constant DC bias", nf24 == 4096 && Math.Abs(tailDc) < 200, "tail=" + tailDc);
+
+            // v3.0.7: MicGate adapts to loud -30 dB analog headset static hiss and opens immediately on speech
+            var mg = new MicGate();
+            byte[] hissBlk = new byte[960 * 4];
+            byte[] speechBlk = new byte[960 * 4];
+            for (int k = 0; k < 120; k++) // 2.4 s of steady -30 dBFS static hiss (amp ~1000)
+            {
+                for (int i = 0; i < 960; i++)
+                {
+                    short h = (short)(((i + k) % 2 == 0 ? 1 : -1) * 1000);
+                    hissBlk[i * 4] = (byte)h; hissBlk[i * 4 + 1] = (byte)(h >> 8);
+                    hissBlk[i * 4 + 2] = (byte)h; hissBlk[i * 4 + 3] = (byte)(h >> 8);
+                }
+                mg.Process(hissBlk, hissBlk.Length);
+            }
+            short gatedHiss = Math.Abs((short)(hissBlk[(959) * 4] | (hissBlk[(959) * 4 + 1] << 8)));
+            Check("MicGate learns and attenuates loud -30 dB steady static hiss", gatedHiss < 60, "gatedHiss=" + gatedHiss);
+            for (int i = 0; i < 960; i++)
+            {
+                short sp = (short)(Math.Sin(2.0 * Math.PI * 300.0 * i / 48000.0) * 12000);
+                speechBlk[i * 4] = (byte)sp; speechBlk[i * 4 + 1] = (byte)(sp >> 8);
+                speechBlk[i * 4 + 2] = (byte)sp; speechBlk[i * 4 + 3] = (byte)(sp >> 8);
+            }
+            mg.Process(speechBlk, speechBlk.Length);
+            int speechPeak = 0;
+            for (int i = 480; i < 960; i++) speechPeak = Math.Max(speechPeak, Math.Abs((short)(speechBlk[i * 4] | (speechBlk[i * 4 + 1] << 8))));
+            Check("MicGate opens within 10 ms on speech without clipping volume", speechPeak > 11500, "speechPeak=" + speechPeak);
         }
     }
 }
