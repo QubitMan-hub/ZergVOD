@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v3.0.6</a></b> &middot; Windows 10/11 (64-bit) &middot; ~570 KB single exe &middot; Steam, Native &amp; Epic</sub><br>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v3.0.7</a></b> &middot; Windows 10/11 (64-bit) &middot; ~570 KB single exe &middot; Steam, Native &amp; Epic</sub><br>
   <sub><a href="https://youtu.be/1OVthujn9Us"><b>Watch the 60s demo on YouTube</b></a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
