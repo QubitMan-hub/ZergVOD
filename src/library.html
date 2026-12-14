@@ -217,8 +217,10 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .fs-hud .fbtn:hover{background:rgba(255,255,255,.12)}
 .fs-hud .fbtn[aria-pressed=true]{background:var(--accent);color:var(--accent-fg);font-weight:600}
 .fs-hud .fbtn svg.i{width:17px;height:17px}
-.fs-vol{display:inline-flex;align-items:center;gap:4px;flex:none}
-.fs-vol input[type=range]{width:58px;accent-color:var(--accent);cursor:pointer}
+.fs-vol{display:inline-flex;align-items:center;flex:none}
+.fs-vol-box{width:0;overflow:hidden;opacity:0;display:inline-flex;align-items:center;transition:width .16s ease,opacity .14s ease,margin-left .16s ease}
+.fs-vol:hover .fs-vol-box,.fs-vol:focus-within .fs-vol-box,.fs-vol.open .fs-vol-box{width:68px;opacity:1;margin-left:4px}
+.fs-vol input[type=range]{width:66px;height:4px;accent-color:var(--accent);cursor:pointer;margin:0}
 .fs-scrub{position:relative;flex:1;height:22px;display:flex;align-items:center;cursor:pointer;touch-action:none;min-width:80px}
 .fs-scrub .track{position:relative;width:100%;height:5px;border-radius:999px;background:rgba(255,255,255,.22);overflow:visible;transition:height .1s}
 .fs-scrub:hover .track{height:7px}
@@ -686,7 +688,7 @@ const Zoom = (() => {
 
 // ---------- Fullscreen Player + Floating Draw & Playback HUD ----------
 const Fs = (() => {
-  let on = false, barHidden = false, idleTimer = 0, osdTimer = 0, scrubbing = false;
+  let on = false, barHidden = false, idleTimer = 0, osdTimer = 0, scrubbing = false, volDrag = false;
   let lastClickAt = 0, lastClickX = 0, lastClickY = 0, preClickPaused = true;
   const pl = () => $('#pl'), v = () => $('#v'), hud = () => $('#fsHud');
   const PLAY_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z" fill="currentColor" stroke="none"/></svg>';
@@ -708,7 +710,7 @@ const Fs = (() => {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       const p2 = pl(), vid = v();
-      if (p2 && on && !Ink.on && vid && !vid.paused && !scrubbing) p2.classList.add('hud-idle');
+      if (p2 && on && !Ink.on && vid && !vid.paused && !scrubbing && !volDrag) p2.classList.add('hud-idle');
     }, 2200);
   }
 
@@ -728,9 +730,10 @@ const Fs = (() => {
     if (fd) fd.style.left = pct;
     if (ft) ft.textContent = `${clock(curT)} / ${clock(D)}`;
     if (fp) fp.innerHTML = vid.paused ? PLAY_SVG : PAUSE_SVG;
-    const fm = $('#fsMute');
+    const fm = $('#fsMute'), fv = $('#fsVol');
     const isMuted = vid.muted || vid.volume === 0;
     if (fm) fm.innerHTML = isMuted ? MUTE_SVG : VOL_SVG;
+    if (fv && !volDrag) fv.value = String(Math.round((vid.muted ? 0 : vid.volume) * 100));
     const fdBtn = $('#fsDrawBtn');
     if (fdBtn) { fdBtn.setAttribute('aria-pressed', String(Ink.on)); fdBtn.textContent = Ink.on ? 'Done' : 'Draw'; }
     const hb = $('#fsHideBar'); if (hb) hb.hidden = !Ink.on;
@@ -742,7 +745,7 @@ const Fs = (() => {
     const h = hud(), vid = v(); if (!h || !vid) return;
     h.innerHTML = `
       <button class="fbtn" id="fsPlay" title="Play / Pause (Space)"></button>
-      <button class="fbtn" id="fsMute" title="Mute / Unmute (M)"></button>
+      <span class="fs-vol" id="fsVolWrap"><button class="fbtn" id="fsMute" title="Mute / Unmute (M)"></button><span class="fs-vol-box"><input type="range" id="fsVol" min="0" max="100" value="${Math.round((vid.muted ? 0 : vid.volume) * 100)}" aria-label="Volume" title="Drag to adjust volume"></span></span>
       <div class="fs-scrub" id="fsScrub"><div class="track"><div class="fbar" id="fsBar"></div><div class="fdot" id="fsDot"></div></div><span class="fs-tip" id="fsTip">0:00</span></div>
       <span class="fs-time" id="fsTime">0:00 / 0:00</span>
       <button class="fbtn" id="fsSpd" title="Playback speed ([ / ])">1x</button>
@@ -751,7 +754,26 @@ const Fs = (() => {
       ${feat('draw') ? '<button class="fbtn" id="fsHideBar" hidden aria-pressed="false" title="Hide/show drawing toolbar (H)">Hide bar</button>' : ''}
       <button class="fbtn" id="fsExit" title="Exit fullscreen (F / Esc)"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>`;
     $('#fsPlay').onclick = () => { if (Ink.on) Ink.exit(); togglePlay(); updateHud(); wake(); };
-    $('#fsMute').onclick = () => { vid.muted = !vid.muted; osd(vid.muted ? MUTE_SVG + 'Muted' : VOL_SVG + Math.round(vid.volume * 100) + '%'); updateHud(); wake(); };
+    $('#fsMute').onclick = () => {
+      if (vid.muted || vid.volume === 0) { vid.muted = false; if (vid.volume === 0) vid.volume = 1; }
+      else vid.muted = true;
+      osd(vid.muted ? MUTE_SVG + 'Muted' : VOL_SVG + Math.round(vid.volume * 100) + '%');
+      updateHud(); wake();
+    };
+    const fv = $('#fsVol'), fw = $('#fsVolWrap');
+    if (fv) {
+      fv.addEventListener('pointerdown', () => { volDrag = true; if (fw) fw.classList.add('open'); wake(); });
+      const endVol = () => { volDrag = false; if (fw) fw.classList.remove('open'); wake(); };
+      fv.addEventListener('pointerup', endVol);
+      fv.addEventListener('pointercancel', endVol);
+      fv.addEventListener('change', endVol);
+      fv.oninput = e => {
+        const val = (+e.target.value) / 100;
+        vid.volume = val;
+        vid.muted = val === 0;
+        updateHud(); wake();
+      };
+    }
     $('#fsSpd').onclick = () => {
       const spds = [1, 0.5, 0.25, 2];
       const i = spds.findIndex(x => Math.abs(x - vid.playbackRate) < 0.05);
