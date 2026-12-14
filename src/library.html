@@ -638,7 +638,7 @@ const Zoom = (() => {
     p.classList.toggle('zoomed', z > 1);
     const pctZoom = Math.round(z * 100) + '%';
     const lbl = $('#zoomLbl'); if (lbl) lbl.textContent = pctZoom;
-    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + pctZoom; flbl.setAttribute('aria-pressed', String(z > 1.01)); }
+    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + pctZoom; flbl.hidden = z <= 1.01; }
   }
   function set(nz, cx, cy) {
     const p = pl(); if (!p) return;
@@ -723,40 +723,30 @@ const Fs = (() => {
     if (fd) fd.style.left = pct;
     if (ft) ft.textContent = `${clock(curT)} / ${clock(D)}`;
     if (fp) fp.innerHTML = vid.paused ? PLAY_SVG : PAUSE_SVG;
-    const fm = $('#fsMute'), fv = $('#fsVol');
+    const fm = $('#fsMute');
     const isMuted = vid.muted || vid.volume === 0;
     if (fm) fm.innerHTML = isMuted ? MUTE_SVG : VOL_SVG;
-    if (fv && document.activeElement !== fv) fv.value = String(Math.round((vid.muted ? 0 : vid.volume) * 100));
     const fdBtn = $('#fsDrawBtn');
-    if (fdBtn) { fdBtn.setAttribute('aria-pressed', String(Ink.on)); fdBtn.textContent = Ink.on ? 'Done drawing (D)' : 'Draw (D)'; }
+    if (fdBtn) { fdBtn.setAttribute('aria-pressed', String(Ink.on)); fdBtn.textContent = Ink.on ? 'Done' : 'Draw'; }
     const hb = $('#fsHideBar'); if (hb) hb.hidden = !Ink.on;
-    const spd = $('#fsSpd'); if (spd) { const r = vid.playbackRate || 1; spd.textContent = 'Speed ' + r + 'x'; spd.setAttribute('aria-pressed', String(Math.abs(r - 1) > 0.05)); }
-    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + Math.round(Zoom.scale * 100) + '%'; flbl.setAttribute('aria-pressed', String(Zoom.scale > 1.01)); }
+    const spd = $('#fsSpd'); if (spd) { const r = vid.playbackRate || 1; spd.textContent = r + 'x'; spd.setAttribute('aria-pressed', String(Math.abs(r - 1) > 0.05)); }
+    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + Math.round(Zoom.scale * 100) + '%'; flbl.hidden = Zoom.scale <= 1.01; }
   }
 
   function renderHud() {
     const h = hud(), vid = v(); if (!h || !vid) return;
     h.innerHTML = `
-      <button class="fbtn" id="fsPlay" title="Play / Pause (Space / K)"></button>
-      <button class="fbtn" id="fsBack" title="Back 5s (Left / J)">-5s</button>
-      <button class="fbtn" id="fsFwd" title="Forward 5s (Right / L)">+5s</button>
-      <button class="fbtn" id="fsFPrev" title="Previous frame (,)">&lsaquo;</button>
-      <button class="fbtn" id="fsFNext" title="Next frame (.)">&rsaquo;</button>
+      <button class="fbtn" id="fsPlay" title="Play / Pause (Space)"></button>
+      <button class="fbtn" id="fsMute" title="Mute / Unmute (M)"></button>
       <div class="fs-scrub" id="fsScrub"><div class="track"><div class="fbar" id="fsBar"></div><div class="fdot" id="fsDot"></div></div><span class="fs-tip" id="fsTip">0:00</span></div>
       <span class="fs-time" id="fsTime">0:00 / 0:00</span>
-      <span class="fs-vol"><button class="fbtn" id="fsMute" title="Mute / Unmute (M)"></button><input type="range" id="fsVol" min="0" max="100" value="${Math.round((vid.muted ? 0 : vid.volume) * 100)}" aria-label="Volume"></span>
-      <button class="fbtn" id="fsSpd" title="Click to change playback speed ([ / ])">Speed 1x</button>
-      <button class="fbtn" id="fsZoomLbl" title="Ctrl+Scroll to zoom in, click to reset (0)">Zoom 100%</button>
-      ${feat('draw') ? '<button class="fbtn" id="fsDrawBtn" aria-pressed="false" title="Toggle drawing tools (D)">Draw (D)</button>' : ''}
-      ${feat('draw') ? '<button class="fbtn" id="fsHideBar" hidden aria-pressed="false" title="Hide/show drawing toolbar (H)">Hide bar (H)</button>' : ''}
+      <button class="fbtn" id="fsSpd" title="Playback speed ([ / ])">1x</button>
+      <button class="fbtn" id="fsZoomLbl" hidden aria-pressed="true" title="Reset zoom (0)">Zoom 100%</button>
+      ${feat('draw') ? '<button class="fbtn" id="fsDrawBtn" aria-pressed="false" title="Draw (D)">Draw</button>' : ''}
+      ${feat('draw') ? '<button class="fbtn" id="fsHideBar" hidden aria-pressed="false" title="Hide/show drawing toolbar (H)">Hide bar</button>' : ''}
       <button class="fbtn" id="fsExit" title="Exit fullscreen (F / Esc)"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>`;
     $('#fsPlay').onclick = () => { if (Ink.on) Ink.exit(); togglePlay(); updateHud(); wake(); };
-    $('#fsBack').onclick = () => { vid.currentTime = Math.max(0, vid.currentTime - 5); osd('-5s'); updateHud(); wake(); };
-    $('#fsFwd').onclick = () => { vid.currentTime = Math.min(dur(), vid.currentTime + 5); osd('+5s'); updateHud(); wake(); };
-    $('#fsFPrev').onclick = () => { vid.pause(); vid.currentTime = Math.max(0, vid.currentTime - 1 / 60); Pov.sync(true); updateHud(); wake(); };
-    $('#fsFNext').onclick = () => { vid.pause(); vid.currentTime = Math.min(dur(), vid.currentTime + 1 / 60); Pov.sync(true); updateHud(); wake(); };
     $('#fsMute').onclick = () => { vid.muted = !vid.muted; osd(vid.muted ? MUTE_SVG + 'Muted' : VOL_SVG + Math.round(vid.volume * 100) + '%'); updateHud(); wake(); };
-    $('#fsVol').oninput = e => { const val = (+e.target.value) / 100; vid.volume = val; vid.muted = val === 0; updateHud(); wake(); };
     $('#fsSpd').onclick = () => {
       const spds = [1, 0.5, 0.25, 2];
       const i = spds.findIndex(x => Math.abs(x - vid.playbackRate) < 0.05);
