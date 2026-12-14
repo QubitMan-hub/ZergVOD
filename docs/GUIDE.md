@@ -11,7 +11,7 @@ Everything in detail. The short version is in the [README](../README.md).
    ```
 
 2. **Run it.** The first time, it asks your **character name**, **server**, and how much disk it may use (a suggestion is filled in).
-   - **FFmpeg:** If FFmpeg isn't installed yet, click **Install FFmpeg (one click)** right in the welcome window — ZergVOD downloads the official FFmpeg essentials build automatically into `%LOCALAPPDATA%\ZergVOD\ffmpeg\bin` with live progress and no admin prompt (or run `winget install Gyan.FFmpeg` / click **Locate...** if you already have FFmpeg 8.1+).
+   - **FFmpeg:** If FFmpeg isn't installed yet, click **Install FFmpeg (one click)** right in the welcome window. ZergVOD downloads the official FFmpeg essentials build automatically into `%LOCALAPPDATA%\ZergVOD\ffmpeg\bin` with live progress and no admin prompt (or run `winget install Gyan.FFmpeg` / click **Locate...** if you already have FFmpeg 8.1+).
    - **Desktop shortcut:** When run from `Downloads`, ZergVOD offers to install itself into `%LOCALAPPDATA%\Programs\ZergVOD` and add Desktop + Start Menu shortcuts so you can delete the downloaded file safely. Uncheck it (or put `ZergVOD.exe` in your own folder) to stay 100% portable.
 3. Click **Start** to finish setup. Everything else has a sensible default, and the optional features are off until you turn them on. The window follows your Windows light/dark theme and accent colour.
 
@@ -36,19 +36,20 @@ Requires Windows 10 version 2004 or later, or Windows 11 (needed for per-app aud
 
 All your clips and sessions in one place, newest first, grouped by day. Pick one to play it, with its analysis right underneath:
 
-- **Audio tracks & live Mixer:** switch instantly between Mix, Albion, Discord, TeamSpeak and Mic while watching (audio-only `.m4a` extraction, cached per track), or click **Mixer** to mute and balance every track live (0–150%).
-- **Interactive timeline bar:** colour-coded ticks under the video for every kill (green), death (red), callout (gold), and marker (blue) — click anywhere to seek, or drag the `[a, b]` trim handles directly when **Share** is open.
+- **Audio tracks & live Mixer:** switch instantly between Mix, Albion, Discord, TeamSpeak and Mic while watching (audio-only `.m4a` extraction, cached per track), or click **Mixer** to mute and balance every track live (0 to 150%).
+- **Interactive timeline bar:** colour-coded ticks under the video for every kill (green), death (red), loud engage call spike (orange), callout (gold), and marker (blue). Click anywhere to seek, or drag the trim handles directly when **Share** is open.
+- **Fullscreen VOD player (`F`):** click the fullscreen icon in the top-right of the video (or press `F`) for a minimal player with full drawing tools, hover scrub timestamps, smooth `Ctrl+Scroll` / trackpad pinch zoom (up to 400%), and `0.25x` to `2x` playback speed.
 - **Search, custom titles & notes:** filter the sidebar by title, date, note, opponent, or weapon (`/` focuses search), rename any recording inline, and jot fight notes right under the video.
-- **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it. The fight you are watching is highlighted as it plays.
+- **Review under the video:** score, takeaways and every fight. Click a fight to jump to 3 s before it, or click **Regear Proof** on any death for a stamped `<10 MB` Discord clip + regear card.
 - **Markers** from Alt+F8 are listed and clickable.
-- **Show in folder**, **Keep / Favourite** and **Delete**. Right-click any video in the sidebar to **Favourite** (star — protects it from automatic clean-up, filterable with the **★** tab), **Show in folder**, or **Delete** (moves the video, its review, and its drawings to the Recycle Bin).
+- **Minimal actions:** **Share**, **Draw**, **★ Keep**, and **…** (30s clip, Compare second POV, Copy Discord summary, Show in folder, Delete). Right-click any video in the sidebar to **Favourite** (star protects it from auto-cleanup, filterable with the **★** tab), **Show in folder**, or **Delete** (moves the video, its review, and its drawings to the Recycle Bin).
 - **Storage meter** at the top: how much ZergVOD uses against its limit.
 
 The window opens in Microsoft Edge's app mode, which ships with Windows, so ZergVOD itself stays a small exe with no browser engine bundled. It is served by a tiny server inside ZergVOD that only answers this machine, and only with a secret that changes every run. While the window is open it uses about 250 MB and close to 0% CPU. All of that is freed when you close it, and recording is not affected either way.
 
 ### Sharing to Discord
 
-Press **Share** (or **S**) under any video. Drag the trim handles on the timeline bar (or use **Start**/**End**, **I**/**O**, **This fight**, or **Around here**). Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB**, **Nitro 500 MB**, or **Original · full quality** (instant lossless stream copy when no callout freezes are needed). ZergVOD then:
+Press **Share** (or **S**) under any video. Drag the handles on the visual trim strip (or hover **Around here**, **Whole video**, or **This fight** to preview the exact range before clicking). Choose which audio to keep (Albion, Discord, TeamSpeak, Mic) and a size: **Discord 10 MB**, **Nitro Basic 50 MB**, **Nitro 500 MB**, or **Original · full quality** (instant lossless stream copy when no callout freezes are needed). ZergVOD then:
 
 - stream-copies instantly when the clip already fits the target size, or re-encodes only that part on your GPU encoder (full GPU decode/scale/encode when available), picking resolution and bitrate so it stays under the limit (it checks the result and redoes it once if it's over)
 - freezes for 3 s on each callout you drew in that part, with the drawing on screen, so people can read it
@@ -58,11 +59,11 @@ A 30 s part with two drawings took about 10 s on the test laptop and came out at
 
 ### Drawing on the video (for callers)
 
-Press **Draw** (or **D**) to pause and draw on the frame, so you can explain a fight to your guild:
+Press **Draw** (or **D**) in windowed or fullscreen mode to pause and draw directly on the video. It opens on **Freehand Pen** (Thin / Medium / Thick) so you can sketch freely right away, with Albion tactical tools right next to it:
 
 | Tool (key) | What it is for |
 |---|---|
-| Pen (1) | Freehand: circle a player, underline a mistake |
+| Pen (1) | Freehand (Thin / Medium / Thick): sketch freely, circle a player, underline a mistake |
 | Arrow (2) | **Move**, **Engage** (thick, double head) or **Kite** (dashed) |
 | Route (3) | The path a player or the group should take |
 | Zone (4) | **Danger** (enemy AoE), **Bomb** (where to drop burst), **Stack**, **Hold** |
@@ -70,9 +71,9 @@ Press **Draw** (or **D**) to pause and draw on the frame, so you can explain a f
 | Call (6) | Engage, Bomb, Focus, Swap, Peel, Dive, Kite, Reset, Disengage, Stack, Spread, Purge, Cleanse, Hold CDs, Gank, Mount, or your own text |
 | Eraser (7) | Click or drag across a drawing to remove it |
 
-Colours are Ally (blue), Enemy (red), Call (yellow) and White. Every role and call shows its Albion meaning as you pick it, which helps newer players learn the terms. Undo is Ctrl+Z, redo Ctrl+Y, and Esc or D finishes.
+Colours are Ally (blue), Enemy (red), Call (yellow) and White. Undo is `Ctrl+Z`, redo `Ctrl+Y`, `H` hides/shows the floating toolbar in fullscreen, and `Esc` or `D` finishes.
 
-Drawings are saved with the video at that moment (`<video>.draw.json`). They show up in a **Callouts** list, and playback stops on each one, like a coach pausing the tape. **Copy** puts the frame with your drawing on the clipboard, ready to paste into Discord. **Save** writes a full-resolution PNG to `Videos\ZergVOD\Callouts`.
+Drawings are saved with the video at that moment (`<video>.draw.json`). They show up in a **Callouts** list, stay visible for 3.5 seconds as the fight plays out (then fade smoothly), and **Copy** / **Save** export full-resolution PNGs for Discord.
 
 ### VOD review
 
@@ -225,9 +226,7 @@ WASAPI process loopback: Albion / Discord / TeamSpeak -----------+      |
 
 ## Updates and release signing
 
-ZergVOD checks GitHub's public releases list shortly after it starts and every 6 hours (turn it off with
-**Tell me when a new version is out** in Settings). When there is a newer version, Recordings shows
-**Update now**. The updater installs a file only if all of these hold:
+ZergVOD checks GitHub's public releases list 3 seconds after startup, whenever you open Recordings (5-minute cooldown), every hour in the background, or immediately when you click **Updates** in Recordings or **Check for updates** in the tray menu (turn auto-checks off with **Tell me when a new version is out** in Settings). When there is a newer version, Recordings shows **Update now**. The updater installs a file only if all of these hold:
 
 - its SHA-256 matches `ZergVOD.exe.sha256` from the release
 - `ZergVOD.exe.sig` is a valid RSA-3072 signature (PKCS#1 v1.5, SHA-256) of the exe, made with the
@@ -261,6 +260,11 @@ bin\ZergVOD.exe --test 60 "(?i)SomeWindow.exe" SomeWindow.exe
 
 The second command is a headless end-to-end test. It records the given window for 60 s with a session and a marker, saves a clip, writes CPU/RAM numbers to `%LOCALAPPDATA%\ZergVOD\test.txt`, and logs to `%LOCALAPPDATA%\ZergVOD\ZergVOD.log`. To build the review for a session file directly, run `bin\ZergVOD.exe --analyze <session.json>`. Two more checks: `--test-fallback <seconds> <window exe> <game exe> <outDir>` runs the restart handling with a simulated black picture (`ZERGVOD_FAKE_BLACK=1`) or a forced restart loop (`ZERGVOD_STRESS_RESTART=1`). `--test-replay <window exe> <outDir> [player] [server]` replays real recent killboard events from the public API through automatic clips, silver pricing and battle linking. `--settings [page]` opens the settings window on launch (0 Recording, 1 Hotkeys, 2 Albion features, 3 Storage).
 
-**Releases** are built by GitHub Actions ([release.yml](.github/workflows/release.yml)) on a clean Windows machine whenever a `v*` tag is pushed, and published with the exe's SHA-256.
+**Releases** are built by GitHub Actions ([release.yml](.github/workflows/release.yml)) on a clean Windows machine whenever a `v*` tag is pushed, and published with the exe's SHA-256 and RSA-3072 signature.
 
 The source is C# 5 for .NET Framework 4.x, compiled by the `csc.exe` that ships with Windows: no SDK, no NuGet, no runtime to install.
+
+## Privacy & Release Policy
+
+- **Privacy:** Zero telemetry, analytics, or tracking. All recordings, notes, and drawings stay on your PC. The only optional network calls are public Albion killboard / Albion Data Project lookups, GitHub update checks, and Discord webhooks you configure yourself.
+- **Maintainer:** [@QubitMan-hub](https://github.com/QubitMan-hub).
