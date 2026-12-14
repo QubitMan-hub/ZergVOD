@@ -657,8 +657,13 @@ const Zoom = (() => {
     p.addEventListener('wheel', e => {
       if (!e.ctrlKey || Pov.on) return;
       e.preventDefault();
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) dy *= 32;
+      else if (e.deltaMode === 2) dy *= 240;
+      dy = Math.max(-120, Math.min(120, dy));
+      const factor = Math.exp(-dy * 0.0022);
       const r = p.getBoundingClientRect();
-      set(z * (e.deltaY < 0 ? 1.25 : 0.8), e.clientX - r.left, e.clientY - r.top);
+      set(z * factor, e.clientX - r.left, e.clientY - r.top);
     }, {passive: false});
     p.addEventListener('pointerdown', e => {
       if (z <= 1 || Ink.on || Pov.on || e.button !== 0 || e.target.closest('#pov2Box,#fsHud,#drawbar,#fsCornerBtn')) return;
@@ -1609,9 +1614,10 @@ const Ink = (() => {
     on = false; edit = null; live = null; armed = false; prevT = 0; clearTimeout(saveTimer);
     if (ro) ro.disconnect(); ro = new ResizeObserver(fit); ro.observe(pl);
     ['loadedmetadata', 'seeked', 'pause', 'play'].forEach(e => v.addEventListener(e, show));
+    v.addEventListener('timeupdate', () => { if (!on && marks.some(m => m.shapes.length)) show(); });
     v.addEventListener('loadedmetadata', fit);
     v.addEventListener('seeking', () => prevT = v.currentTime);
-    v.addEventListener('play', () => { prevT = v.currentTime; arm(); });
+    v.addEventListener('play', () => { prevT = v.currentTime; arm(); show(); });
     cv.addEventListener('pointerdown', down);
     cv.addEventListener('pointermove', move);
     cv.addEventListener('pointerup', up);
@@ -1619,15 +1625,17 @@ const Ink = (() => {
     list();
   }
 
-  // stop playback on each callout, like a coach pausing the tape
+  // stop playback on each callout, like a coach pausing the tape, and keep drawings visible during playback
+  const DRAW_HOLD = 3.5, DRAW_FADE = 0.5;
   function arm() { if (!armed && v.requestVideoFrameCallback) { armed = true; v.requestVideoFrameCallback(tick); } }
   function tick(now, md) {
     armed = false;
     const t = md.mediaTime;
     if (!on && !v.paused) {
       const hit = marks.find(m => m.shapes.length && m.t > prevT + .01 && m.t <= t + .02);
-      if (hit) { v.pause(); v.currentTime = hit.t; prevT = hit.t; return; }
+      if (hit) { v.pause(); v.currentTime = hit.t; prevT = hit.t; show(); return; }
       prevT = t;
+      if (marks.some(m => m.shapes.length)) show();
     }
     if (!v.paused) arm();
   }
@@ -1642,13 +1650,37 @@ const Ink = (() => {
     show();
   }
 
-  const near = () => marks.find(m => m.shapes.length && Math.abs(m.t - v.currentTime) < .3);
+  const near = () => marks.find(m => m.shapes.length && Math.abs(m.t - v.currentTime) < .35);
+  function visibleAt(t) {
+    // Prefer the most recent drawing whose hold window covers t (stays on screen for 3.5s during playback, fading smoothly over the last 0.5s)
+    let best = null;
+    for (const m of marks) {
+      if (!m.shapes.length) continue;
+      if (t >= m.t - 0.08 && t <= m.t + DRAW_HOLD) {
+        if (!best || m.t > best.t) best = m;
+      }
+    }
+    if (!best) return null;
+    const rem = best.t + DRAW_HOLD - t;
+    const alpha = v.paused ? 1 : Math.max(0, Math.min(1, rem / DRAW_FADE));
+    return {m: best, alpha};
+  }
   function show() {
     if (!g) return;
     const dpr = devicePixelRatio || 1;
     g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-    const m = on ? edit : v.paused ? near() : null;
-    if (m) paint(g, live ? m.shapes.concat([live]) : m.shapes, R);
+    if (on) {
+      if (edit) paint(g, live ? edit.shapes.concat([live]) : edit.shapes, R);
+      return;
+    }
+    const t = v ? v.currentTime : 0;
+    const vis = v.paused ? (near() ? {m: near(), alpha: 1} : visibleAt(t)) : visibleAt(t);
+    if (vis && vis.alpha > 0.01) {
+      g.save();
+      g.globalAlpha = vis.alpha;
+      paint(g, vis.m.shapes, R);
+      g.restore();
+    }
   }
 
   // ---------- painting (shared by screen and exported image) ----------
