@@ -212,15 +212,24 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .player.is-fs.bar-hidden #drawbar{opacity:0;pointer-events:none;transform:translate(-50%,10px)}
 .fs-hud{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);z-index:24;display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:10px;background:rgba(20,20,20,.88);border:1px solid rgba(255,255,255,.14);color:#ececec;backdrop-filter:blur(12px);box-shadow:0 8px 28px rgba(0,0,0,.55);width:min(920px,calc(100vw - 28px));font-size:12.5px;transition:opacity .2s,transform .2s}
 .player.is-fs.hud-idle:not(.drawing) .fs-hud{opacity:0;pointer-events:none;transform:translate(-50%,8px)}
+.player.is-fs.hud-idle:not(.drawing){cursor:none}
 .fs-hud .fbtn{height:30px;min-width:30px;padding:0 8px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:5px;color:#ececec;font-weight:500;transition:background .12s,color .12s;flex:none}
 .fs-hud .fbtn:hover{background:rgba(255,255,255,.12)}
 .fs-hud .fbtn[aria-pressed=true]{background:var(--accent);color:var(--accent-fg);font-weight:600}
 .fs-hud .fbtn svg.i{width:17px;height:17px}
-.fs-scrub{position:relative;flex:1;height:20px;display:flex;align-items:center;cursor:pointer;touch-action:none;min-width:80px}
-.fs-scrub .track{position:relative;width:100%;height:5px;border-radius:999px;background:rgba(255,255,255,.22);overflow:visible}
+.fs-vol{display:inline-flex;align-items:center;gap:4px;flex:none}
+.fs-vol input[type=range]{width:58px;accent-color:var(--accent);cursor:pointer}
+.fs-scrub{position:relative;flex:1;height:22px;display:flex;align-items:center;cursor:pointer;touch-action:none;min-width:80px}
+.fs-scrub .track{position:relative;width:100%;height:5px;border-radius:999px;background:rgba(255,255,255,.22);overflow:visible;transition:height .1s}
+.fs-scrub:hover .track{height:7px}
 .fs-scrub .fbar{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:999px;pointer-events:none}
 .fs-scrub .fdot{position:absolute;top:50%;width:12px;height:12px;border-radius:50%;background:#fff;transform:translate(-50%,-50%);box-shadow:0 1px 4px rgba(0,0,0,.6);pointer-events:none}
+.fs-tip{position:absolute;bottom:24px;transform:translateX(-50%);padding:2px 7px;border-radius:5px;background:rgba(14,14,14,.92);border:1px solid rgba(255,255,255,.16);color:#fff;font-size:11.5px;font-weight:600;pointer-events:none;white-space:nowrap;opacity:0;transition:opacity .08s}
+.fs-tip.show{opacity:1}
 .fs-time{color:#c8c8c8;font-size:12px;min-width:82px;text-align:center;flex:none}
+.osd{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) scale(.9);z-index:20;padding:10px 18px;border-radius:999px;background:rgba(16,16,16,.78);border:1px solid rgba(255,255,255,.14);color:#fff;font-size:14px;font-weight:600;display:inline-flex;align-items:center;gap:8px;pointer-events:none;opacity:0;backdrop-filter:blur(8px);transition:opacity .16s ease,transform .16s ease}
+.osd.show{opacity:1;transform:translate(-50%,-50%) scale(1)}
+.osd svg.i{width:20px;height:20px}
 .tline-leg{display:flex;gap:12px;align-items:center;font-size:11.5px;color:var(--muted);margin:0 2px 6px;min-height:16px}
 .tline-leg i{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:4px;vertical-align:0}
 .title-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -424,7 +433,7 @@ async function select(id, keepTime) {
     // Mount <video> IMMEDIATELY (0 ms) so Edge starts loading frame 0 in parallel with /api/item!
     cur = {...meta, chapters: [], tracks: [], drawings: null, peaks: null};
     const dispTitle = cur.title || `${meta.kind === 'session' ? 'Session' : 'Clip'} \u00b7 ${when(meta.name, meta.when)}`;
-    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><div class="zoom-wrap" id="zw"><video id="v" controls controlsList="nofullscreen" preload="auto" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div><div class="pov2-box" id="pov2Box" hidden><video id="v2" preload="auto"></video><span class="pov2-tag" id="pov2Tag">POV 2</span></div><button class="fs-corner" id="fsCornerBtn" title="Fullscreen with drawing tools (F)"><svg class="i" style="width:15px;height:15px" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>Fullscreen</button><div class="fs-hud" id="fsHud" hidden></div><audio id="aud" preload="auto"></audio></div>
+    $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><div class="zoom-wrap" id="zw"><video id="v" controls controlsList="nofullscreen" preload="auto" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div><div class="pov2-box" id="pov2Box" hidden><video id="v2" preload="auto"></video><span class="pov2-tag" id="pov2Tag">POV 2</span></div><div class="osd" id="osd" aria-hidden="true"></div><button class="fs-corner" id="fsCornerBtn" title="Fullscreen with drawing tools (F)"><svg class="i" style="width:15px;height:15px" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>Fullscreen</button><div class="fs-hud" id="fsHud" hidden></div><audio id="aud" preload="auto"></audio></div>
       <div class="tline" id="tline" title="Click or drag to scrub; colored ticks jump to fights, engage spikes, callouts, and markers"></div><div class="tline-leg" id="tleg"></div>
       <div class="titlebar"><div style="min-width:0;flex:1"><div class="title-row"><h2 id="vtitle" title="Click to rename" style="cursor:pointer">${esc(dispTitle)}</h2><button class="linkbtn" id="renameBtn" title="Rename recording">&#9998;</button></div>
       <p class="meta">${mins(meta.dur)} &middot; ${size(meta.size)} &middot; ${esc(meta.name)}.mp4</p>
@@ -672,8 +681,21 @@ const Zoom = (() => {
 
 // ---------- Fullscreen Player + Floating Draw & Playback HUD ----------
 const Fs = (() => {
-  let on = false, barHidden = false, idleTimer = 0, scrubbing = false;
+  let on = false, barHidden = false, idleTimer = 0, osdTimer = 0, scrubbing = false;
+  let lastClickAt = 0, lastClickX = 0, lastClickY = 0, preClickPaused = true;
   const pl = () => $('#pl'), v = () => $('#v'), hud = () => $('#fsHud');
+  const PLAY_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z" fill="currentColor" stroke="none"/></svg>';
+  const PAUSE_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" stroke="none"/></svg>';
+  const VOL_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6l-5 4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
+  const MUTE_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6l-5 4zM16 9l5 6M21 9l-5 6"/></svg>';
+
+  function osd(html) {
+    const el = $('#osd'); if (!el) return;
+    el.innerHTML = html;
+    el.classList.add('show');
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => el.classList.remove('show'), 480);
+  }
 
   function wake() {
     const p = pl(); if (!p || !on) return;
@@ -682,7 +704,7 @@ const Fs = (() => {
     idleTimer = setTimeout(() => {
       const p2 = pl(), vid = v();
       if (p2 && on && !Ink.on && vid && !vid.paused && !scrubbing) p2.classList.add('hud-idle');
-    }, 2400);
+    }, 2200);
   }
 
   function setBarHidden(hide) {
@@ -700,9 +722,11 @@ const Fs = (() => {
     if (fb) fb.style.width = pct;
     if (fd) fd.style.left = pct;
     if (ft) ft.textContent = `${clock(curT)} / ${clock(D)}`;
-    if (fp) fp.innerHTML = vid.paused
-      ? '<svg class="i" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z" fill="currentColor" stroke="none"/></svg>'
-      : '<svg class="i" viewBox="0 0 24 24"><path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" stroke="none"/></svg>';
+    if (fp) fp.innerHTML = vid.paused ? PLAY_SVG : PAUSE_SVG;
+    const fm = $('#fsMute'), fv = $('#fsVol');
+    const isMuted = vid.muted || vid.volume === 0;
+    if (fm) fm.innerHTML = isMuted ? MUTE_SVG : VOL_SVG;
+    if (fv && document.activeElement !== fv) fv.value = String(Math.round((vid.muted ? 0 : vid.volume) * 100));
     const fdBtn = $('#fsDrawBtn');
     if (fdBtn) { fdBtn.setAttribute('aria-pressed', String(Ink.on)); fdBtn.textContent = Ink.on ? 'Done drawing (D)' : 'Draw (D)'; }
     const hb = $('#fsHideBar'); if (hb) hb.hidden = !Ink.on;
@@ -714,45 +738,64 @@ const Fs = (() => {
     const h = hud(), vid = v(); if (!h || !vid) return;
     h.innerHTML = `
       <button class="fbtn" id="fsPlay" title="Play / Pause (Space / K)"></button>
-      <button class="fbtn" id="fsBack" title="Back 5s (J)">-5s</button>
-      <button class="fbtn" id="fsFwd" title="Forward 5s (L)">+5s</button>
+      <button class="fbtn" id="fsBack" title="Back 5s (Left / J)">-5s</button>
+      <button class="fbtn" id="fsFwd" title="Forward 5s (Right / L)">+5s</button>
       <button class="fbtn" id="fsFPrev" title="Previous frame (,)">&lsaquo;</button>
       <button class="fbtn" id="fsFNext" title="Next frame (.)">&rsaquo;</button>
-      <div class="fs-scrub" id="fsScrub" title="Click or drag to scrub"><div class="track"><div class="fbar" id="fsBar"></div><div class="fdot" id="fsDot"></div></div></div>
+      <div class="fs-scrub" id="fsScrub"><div class="track"><div class="fbar" id="fsBar"></div><div class="fdot" id="fsDot"></div></div><span class="fs-tip" id="fsTip">0:00</span></div>
       <span class="fs-time" id="fsTime">0:00 / 0:00</span>
+      <span class="fs-vol"><button class="fbtn" id="fsMute" title="Mute / Unmute (M)"></button><input type="range" id="fsVol" min="0" max="100" value="${Math.round((vid.muted ? 0 : vid.volume) * 100)}" aria-label="Volume"></span>
       <button class="fbtn" id="fsSpd" title="Click to change playback speed ([ / ])">Speed 1x</button>
       <button class="fbtn" id="fsZoomLbl" title="Ctrl+Scroll to zoom in, click to reset (0)">Zoom 100%</button>
       ${feat('draw') ? '<button class="fbtn" id="fsDrawBtn" aria-pressed="false" title="Toggle drawing tools (D)">Draw (D)</button>' : ''}
       ${feat('draw') ? '<button class="fbtn" id="fsHideBar" hidden aria-pressed="false" title="Hide/show drawing toolbar (H)">Hide bar (H)</button>' : ''}
-      <button class="fbtn" id="fsExit" title="Exit fullscreen (F)"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>`;
-    $('#fsPlay').onclick = () => { if (Ink.on) Ink.exit(); vid.paused ? vid.play() : vid.pause(); updateHud(); wake(); };
-    $('#fsBack').onclick = () => { vid.currentTime = Math.max(0, vid.currentTime - 5); updateHud(); wake(); };
-    $('#fsFwd').onclick = () => { vid.currentTime = Math.min(dur(), vid.currentTime + 5); updateHud(); wake(); };
+      <button class="fbtn" id="fsExit" title="Exit fullscreen (F / Esc)"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>`;
+    $('#fsPlay').onclick = () => { if (Ink.on) Ink.exit(); togglePlay(); updateHud(); wake(); };
+    $('#fsBack').onclick = () => { vid.currentTime = Math.max(0, vid.currentTime - 5); osd('-5s'); updateHud(); wake(); };
+    $('#fsFwd').onclick = () => { vid.currentTime = Math.min(dur(), vid.currentTime + 5); osd('+5s'); updateHud(); wake(); };
     $('#fsFPrev').onclick = () => { vid.pause(); vid.currentTime = Math.max(0, vid.currentTime - 1 / 60); Pov.sync(true); updateHud(); wake(); };
     $('#fsFNext').onclick = () => { vid.pause(); vid.currentTime = Math.min(dur(), vid.currentTime + 1 / 60); Pov.sync(true); updateHud(); wake(); };
+    $('#fsMute').onclick = () => { vid.muted = !vid.muted; osd(vid.muted ? MUTE_SVG + 'Muted' : VOL_SVG + Math.round(vid.volume * 100) + '%'); updateHud(); wake(); };
+    $('#fsVol').oninput = e => { const val = (+e.target.value) / 100; vid.volume = val; vid.muted = val === 0; updateHud(); wake(); };
     $('#fsSpd').onclick = () => {
-      const spds = [0.25, 0.5, 1, 2];
+      const spds = [1, 0.5, 0.25, 2];
       const i = spds.findIndex(x => Math.abs(x - vid.playbackRate) < 0.05);
       vid.playbackRate = spds[(i + 1) % spds.length];
+      osd('Speed ' + vid.playbackRate + 'x');
       updateHud(); wake();
     };
-    $('#fsZoomLbl').onclick = () => { Zoom.reset(); wake(); };
+    $('#fsZoomLbl').onclick = () => { Zoom.reset(); osd('Zoom 100%'); wake(); };
     const db = $('#fsDrawBtn'); if (db) db.onclick = () => { Ink.toggle(); updateHud(); wake(); };
     const hb = $('#fsHideBar'); if (hb) hb.onclick = () => { setBarHidden(!barHidden); wake(); };
     $('#fsExit').onclick = () => toggle();
-    const sc = $('#fsScrub');
-    const scrubTo = e => {
+    const sc = $('#fsScrub'), tip = $('#fsTip');
+    const posAt = e => {
       const r = sc.getBoundingClientRect();
-      const pct = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      return Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    };
+    const scrubTo = e => {
+      const pct = posAt(e);
       vid.currentTime = pct * dur();
+      if (tip) { tip.textContent = clock(vid.currentTime); tip.style.left = (pct * 100) + '%'; tip.classList.add('show'); }
       updateHud();
     };
     sc.addEventListener('pointerdown', e => { scrubbing = true; sc.setPointerCapture(e.pointerId); scrubTo(e); wake(); });
-    sc.addEventListener('pointermove', e => { if (scrubbing) scrubTo(e); });
-    const endScrub = () => { scrubbing = false; wake(); };
+    sc.addEventListener('pointermove', e => {
+      const pct = posAt(e);
+      if (tip) { tip.textContent = clock(pct * dur()); tip.style.left = (pct * 100) + '%'; tip.classList.add('show'); }
+      if (scrubbing) scrubTo(e);
+    });
+    sc.addEventListener('pointerleave', () => { if (!scrubbing && tip) tip.classList.remove('show'); });
+    const endScrub = () => { scrubbing = false; if (tip) tip.classList.remove('show'); wake(); };
     sc.addEventListener('pointerup', endScrub);
     sc.addEventListener('pointercancel', endScrub);
     updateHud();
+  }
+
+  function togglePlay() {
+    const vid = v(); if (!vid) return;
+    if (vid.paused) { vid.play().catch(() => {}); osd(PLAY_SVG); }
+    else { vid.pause(); osd(PAUSE_SVG); }
   }
 
   function syncState() {
@@ -792,23 +835,44 @@ const Fs = (() => {
   }
 
   function attach() {
-    on = false; barHidden = false; clearTimeout(idleTimer);
+    on = false; barHidden = false; clearTimeout(idleTimer); clearTimeout(osdTimer);
+    lastClickAt = 0;
     const p = pl(), vid = v(), cb = $('#fsCornerBtn');
-    if (cb) cb.onclick = () => toggle();
+    if (cb) cb.onclick = e => { e.stopPropagation(); toggle(); };
     if (p) p.addEventListener('pointermove', () => { if (on) wake(); });
     if (vid) {
-      ['timeupdate', 'play', 'pause', 'ratechange', 'seeked', 'loadedmetadata'].forEach(ev => vid.addEventListener(ev, () => { if (on) updateHud(); }));
-      vid.addEventListener('click', () => {
-        if (!on || Ink.on || Zoom.scale > 1) return;
-        vid.paused ? vid.play() : vid.pause();
-        updateHud(); wake();
+      ['timeupdate', 'play', 'pause', 'ratechange', 'volumechange', 'seeked', 'loadedmetadata'].forEach(ev => vid.addEventListener(ev, () => { if (on) updateHud(); }));
+      // Pro VOD player click behavior:
+      // - In Fullscreen: single click ALWAYS toggles play/pause immediately and NEVER accidentally exits fullscreen
+      //   even if you rapidly pause/unpause to inspect frames (use F, Esc, or the Exit button to leave fullscreen).
+      // - In Windowed mode: tight <210ms double-click enters fullscreen (restoring play/pause state from before click 1).
+      vid.addEventListener('click', e => {
+        if (Ink.on || Zoom.scale > 1) return;
+        if (on) {
+          togglePlay();
+          updateHud(); wake();
+          return;
+        }
+        const r = vid.getBoundingClientRect();
+        if (e.clientY > r.bottom - 48) return; // ignore clicks on native control bar
+        const now = performance.now();
+        const dist = Math.hypot(e.clientX - lastClickX, e.clientY - lastClickY);
+        if (now - lastClickAt < 210 && dist < 10) {
+          lastClickAt = 0;
+          // Restore pre-click playback state so double-clicking to fullscreen never pauses a playing video
+          if (preClickPaused && !vid.paused) vid.pause();
+          else if (!preClickPaused && vid.paused) vid.play().catch(() => {});
+          toggle();
+        } else {
+          preClickPaused = !vid.paused; // native click already toggled it; remember state before click 1
+          lastClickAt = now; lastClickX = e.clientX; lastClickY = e.clientY;
+        }
       });
-      vid.addEventListener('dblclick', () => { if (!Ink.on) toggle(); });
     }
   }
 
   document.addEventListener('fullscreenchange', syncState);
-  return {attach, toggle, updateHud, wake, setBarHidden, get on() { return on; }, get barHidden() { return barHidden; }};
+  return {attach, toggle, togglePlay, osd, updateHud, wake, setBarHidden, get on() { return on; }, get barHidden() { return barHidden; }};
 })();
 
 // ---------- v3.0: Millisecond-Synced Multi-POV Side-by-Side Playback ----------
@@ -1859,7 +1923,7 @@ const Ink = (() => {
     if (i < 0) i = 3;
     i = Math.max(0, Math.min(SPEEDS.length - 1, i + dir));
     v.playbackRate = SPEEDS[i];
-    toast('Playback speed: ' + SPEEDS[i] + 'x');
+    Fs.osd('Speed ' + SPEEDS[i] + 'x');
   }
 
   document.addEventListener('keydown', e => {
@@ -1868,28 +1932,31 @@ const Ink = (() => {
     if (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey) { const s = $('#search'); if (s) { s.focus(); s.select(); e.preventDefault(); } return; }
     if (!cur || !v || !document.body.contains(v)) return;
     const k = e.key.toLowerCase();
+    const onBtn = e.target.closest && e.target.closest('button,a,select');
     if (Shr.on) {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
-      else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
-      else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
-      else if (k === 'k') { v.paused ? v.play() : v.pause(); e.preventDefault(); }
+      else if (k === 'j' || k === 'arrowleft') { v.currentTime = Math.max(0, v.currentTime - 5); Fs.osd('-5s'); e.preventDefault(); }
+      else if (k === 'l' || k === 'arrowright') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); Fs.osd('+5s'); e.preventDefault(); }
+      else if (k === 'k' || (k === ' ' && !onBtn)) { Fs.togglePlay(); e.preventDefault(); }
       return;
     }
     if (!on) {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (k === 'f') { Fs.toggle(); e.preventDefault(); }
-      else if (k === ' ' && Fs.on) { v.paused ? v.play() : v.pause(); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === 'k' || (k === ' ' && (!onBtn || Fs.on))) { Fs.togglePlay(); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
       else if (k === 'd' && feat('draw')) { enter(); e.preventDefault(); }
       else if (k === 's') { if (Fs.on) Fs.toggle(); Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); }
       else if (k === 'c') { quickClip(); e.preventDefault(); }
+      else if (k === 'm') { v.muted = !v.muted; Fs.osd(v.muted ? 'Muted' : 'Volume ' + Math.round(v.volume * 100) + '%'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
       else if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
-      else if (k === 'j') { v.currentTime = Math.max(0, v.currentTime - 5); e.preventDefault(); }
-      else if (k === 'l') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); e.preventDefault(); }
-      else if (k === 'k') { v.paused ? v.play() : v.pause(); e.preventDefault(); }
-      else if (k === '[') { stepSpeed(-1); e.preventDefault(); }
-      else if (k === ']') { stepSpeed(1); e.preventDefault(); }
-      else if (k === '0') { Zoom.reset(); e.preventDefault(); }
+      else if (k === 'j' || k === 'arrowleft') { v.currentTime = Math.max(0, v.currentTime - 5); Fs.osd('-5s'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === 'l' || k === 'arrowright') { v.currentTime = Math.min(v.duration || 0, v.currentTime + 5); Fs.osd('+5s'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === 'arrowup' && Fs.on) { v.muted = false; v.volume = Math.min(1, Math.round((v.volume + 0.1) * 10) / 10); Fs.osd('Volume ' + Math.round(v.volume * 100) + '%'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === 'arrowdown' && Fs.on) { v.volume = Math.max(0, Math.round((v.volume - 0.1) * 10) / 10); v.muted = v.volume === 0; Fs.osd(v.muted ? 'Muted' : 'Volume ' + Math.round(v.volume * 100) + '%'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === '[') { stepSpeed(-1); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === ']') { stepSpeed(1); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
+      else if (k === '0') { Zoom.reset(); Fs.osd('Zoom 100%'); e.preventDefault(); }
       return;
     }
     if (e.ctrlKey && k === 'z') { e.shiftKey ? doRedo() : doUndo(); e.preventDefault(); }
@@ -1897,7 +1964,7 @@ const Ink = (() => {
     else if (e.ctrlKey && k === 'c') { if (edit.shapes.length) out(edit, true); e.preventDefault(); }
     else if (!e.ctrlKey && !e.altKey && !e.metaKey && k === 'f') { Fs.toggle(); e.preventDefault(); }
     else if (!e.ctrlKey && !e.altKey && !e.metaKey && k === 'h' && Fs.on) { Fs.setBarHidden(!Fs.barHidden); e.preventDefault(); }
-    else if (!e.ctrlKey && !e.altKey && !e.metaKey && k === ' ' && Fs.on) { exit(); v.play(); Fs.updateHud(); e.preventDefault(); }
+    else if (!e.ctrlKey && !e.altKey && !e.metaKey && k === ' ' && Fs.on) { exit(); Fs.togglePlay(); Fs.updateHud(); e.preventDefault(); }
     else if (!e.ctrlKey && !e.altKey && !e.metaKey && (k === 'escape' || k === 'd')) { exit(); e.preventDefault(); }
     else if (!e.ctrlKey && !e.altKey && !e.metaKey && k >= '1' && k <= String(TOOLS.length)) { tool = TOOLS[+k - 1][0]; bar(); }
   });
