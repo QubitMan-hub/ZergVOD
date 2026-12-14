@@ -149,7 +149,7 @@ namespace ZergVOD
 
         void Store(long frame, int count, IntPtr data, bool silence)
         {
-            int offset = (int)(frame % Capacity) * Bpf;
+            int offset = (int)(((frame % Capacity) + Capacity) % Capacity) * Bpf;
             int bytes = count * Bpf;
             int first = Math.Min(bytes, ring.Length - offset);
             if (silence)
@@ -164,15 +164,55 @@ namespace ZergVOD
             }
         }
 
+        void StoreBytes(long frame, int count, byte[] data, int srcByteOffset, bool silence)
+        {
+            int offset = (int)(((frame % Capacity) + Capacity) % Capacity) * Bpf;
+            int bytes = count * Bpf;
+            int first = Math.Min(bytes, ring.Length - offset);
+            if (silence || data == null)
+            {
+                Array.Clear(ring, offset, first);
+                Array.Clear(ring, 0, bytes - first);
+            }
+            else
+            {
+                Buffer.BlockCopy(data, srcByteOffset, ring, offset, first);
+                if (bytes > first) Buffer.BlockCopy(data, srcByteOffset + first, ring, 0, bytes - first);
+            }
+        }
+
+        // Tolerance for continuous WASAPI QPC packet jitter (USB 1 ms framing, Bluetooth batching, SRC buffering).
+        // Appending contiguously within +/-40 ms prevents micro-gaps and sample drops that cause audible static/crackling.
+        const int JitterToleranceFrames = Rate / 25; // 1920 frames = 40 ms
+
+        long ResolveStart(long now, int frames, int flags, long qpc100ns)
+        {
+            bool discont = (flags & 1) != 0;   // AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY
+            bool silent = (flags & 2) != 0;    // AUDCLNT_BUFFERFLAGS_SILENT
+            bool badTs = (flags & 4) != 0;     // AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR
+            long start = (long)Math.Round(qpc100ns * (Rate / 10000000.0));
+            if (badTs || start <= 0 || Math.Abs(now - start) > Capacity)
+                start = end != 0 && Math.Abs(now - end) < Rate / 5 ? end : now - frames;
+            if (end != 0 && !discont)
+            {
+                long delta = start - end;
+                if (Math.Abs(delta) <= JitterToleranceFrames)
+                {
+                    // Gently re-sync slow crystal clock drift only on silent packets (inaudible);
+                    // during active audio, stay strictly contiguous so zero samples are dropped or zero-filled.
+                    if (!silent || Math.Abs(delta) <= 48) start = end;
+                }
+            }
+            return start;
+        }
+
         public void Write(IntPtr data, int frames, int flags, long qpc100ns)
         {
+            if (frames <= 0) return;
             long now = NowFrame();
-            long start = (long)Math.Round(qpc100ns * (Rate / 10000000.0));
             lock (lk)
             {
-                if ((flags & 4) != 0 || start <= 0 || Math.Abs(now - start) > Capacity)
-                    start = end != 0 && Math.Abs(now - end) < Rate / 5 ? end : now - frames;
-                if (Math.Abs(start - end) <= 2) start = end; // rounding between device and PCM clocks
+                long start = ResolveStart(now, frames, flags, qpc100ns);
                 if (frames > Capacity)
                 {
                     int skip = frames - Capacity;
@@ -190,6 +230,31 @@ namespace ZergVOD
             }
         }
 
+        public void WritePcm(byte[] data, int frames, int flags, long qpc100ns)
+        {
+            if (frames <= 0) return;
+            long now = NowFrame();
+            int srcOff = 0;
+            lock (lk)
+            {
+                long start = ResolveStart(now, frames, flags, qpc100ns);
+                if (frames > Capacity)
+                {
+                    int skip = frames - Capacity;
+                    srcOff = skip * Bpf;
+                    start += skip;
+                    frames = Capacity;
+                }
+                if (end == 0 || start >= end + Capacity) oldest = end = start;
+                if (start > end) StoreBytes(end, (int)(start - end), null, 0, true);
+                int overlap = (int)Math.Min(frames, Math.Max(0, end - start));
+                if (overlap == frames) return;
+                StoreBytes(start + overlap, frames - overlap, data, srcOff + overlap * Bpf, (flags & 2) != 0);
+                end = start + frames;
+                oldest = Math.Max(oldest, end - Capacity);
+            }
+        }
+
         /// The caller supplies a zeroed block; missing or silent devices stay silent.
         /// Returns true if any samples were copied into dst.
         public bool Read(byte[] dst, long start)
@@ -198,7 +263,7 @@ namespace ZergVOD
             {
                 long from = Math.Max(start, oldest), to = Math.Min(start + dst.Length / Bpf, end);
                 if (to <= from) return false;
-                int bytes = (int)(to - from) * Bpf, offset = (int)(from % Capacity) * Bpf;
+                int bytes = (int)(to - from) * Bpf, offset = (int)(((from % Capacity) + Capacity) % Capacity) * Bpf;
                 int dstOffset = (int)(from - start) * Bpf, first = Math.Min(bytes, ring.Length - offset);
                 Buffer.BlockCopy(ring, offset, dst, dstOffset, first);
                 if (bytes > first) Buffer.BlockCopy(ring, 0, dst, dstOffset + first, bytes - first);
@@ -207,6 +272,322 @@ namespace ZergVOD
         }
 
         public void Clear() { lock (lk) { oldest = end = 0; } }
+    }
+
+    /// Converts native WASAPI mix-format packets (f32 / s16 / s24 / s32, 1..8+ channels, any sample rate)
+    /// into clean 48 kHz stereo s16le without relying on Windows AUTOCONVERTPCM on loopback/mic endpoints.
+    class PcmConverter
+    {
+        static readonly Guid SubtypePcm = new Guid("00000001-0000-0010-8000-00aa00389b71");
+        static readonly Guid SubtypeFloat = new Guid("00000003-0000-0010-8000-00aa00389b71");
+
+        public readonly int SampleRate;
+        public readonly int Channels;
+        public readonly int Bits;
+        public readonly int BlockAlign;
+        public readonly bool IsFloat;
+        public readonly bool Native;
+        readonly bool dcBlock;
+
+        // Reusable packet scratch buffers (zero GC allocations during steady-state capture)
+        byte[] rawBuf = new byte[0];
+        float[] stBuf = new float[0];
+        byte[] outBuf = new byte[0];
+
+        // Continuous resampler state across packet boundaries
+        double phase;
+        float prevL, prevR;
+        bool hasPrev;
+
+        // First-order DC-offset blocker state (~22 Hz cutoff at 48 kHz; eliminates analog mic DC bias)
+        float dcInL, dcOutL, dcInR, dcOutR;
+
+        public PcmConverter(int sampleRate, int channels, int bits, int blockAlign, bool isFloat, bool native, bool dcBlock)
+        {
+            SampleRate = sampleRate;
+            Channels = channels;
+            Bits = bits;
+            BlockAlign = blockAlign;
+            IsFloat = isFloat;
+            Native = native;
+            this.dcBlock = dcBlock;
+        }
+
+        public bool IsDirectS16Stereo48k { get { return !IsFloat && Bits == 16 && Channels == 2 && SampleRate == 48000 && !dcBlock; } }
+
+        public string Describe()
+        {
+            return SampleRate + "Hz " + Channels + "ch " + (IsFloat ? "f" : "s") + Bits + (Native ? " native" : " autoconv");
+        }
+
+        public static PcmConverter TryParse(IntPtr wfex, bool native, bool dcBlock)
+        {
+            if (wfex == IntPtr.Zero) return null;
+            ushort tag = (ushort)Marshal.ReadInt16(wfex, 0);
+            ushort ch = (ushort)Marshal.ReadInt16(wfex, 2);
+            int rate = Marshal.ReadInt32(wfex, 4);
+            ushort align = (ushort)Marshal.ReadInt16(wfex, 12);
+            ushort bits = (ushort)Marshal.ReadInt16(wfex, 14);
+            ushort cbSize = (ushort)Marshal.ReadInt16(wfex, 16);
+            bool isFloat = false;
+            if (tag == 3) isFloat = true;
+            else if (tag == 1) isFloat = false;
+            else if (tag == 0xFFFE && cbSize >= 22)
+            {
+                byte[] gb = new byte[16];
+                Marshal.Copy(IntPtr.Add(wfex, 24), gb, 0, 16);
+                var sub = new Guid(gb);
+                if (sub == SubtypeFloat) isFloat = true;
+                else if (sub == SubtypePcm) isFloat = false;
+                else return null;
+            }
+            else return null;
+
+            if (ch < 1 || ch > 16 || rate < 8000 || rate > 384000) return null;
+            if (isFloat && bits != 32) return null;
+            if (!isFloat && bits != 16 && bits != 24 && bits != 32) return null;
+            if (align < ch * (bits / 8)) return null;
+            return new PcmConverter(rate, ch, bits, align, isFloat, native, dcBlock);
+        }
+
+        public void Reset()
+        {
+            phase = 0; prevL = prevR = 0; hasPrev = false;
+            dcInL = dcOutL = dcInR = dcOutR = 0;
+        }
+
+        static float Clamp(float v)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) return 0f;
+            if (v > 1f) return 1f;
+            if (v < -1f) return -1f;
+            return v;
+        }
+
+        static short FloatToS16(float v)
+        {
+            v = Clamp(v);
+            int s = (int)Math.Round(v * 32767f);
+            if (s > 32767) return 32767;
+            if (s < -32768) return -32768;
+            return (short)s;
+        }
+
+        float ReadSample(byte[] b, int off)
+        {
+            if (IsFloat)
+            {
+                float f = BitConverter.ToSingle(b, off);
+                return float.IsNaN(f) || float.IsInfinity(f) ? 0f : f;
+            }
+            if (Bits == 16)
+            {
+                short s = (short)(b[off] | (b[off + 1] << 8));
+                return s / 32768f;
+            }
+            if (Bits == 24)
+            {
+                int s = (b[off] << 8) | (b[off + 1] << 16) | (b[off + 2] << 24);
+                return (s >> 8) / 8388608f;
+            }
+            int s32 = b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24);
+            return s32 / 2147483648f;
+        }
+
+        void DownmixFrame(byte[] b, int frameOff, out float l, out float r)
+        {
+            int bps = Bits >> 3;
+            if (Channels == 1)
+            {
+                l = r = ReadSample(b, frameOff);
+                return;
+            }
+            if (Channels == 2)
+            {
+                l = ReadSample(b, frameOff);
+                r = ReadSample(b, frameOff + bps);
+                return;
+            }
+            // Standard Windows WAVEFORMATEXTENSIBLE speaker order: FL, FR, FC, LFE, BL, BR, [SL, SR]
+            if (Channels == 4)
+            {
+                float fl = ReadSample(b, frameOff);
+                float fr = ReadSample(b, frameOff + bps);
+                float bl = ReadSample(b, frameOff + bps * 2);
+                float br = ReadSample(b, frameOff + bps * 3);
+                l = (fl + 0.7071f * bl) * 0.85f;
+                r = (fr + 0.7071f * br) * 0.85f;
+                return;
+            }
+            if (Channels == 6)
+            {
+                float fl = ReadSample(b, frameOff);
+                float fr = ReadSample(b, frameOff + bps);
+                float fc = ReadSample(b, frameOff + bps * 2);
+                float bl = ReadSample(b, frameOff + bps * 4);
+                float br = ReadSample(b, frameOff + bps * 5);
+                l = (fl + 0.7071f * fc + 0.7071f * bl) * 0.80f;
+                r = (fr + 0.7071f * fc + 0.7071f * br) * 0.80f;
+                return;
+            }
+            if (Channels >= 8)
+            {
+                float fl = ReadSample(b, frameOff);
+                float fr = ReadSample(b, frameOff + bps);
+                float fc = ReadSample(b, frameOff + bps * 2);
+                float bl = ReadSample(b, frameOff + bps * 4);
+                float br = ReadSample(b, frameOff + bps * 5);
+                float sl = ReadSample(b, frameOff + bps * 6);
+                float sr = ReadSample(b, frameOff + bps * 7);
+                l = (fl + 0.7071f * fc + 0.7071f * bl + 0.7071f * sl) * 0.72f;
+                r = (fr + 0.7071f * fc + 0.7071f * br + 0.7071f * sr) * 0.72f;
+                return;
+            }
+            // Odd channel counts (3, 5, 7)
+            float sumL = 0f, sumR = 0f;
+            int cntL = 0, cntR = 0;
+            for (int c = 0; c < Channels; c++)
+            {
+                float v = ReadSample(b, frameOff + c * bps);
+                if ((c & 1) == 0) { sumL += v; cntL++; }
+                else { sumR += v; cntR++; }
+            }
+            l = cntL > 0 ? sumL / cntL : 0f;
+            r = cntR > 0 ? sumR / cntR : l;
+        }
+
+        void ApplyDcBlock(ref float l, ref float r)
+        {
+            if (!dcBlock) return;
+            const float R = 0.997f;
+            float yl = l - dcInL + R * dcOutL;
+            dcInL = l; dcOutL = yl; l = yl;
+            float yr = r - dcInR + R * dcOutR;
+            dcInR = r; dcOutR = yr; r = yr;
+        }
+
+        /// Converts a WASAPI packet into 48 kHz stereo s16le. Returns the reused output byte buffer and outFrames.
+        public byte[] Convert(IntPtr data, int inFrames, bool silent, out int outFrames)
+        {
+            if (inFrames <= 0) { outFrames = 0; return outBuf; }
+            if (silent)
+            {
+                if (SampleRate == 48000) outFrames = inFrames;
+                else
+                {
+                    double step = SampleRate / 48000.0;
+                    int cnt = 0;
+                    while (phase < inFrames) { phase += step; cnt++; }
+                    phase -= inFrames;
+                    outFrames = cnt;
+                }
+                prevL = prevR = 0f; hasPrev = false;
+                return null;
+            }
+            int rawBytes = inFrames * BlockAlign;
+            if (rawBuf.Length < rawBytes) rawBuf = new byte[rawBytes];
+            Marshal.Copy(data, rawBuf, 0, rawBytes);
+            return ConvertBytes(rawBuf, inFrames, out outFrames);
+        }
+
+        /// Managed-array overload (also used by unit tests).
+        public byte[] ConvertBytes(byte[] src, int inFrames, out int outFrames)
+        {
+            if (inFrames <= 0) { outFrames = 0; return outBuf; }
+            if (SampleRate == 48000)
+            {
+                int need = inFrames * 4;
+                if (outBuf.Length < need) outBuf = new byte[need];
+                for (int i = 0; i < inFrames; i++)
+                {
+                    float l, r;
+                    DownmixFrame(src, i * BlockAlign, out l, out r);
+                    ApplyDcBlock(ref l, ref r);
+                    short sl = FloatToS16(l), sr = FloatToS16(r);
+                    int o = i * 4;
+                    outBuf[o] = (byte)sl; outBuf[o + 1] = (byte)(sl >> 8);
+                    outBuf[o + 2] = (byte)sr; outBuf[o + 3] = (byte)(sr >> 8);
+                }
+                outFrames = inFrames;
+                return outBuf;
+            }
+
+            // Downmix input frames to stereo float first
+            int stLen = inFrames * 2;
+            if (stBuf.Length < stLen) stBuf = new float[stLen];
+            for (int i = 0; i < inFrames; i++)
+            {
+                float l, r;
+                DownmixFrame(src, i * BlockAlign, out l, out r);
+                stBuf[i * 2] = l;
+                stBuf[i * 2 + 1] = r;
+            }
+
+            double step = SampleRate / 48000.0;
+            int maxOut = (int)Math.Ceiling(inFrames / step) + 4;
+            if (outBuf.Length < maxOut * 4) outBuf = new byte[maxOut * 4];
+            int produced = 0;
+            if (!hasPrev) { prevL = stBuf[0]; prevR = stBuf[1]; hasPrev = true; }
+
+            if (step > 1.05)
+            {
+                // Downsampling (e.g., 96 kHz / 192 kHz -> 48 kHz): windowed average across [phase - half, phase + half]
+                // to prevent high-frequency aliasing static/hiss.
+                double half = step * 0.5;
+                while (phase < inFrames - 1)
+                {
+                    int a = Math.Max(-1, (int)Math.Floor(phase - half));
+                    int b = Math.Min(inFrames - 1, (int)Math.Ceiling(phase + half));
+                    float sumL = 0f, sumR = 0f, wSum = 0f;
+                    for (int idx = a; idx <= b; idx++)
+                    {
+                        float dist = (float)Math.Abs(idx - phase);
+                        float w = Math.Max(0.001f, 1f - dist / (float)(half + 0.5));
+                        float fl = idx < 0 ? prevL : stBuf[idx * 2];
+                        float fr = idx < 0 ? prevR : stBuf[idx * 2 + 1];
+                        sumL += fl * w; sumR += fr * w; wSum += w;
+                    }
+                    float l = wSum > 0f ? sumL / wSum : 0f;
+                    float r = wSum > 0f ? sumR / wSum : 0f;
+                    ApplyDcBlock(ref l, ref r);
+                    short sl = FloatToS16(l), sr = FloatToS16(r);
+                    int o = produced * 4;
+                    outBuf[o] = (byte)sl; outBuf[o + 1] = (byte)(sl >> 8);
+                    outBuf[o + 2] = (byte)sr; outBuf[o + 3] = (byte)(sr >> 8);
+                    produced++;
+                    phase += step;
+                }
+            }
+            else
+            {
+                // Upsampling / near-unity (e.g., 44.1 kHz / 16 kHz -> 48 kHz): continuous linear interpolation
+                // across packet boundaries (phase carries smoothly from -1..0 into the next packet).
+                while (phase < inFrames - 1)
+                {
+                    int i0 = (int)Math.Floor(phase);
+                    float frac = (float)(phase - i0);
+                    int i1 = Math.Max(0, Math.Min(inFrames - 1, i0 + 1));
+                    float l0 = i0 < 0 ? prevL : stBuf[i0 * 2];
+                    float r0 = i0 < 0 ? prevR : stBuf[i0 * 2 + 1];
+                    float l1 = stBuf[i1 * 2];
+                    float r1 = stBuf[i1 * 2 + 1];
+                    float l = l0 + (l1 - l0) * frac;
+                    float r = r0 + (r1 - r0) * frac;
+                    ApplyDcBlock(ref l, ref r);
+                    short sl = FloatToS16(l), sr = FloatToS16(r);
+                    int o = produced * 4;
+                    outBuf[o] = (byte)sl; outBuf[o + 1] = (byte)(sl >> 8);
+                    outBuf[o + 2] = (byte)sr; outBuf[o + 3] = (byte)(sr >> 8);
+                    produced++;
+                    phase += step;
+                }
+            }
+            phase -= inFrames;
+            prevL = stBuf[(inFrames - 1) * 2];
+            prevR = stBuf[(inFrames - 1) * 2 + 1];
+            outFrames = produced;
+            return outBuf;
+        }
     }
     enum SourceKind { SystemLoopback, Process, Microphone }
 
@@ -307,6 +688,19 @@ namespace ZergVOD
             Marshal.WriteInt32(p, 8, 192000);  // bytes/s
             Marshal.WriteInt16(p, 12, 4);      // block align
             Marshal.WriteInt16(p, 14, 16);     // bits
+            Marshal.WriteInt16(p, 16, 0);
+            return p;
+        }
+
+        static IntPtr MakeFloatFormat()
+        {
+            IntPtr p = Marshal.AllocCoTaskMem(18);
+            Marshal.WriteInt16(p, 0, 3);       // WAVE_FORMAT_IEEE_FLOAT
+            Marshal.WriteInt16(p, 2, 2);       // channels
+            Marshal.WriteInt32(p, 4, 48000);   // rate
+            Marshal.WriteInt32(p, 8, 384000);  // bytes/s
+            Marshal.WriteInt16(p, 12, 8);      // block align
+            Marshal.WriteInt16(p, 14, 32);     // bits
             Marshal.WriteInt16(p, 16, 0);
             return p;
         }
@@ -432,41 +826,84 @@ namespace ZergVOD
                     bool sleepAfter = false;
                     try
                     {
-                        int flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        PcmConverter conv = null;
                         if (kind == SourceKind.Process)
                         {
                             pid = findPid();
                             if (pid == 0) { Status = "not running"; Buffer.Clear(); Sleep(2000); continue; }
                             ac = ActivateProcess(pid);
-                            flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+                            int pFlags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                            // Prefer 32-bit float with high-quality SRC to avoid premature quantization/aliasing; fall back to s16le if rejected.
+                            fmt = MakeFloatFormat();
+                            try
+                            {
+                                ac.Initialize(0, pFlags, 2000000, 0, fmt, IntPtr.Zero);
+                                conv = new PcmConverter(48000, 2, 32, 8, true, false, false);
+                            }
+                            catch
+                            {
+                                Marshal.FreeCoTaskMem(fmt); fmt = MakeFormat();
+                                ac.Initialize(0, pFlags, 2000000, 0, fmt, IntPtr.Zero);
+                                conv = new PcmConverter(48000, 2, 16, 4, false, false, false);
+                            }
                         }
                         else if (kind == SourceKind.SystemLoopback)
                         {
                             devId = ResolvedDeviceId(0, preferredDeviceId, threadEn);
                             if (devId == null) { Status = "no device"; Buffer.Clear(); Sleep(5000); continue; }
-                            ac = ActivateDevice(0, devId, threadEn); flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+                            ac = ActivateDevice(0, devId, threadEn);
+                            // Capture in the endpoint's native mix format (no AUTOCONVERTPCM) to prevent Windows loopback static
+                            // on 44.1/96/192 kHz DACs and 5.1/7.1 surround gaming headsets.
+                            try
+                            {
+                                fmt = ac.GetMixFormat();
+                                conv = PcmConverter.TryParse(fmt, true, false);
+                                if (conv != null)
+                                    ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, fmt, IntPtr.Zero);
+                            }
+                            catch { conv = null; }
+                            if (conv == null)
+                            {
+                                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                                fmt = MakeFormat();
+                                ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, fmt, IntPtr.Zero);
+                                conv = new PcmConverter(48000, 2, 16, 4, false, false, false);
+                            }
                         }
                         else
                         {
                             devId = ResolvedDeviceId(1, preferredDeviceId, threadEn);
                             if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
                             ac = ActivateDevice(1, devId, threadEn);
-                            // Request RAW / non-communications capture where supported so Windows AEC/voice DSP
-                            // does not alter playback sound quality on headsets.
+                            // Keep eCategory = AudioCategory_Other (0) without RAW so Bluetooth headsets do not switch to
+                            // Hands-Free mode while Realtek/Intel/headset microphone noise-suppression APOs remain active.
                             try
                             {
                                 var ac2 = ac as IAudioClient2;
                                 if (ac2 != null)
                                 {
-                                    var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 1 /* AUDCLNT_STREAMOPTIONS_RAW */ };
+                                    var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 0 };
                                     ac2.SetClientProperties(ref props);
                                 }
                             }
                             catch { }
+                            try
+                            {
+                                fmt = ac.GetMixFormat();
+                                conv = PcmConverter.TryParse(fmt, true, true);
+                                if (conv != null)
+                                    ac.Initialize(0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, fmt, IntPtr.Zero);
+                            }
+                            catch { conv = null; }
+                            if (conv == null)
+                            {
+                                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                                fmt = MakeFormat();
+                                ac.Initialize(0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, fmt, IntPtr.Zero);
+                                conv = new PcmConverter(48000, 2, 16, 4, false, false, true);
+                            }
                         }
 
-                        fmt = MakeFormat();
-                        ac.Initialize(0, flags, 2000000, 0, fmt, IntPtr.Zero);
                         using (var ev = new AutoResetEvent(false))
                         {
                             try
@@ -477,7 +914,7 @@ namespace ZergVOD
                                 ac.Start();
                                 lastErr = null;
                                 Status = pid != 0 ? "capturing pid " + pid : "capturing";
-                                Log.Info("audio " + Name + ": " + Status);
+                                Log.Info("audio " + Name + ": " + Status + " (" + conv.Describe() + ")");
                                 int nextCheck = Environment.TickCount + 2000;
                                 while (!stop)
                                 {
@@ -489,7 +926,16 @@ namespace ZergVOD
                                         int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
                                         if (hr < 0) Marshal.ThrowExceptionForHR(hr);
                                         if (hr != 0 || got == 0) break;
-                                        Buffer.Write(data, got, bf, d2);
+                                        if (conv.IsDirectS16Stereo48k)
+                                        {
+                                            Buffer.Write(data, got, bf, d2);
+                                        }
+                                        else
+                                        {
+                                            int outFrames;
+                                            byte[] pcm = conv.Convert(data, got, (bf & 2) != 0, out outFrames);
+                                            if (outFrames > 0) Buffer.WritePcm(pcm, outFrames, bf, d2);
+                                        }
                                         cc.ReleaseBuffer(got);
                                     }
                                     if (Environment.TickCount - nextCheck > 0)

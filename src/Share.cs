@@ -220,7 +220,7 @@ namespace ZergVOD
                 // Clean, direct filtergraph: zero split/trim/concat overhead and fast bicubic or GPU vpp_qsv scaling.
                 string sc = needScale ? ",scale=-2:" + h + ":flags=bicubic" : "";
                 simpleFc = "[0:v]fps=" + fps + sc + stampFilter + ",format={FMT}[vout]" + audioGraph;
-                string qsvVpp = needScale ? "vpp_qsv=w=-2:h=" + h + ":framerate=" + fps : "vpp_qsv=framerate=" + fps;
+                string qsvVpp = needScale ? "vpp_qsv=w=-1:h=" + h + ":framerate=" + fps : "vpp_qsv=framerate=" + fps;
                 qsvFc = "[0:v]" + qsvVpp + "[vout]" + audioGraph;
             }
             else

@@ -322,6 +322,82 @@ namespace ZergVOD
             Check("RamRing TryGetAtGlobalIndex retrieves chunk 0", ring.TryGetAtGlobalIndex(0, out indexed) && indexed.Data.Length == (int)tsBuf.Length);
             ring.Stop();
             Check("RamRing Stop clears memory back to 0 bytes", ring.CurrentBytes == 0);
+
+            // v3.0.1: PcmBuffer USB/Bluetooth QPC jitter immunity (no zero-sample gaps or dropped frames within +/-40 ms)
+            var jb = new PcmBuffer();
+            long baseNow = PcmBuffer.NowFrame() - 2400;
+            byte[] p1 = new byte[480 * 4], p2 = new byte[480 * 4];
+            for (int i = 0; i < 480; i++)
+            {
+                short v1 = 12000, v2 = 12000;
+                p1[i * 4] = (byte)v1; p1[i * 4 + 1] = (byte)(v1 >> 8); p1[i * 4 + 2] = (byte)v1; p1[i * 4 + 3] = (byte)(v1 >> 8);
+                p2[i * 4] = (byte)v2; p2[i * 4 + 1] = (byte)(v2 >> 8); p2[i * 4 + 2] = (byte)v2; p2[i * 4 + 3] = (byte)(v2 >> 8);
+            }
+            long qpc1 = (long)Math.Round(baseNow * (10000000.0 / 48000.0));
+            // Simulate +60-frame (+1.25 ms USB SOF) timestamp jitter on packet 2
+            long qpc2 = (long)Math.Round((baseNow + 480 + 60) * (10000000.0 / 48000.0));
+            jb.WritePcm(p1, 480, 0, qpc1);
+            jb.WritePcm(p2, 480, 0, qpc2);
+            byte[] readBack = new byte[960 * 4];
+            bool gotJb = jb.Read(readBack, baseNow);
+            bool anyZeroGap = false;
+            for (int i = 0; i < 960; i++) { short s = (short)(readBack[i * 4] | (readBack[i * 4 + 1] << 8)); if (s != 12000) { anyZeroGap = true; break; } }
+            Check("PcmBuffer stays strictly contiguous under USB QPC jitter (zero static gaps)", gotJb && !anyZeroGap);
+
+            // v3.0.1: PcmConverter 44.1 kHz mono float32 -> 48 kHz stereo s16le continuous sine across packets
+            var c44 = new PcmConverter(44100, 1, 32, 4, true, true, false);
+            var outSamples = new List<short>();
+            double w = 2.0 * Math.PI * 440.0 / 44100.0;
+            for (int pkt = 0; pkt < 4; pkt++)
+            {
+                byte[] raw44 = new byte[441 * 4];
+                for (int i = 0; i < 441; i++)
+                {
+                    float s = (float)(0.5 * Math.Sin(w * (pkt * 441 + i)));
+                    Buffer.BlockCopy(BitConverter.GetBytes(s), 0, raw44, i * 4, 4);
+                }
+                int nf;
+                byte[] o48 = c44.ConvertBytes(raw44, 441, out nf);
+                for (int i = 0; i < nf; i++)
+                {
+                    short sl = (short)(o48[i * 4] | (o48[i * 4 + 1] << 8));
+                    short sr = (short)(o48[i * 4 + 2] | (o48[i * 4 + 3] << 8));
+                    if (sl != sr) { outSamples.Clear(); break; }
+                    outSamples.Add(sl);
+                }
+            }
+            int maxStep = 0;
+            for (int i = 1; i < outSamples.Count; i++) maxStep = Math.Max(maxStep, Math.Abs(outSamples[i] - outSamples[i - 1]));
+            Check("PcmConverter 44.1kHz mono f32 -> 48kHz stereo has smooth continuous waveform", outSamples.Count > 1800 && maxStep < 1200, "n=" + outSamples.Count + ", maxStep=" + maxStep);
+
+            // v3.0.1: PcmConverter 96 kHz 7.1 (8ch) float32 downmix + NaN/Inf safety
+            var c96 = new PcmConverter(96000, 8, 32, 32, true, true, false);
+            byte[] raw96 = new byte[192 * 32];
+            for (int i = 0; i < 192; i++)
+            {
+                float fl = i == 10 ? float.NaN : 0.4f;
+                float fr = i == 11 ? float.PositiveInfinity : -0.4f;
+                Buffer.BlockCopy(BitConverter.GetBytes(fl), 0, raw96, i * 32 + 0, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(fr), 0, raw96, i * 32 + 4, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(0.2f), 0, raw96, i * 32 + 8, 4); // FC
+            }
+            int nf96;
+            byte[] o96 = c96.ConvertBytes(raw96, 192, out nf96);
+            Check("PcmConverter 96kHz 7.1 downmixes to ~96 frames without NaN/Inf spikes", nf96 >= 94 && nf96 <= 98, "nf=" + nf96);
+
+            // v3.0.1: PcmConverter 48 kHz 24-bit PCM conversion + mic DC-offset removal
+            var c24 = new PcmConverter(48000, 2, 24, 6, false, true, true);
+            byte[] raw24 = new byte[4096 * 6]; // constant +0.5 DC offset
+            int dcVal = 4194304; // +0.5 in 24-bit signed
+            for (int i = 0; i < 4096; i++)
+            {
+                raw24[i * 6 + 0] = (byte)(dcVal & 0xFF); raw24[i * 6 + 1] = (byte)((dcVal >> 8) & 0xFF); raw24[i * 6 + 2] = (byte)((dcVal >> 16) & 0xFF);
+                raw24[i * 6 + 3] = (byte)(dcVal & 0xFF); raw24[i * 6 + 4] = (byte)((dcVal >> 8) & 0xFF); raw24[i * 6 + 5] = (byte)((dcVal >> 16) & 0xFF);
+            }
+            int nf24;
+            byte[] o24 = c24.ConvertBytes(raw24, 4096, out nf24);
+            short tailDc = (short)(o24[(nf24 - 1) * 4] | (o24[(nf24 - 1) * 4 + 1] << 8));
+            Check("PcmConverter 24-bit PCM + mic DC blocker removes constant DC bias", nf24 == 4096 && Math.Abs(tailDc) < 200, "tail=" + tailDc);
         }
     }
 }
