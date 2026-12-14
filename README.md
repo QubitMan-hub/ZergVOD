@@ -32,7 +32,7 @@ Need every setting, hotkey, or build steps? Check the [Field guide](docs/GUIDE.m
 ## Credits & Testing
 
 - **Creator & Dev:** **QubitMan** (Albion Online Asia Server / Discord)
-- **Lead Tester & Honorable Mention:** **Evelynn89** (Albion Online Asia Server / Discord) for testing builds and hunting down real-world audio, fullscreen, zoom, and UI bugs.
+- **Lead Tester & Honorable Mention:** **Evelynn89** (Albion Online Asia Server / Discord)
 
 <p align="center">
   Like ZergVOD? Drop a &#9733; Star above or <a href="https://github.com/QubitMan-hub/ZergVOD/issues">open an issue</a> &middot; <a href="https://github.com/sponsors/QubitMan-hub"><b>&#9829; Sponsor on GitHub</b></a>
