@@ -39,6 +39,16 @@ main{overflow:auto;min-width:0}
 .wrap{max-width:1100px;margin:0 auto;padding:24px 32px 64px}
 .player{background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;max-height:62vh;margin:0 auto}
 video{width:100%;height:100%;display:block;background:#000}
+video::-webkit-media-controls-fullscreen-button{display:none!important}
+.more-wrap{position:relative;display:inline-flex}
+.more-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:45;min-width:205px;padding:5px;border-radius:9px;background:var(--side);border:1px solid var(--line);box-shadow:0 10px 28px rgba(0,0,0,.48)}
+.more-menu button{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;padding:7px 10px;border-radius:6px;font-size:13px;transition:background .1s}
+.more-menu button:hover{background:var(--hover)}
+.more-menu button small{color:var(--muted);font-size:11.5px}
+.more-menu button.danger{color:var(--death)}
+.more-menu button.danger.arm{background:var(--death);color:#fff;font-weight:600}
+.more-menu hr{border:0;border-top:1px solid var(--line);margin:4px 6px}
+.btn.icon-btn{padding:6px 10px;min-width:34px;display:inline-flex;align-items:center;justify-content:center}
 .titlebar{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin:18px 0 10px}
 h2{font:600 20px/1.3 'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;margin:0}
 .meta{color:var(--muted);margin:2px 0 0}
@@ -484,13 +494,41 @@ function bindMetaEdit() {
   }
 }
 
-function actions(confirming) {
-  const a = $('#acts'); if (!a) return;
-  a.innerHTML = confirming
-    ? `<span class="note" style="align-self:center;margin-right:6px">Move to the Recycle Bin?</span><button class="btn danger" id="yes">Delete</button><button class="btn" id="no">Cancel</button>`
-    : `<button class="btn primary" id="share" title="Make a small clip for Discord (S)">Share</button><button class="btn" id="qclip" title="Instant 30s Discord clip around playhead (-20s/+10s) (C)">30s clip</button>${feat('draw') ? '<button class="btn" id="draw" title="Draw on the video (D)">Draw</button>' : ''}<button class="btn" id="povBtn" aria-pressed="${Pov.on}" title="Compare a second POV side-by-side synced by timestamp">Compare</button><button class="btn" id="csum" title="Copy Discord markdown VOD summary (notes, fights, silver & callouts)">Copy summary</button><button class="btn" id="keep" aria-pressed="${!!cur.star}" title="Kept recordings are never deleted automatically">${cur.star ? '&#9733; Kept' : 'Keep'}</button><button class="btn" id="reveal">Show in folder</button><button class="btn danger" id="del">Delete</button>`;
-  if (confirming) { $('#yes').onclick = async () => {
+let moreOpen = false, moreArmDel = false;
+function closeMore() {
+  if (!moreOpen) return;
+  moreOpen = false; moreArmDel = false;
+  const m = $('#moreMenu'), b = $('#moreBtn');
+  if (m) m.hidden = true;
+  if (b) b.setAttribute('aria-expanded', 'false');
+}
+document.addEventListener('pointerdown', e => { if (moreOpen && !e.target.closest('.more-wrap')) closeMore(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && moreOpen) { closeMore(); e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+
+function actions() {
+  const a = $('#acts'); if (!a || !cur) return;
+  moreOpen = false; moreArmDel = false;
+  a.innerHTML = `<button class="btn primary" id="share" title="Trim & share clip for Discord (S)">Share</button>`
+    + (feat('draw') ? `<button class="btn${Ink.on ? ' primary' : ''}" id="draw" title="Draw on the video (D)">${Ink.on ? 'Done' : 'Draw'}</button>` : '')
+    + `<button class="btn icon-btn" id="keep" aria-pressed="${!!cur.star}" title="${cur.star ? 'Kept (never auto-deleted) — click to unkeep' : 'Keep (favourite: never auto-deleted)'}">${cur.star ? '<span class="star">&#9733;</span>' : '&#9734;'}</button>`
+    + `<div class="more-wrap"><button class="btn icon-btn" id="moreBtn" aria-haspopup="menu" aria-expanded="false" title="More actions">&hellip;</button><div class="more-menu" id="moreMenu" role="menu" hidden></div></div>`;
+
+  function renderMore() {
+    const m = $('#moreMenu'); if (!m || !cur) return;
+    m.innerHTML = `<button role="menuitem" id="mQclip"><span>Instant 30s clip</span><small>C</small></button>`
+      + `<button role="menuitem" id="mPov"><span>${Pov.on ? 'Close Compare POV' : 'Compare second POV'}</span><small>${Pov.on ? 'On' : ''}</small></button>`
+      + `<button role="menuitem" id="mSum"><span>Copy Discord summary</span></button>`
+      + `<button role="menuitem" id="mReveal"><span>Show in folder</span></button><hr>`
+      + `<button role="menuitem" id="mDel" class="danger${moreArmDel ? ' arm' : ''}"><span>${moreArmDel ? 'Confirm delete?' : 'Delete'}</span><small>${moreArmDel ? 'Recycle Bin' : ''}</small></button>`;
+    $('#mQclip').onclick = () => { closeMore(); quickClip(); };
+    $('#mPov').onclick = () => { closeMore(); Pov.toggle(); };
+    $('#mSum').onclick = () => { closeMore(); copySummary(); };
+    $('#mReveal').onclick = () => { closeMore(); api('/api/reveal?id=' + cur.id, {method: 'POST'}); };
+    $('#mDel').onclick = async e => {
+      e.stopPropagation();
+      if (!moreArmDel) { moreArmDel = true; renderMore(); return; }
       const id = cur.id;
+      closeMore();
       unloadMedia();
       try {
         await api('/api/delete?id=' + id, {method: 'POST'});
@@ -502,8 +540,26 @@ function actions(confirming) {
         select(id);
       }
     };
-    $('#no').onclick = () => actions(false); $('#yes').focus(); }
-  else { $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open(); if ($('#qclip')) $('#qclip').onclick = () => quickClip(); if ($('#draw')) $('#draw').onclick = () => Ink.toggle(); if ($('#povBtn')) $('#povBtn').onclick = () => Pov.toggle(); if ($('#csum')) $('#csum').onclick = () => copySummary(); $('#keep').onclick = async () => { const targetId = cur.id, prev = !!cur.star, next = !prev; const it = items.find(i => i.id === targetId); if (it) it.star = next; if (cur && cur.id === targetId) { cur.star = next; actions(); } renderList(); try { await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); } catch (e) { if (it) it.star = prev; if (cur && cur.id === targetId) { cur.star = prev; actions(); } renderList(); } }; $('#reveal').onclick = () => api('/api/reveal?id=' + cur.id, {method: 'POST'}); $('#del').onclick = () => actions(true); }
+  }
+
+  $('#share').onclick = () => Shr.on ? Shr.close() : Shr.open();
+  if ($('#draw')) $('#draw').onclick = () => Ink.toggle();
+  $('#keep').onclick = async () => {
+    const targetId = cur.id, prev = !!cur.star, next = !prev;
+    const it = items.find(i => i.id === targetId);
+    if (it) it.star = next;
+    if (cur && cur.id === targetId) { cur.star = next; actions(); }
+    renderList();
+    try { await api('/api/star?id=' + targetId + '&on=' + (next ? 1 : 0), {method: 'POST'}); }
+    catch (e) { if (it) it.star = prev; if (cur && cur.id === targetId) { cur.star = prev; actions(); } renderList(); }
+  };
+  $('#moreBtn').onclick = e => {
+    e.stopPropagation();
+    moreOpen = !moreOpen; moreArmDel = false;
+    const m = $('#moreMenu');
+    if (moreOpen) { renderMore(); m.hidden = false; } else m.hidden = true;
+    $('#moreBtn').setAttribute('aria-expanded', String(moreOpen));
+  };
 }
 
 async function regearProof(fight, btn) {
@@ -571,8 +627,9 @@ const Zoom = (() => {
     else clampPan();
     w.style.transform = z === 1 ? '' : `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px) scale(${z.toFixed(3)})`;
     p.classList.toggle('zoomed', z > 1);
-    const lbl = $('#zoomLbl'); if (lbl) lbl.textContent = z === 1 ? '1x' : z.toFixed(1) + 'x';
-    const flbl = $('#fsZoomLbl'); if (flbl) flbl.textContent = z === 1 ? '1x' : z.toFixed(1) + 'x';
+    const pctZoom = Math.round(z * 100) + '%';
+    const lbl = $('#zoomLbl'); if (lbl) lbl.textContent = pctZoom;
+    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + pctZoom; flbl.setAttribute('aria-pressed', String(z > 1.01)); }
   }
   function set(nz, cx, cy) {
     const p = pl(); if (!p) return;
@@ -649,7 +706,8 @@ const Fs = (() => {
     const fdBtn = $('#fsDrawBtn');
     if (fdBtn) { fdBtn.setAttribute('aria-pressed', String(Ink.on)); fdBtn.textContent = Ink.on ? 'Done drawing (D)' : 'Draw (D)'; }
     const hb = $('#fsHideBar'); if (hb) hb.hidden = !Ink.on;
-    const spd = $('#fsSpd'); if (spd) spd.textContent = (vid.playbackRate || 1) + 'x';
+    const spd = $('#fsSpd'); if (spd) { const r = vid.playbackRate || 1; spd.textContent = 'Speed ' + r + 'x'; spd.setAttribute('aria-pressed', String(Math.abs(r - 1) > 0.05)); }
+    const flbl = $('#fsZoomLbl'); if (flbl) { flbl.textContent = 'Zoom ' + Math.round(Zoom.scale * 100) + '%'; flbl.setAttribute('aria-pressed', String(Zoom.scale > 1.01)); }
   }
 
   function renderHud() {
@@ -662,8 +720,8 @@ const Fs = (() => {
       <button class="fbtn" id="fsFNext" title="Next frame (.)">&rsaquo;</button>
       <div class="fs-scrub" id="fsScrub" title="Click or drag to scrub"><div class="track"><div class="fbar" id="fsBar"></div><div class="fdot" id="fsDot"></div></div></div>
       <span class="fs-time" id="fsTime">0:00 / 0:00</span>
-      <button class="fbtn" id="fsSpd" title="Cycle playback speed ([ / ])">1x</button>
-      <button class="fbtn" id="fsZoomLbl" title="Reset zoom (0) · Ctrl+Scroll to zoom">1x</button>
+      <button class="fbtn" id="fsSpd" title="Click to change playback speed ([ / ])">Speed 1x</button>
+      <button class="fbtn" id="fsZoomLbl" title="Ctrl+Scroll to zoom in, click to reset (0)">Zoom 100%</button>
       ${feat('draw') ? '<button class="fbtn" id="fsDrawBtn" aria-pressed="false" title="Toggle drawing tools (D)">Draw (D)</button>' : ''}
       ${feat('draw') ? '<button class="fbtn" id="fsHideBar" hidden aria-pressed="false" title="Hide/show drawing toolbar (H)">Hide bar (H)</button>' : ''}
       <button class="fbtn" id="fsExit" title="Exit fullscreen (F)"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>`;
@@ -1173,30 +1231,32 @@ function tracks() {
   audTrack = 0; audGain = null; audVideoEl = null; Mixer.stop();
   if (!box) return;
   const vtools = `<div class="vtools">
-    <button class="chip" data-spd="0.25" aria-pressed="false" title="Quarter speed">0.25x</button>
-    <button class="chip" data-spd="0.5" aria-pressed="false" title="Half speed">0.5x</button>
-    <button class="chip" data-spd="1" aria-pressed="true" title="Normal speed">1x</button>
-    <button class="chip" data-spd="2" aria-pressed="false" title="Double speed">2x</button>
-    <span class="sep"></span>
-    <button class="chip" id="zOut" title="Zoom out">-</button>
-    <button class="chip" id="zoomLbl" title="Reset zoom (0) · Ctrl+Scroll to zoom into clumps">1x</button>
-    <button class="chip" id="zIn" title="Zoom in (up to 4x)">+</button>
-    <button class="chip" id="fsBtn" title="Fullscreen with drawing tools (F)">Fullscreen</button>
+    <button class="chip" id="spdBtn" aria-pressed="false" title="Click to change playback speed ([ / ])">Speed 1x</button>
+    <div class="seg" role="group" aria-label="Zoom" title="Ctrl+Scroll to zoom into clumps">
+      <button id="zOut" title="Zoom out">&minus;</button>
+      <button id="zoomLbl" title="Reset zoom (0)">100%</button>
+      <button id="zIn" title="Zoom in (up to 400%)">+</button>
+    </div>
   </div>`;
   const bindVtools = () => {
-    box.querySelectorAll('[data-spd]').forEach(b => b.onclick = () => {
-      const r = parseFloat(b.dataset.spd);
-      v.playbackRate = r;
-      box.querySelectorAll('[data-spd]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-    });
-    v.addEventListener('ratechange', () => {
-      box.querySelectorAll('[data-spd]').forEach(x => x.setAttribute('aria-pressed', String(Math.abs(parseFloat(x.dataset.spd) - v.playbackRate) < 0.05)));
-    });
-    const zi = $('#zIn'), zo = $('#zOut'), zl = $('#zoomLbl'), fb = $('#fsBtn');
+    const sb = $('#spdBtn');
+    const syncSpd = () => {
+      if (!sb) return;
+      const r = v.playbackRate || 1;
+      sb.textContent = 'Speed ' + r + 'x';
+      sb.setAttribute('aria-pressed', String(Math.abs(r - 1) > 0.05));
+    };
+    if (sb) sb.onclick = () => {
+      const spds = [1, 0.5, 0.25, 2];
+      const i = spds.findIndex(x => Math.abs(x - (v.playbackRate || 1)) < 0.05);
+      v.playbackRate = spds[(i + 1) % spds.length];
+      syncSpd();
+    };
+    v.addEventListener('ratechange', syncSpd);
+    const zi = $('#zIn'), zo = $('#zOut'), zl = $('#zoomLbl');
     if (zi) zi.onclick = () => Zoom.set(Zoom.scale * 1.4);
     if (zo) zo.onclick = () => Zoom.set(Zoom.scale / 1.4);
     if (zl) zl.onclick = () => Zoom.reset();
-    if (fb) fb.onclick = () => Fs.toggle();
   };
   if (names.length < 2) { box.innerHTML = vtools; bindVtools(); return; }
   const mixBtn = names.length > 2 ? `<button class="chip" id="mixBtn" aria-pressed="false" title="Mix multiple audio tracks with individual volume sliders">Mixer</button>` : '';
@@ -1473,14 +1533,19 @@ const Ink = (() => {
   const gIcon = (r, team) => `<svg class="g" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="${ROLES[r].fill}" stroke="${team === 'enemy' ? INK.enemy : '#fff'}" stroke-width="2"/><path d="${GLYPH[ROLES[r].g]}" fill="#fff" fill-rule="evenodd" transform="translate(5.5 5.5) scale(.54)"/></svg>`;
   const paths = {};
   const P2 = k => paths[k] || (paths[k] = new Path2D(GLYPH[k]));
+  const PENS = {
+    thin: {label: 'Thin', w: .38, def: 'Fine freehand pen for crisp notes and circles.'},
+    medium: {label: 'Medium', w: .65, def: 'Balanced freehand pen for quick sketches.'},
+    thick: {label: 'Thick', w: 1.05, def: 'Bold freehand marker that stands out on Discord stream.'}
+  };
   const hint = {
-    pen: 'Freehand. Circle a player, underline a mistake.',
+    pen: 'Freehand pen. Draw freely anywhere on the video.',
     route: 'Drag the path a player or the group should take. It ends in an arrowhead.',
     eraser: 'Click or drag across a drawing to remove it.'
   };
 
-  let marks = [], edit = null, on = false, tool = 'arrow', ink = 'ally';
-  const pick = {arrow: 'engage', zone: 'bomb', role: 'tank', call: 'Bomb'};
+  let marks = [], edit = null, on = false, tool = 'pen', ink = 'ally';
+  const pick = {pen: 'medium', arrow: 'engage', zone: 'bomb', role: 'tank', call: 'Bomb'};
   let live = null, undo = [], redo = [], prevT = 0, armed = false, saveTimer = 0;
   let v, pl, cv, g, W = 0, H = 0, R = {x: 0, y: 0, w: 1, h: 1}, ro;
 
@@ -1543,7 +1608,7 @@ const Ink = (() => {
       const col = INK[s.c] || INK.white;
       if (s.k === 'pen' || s.k === 'route') {
         const pts = s.pts.map(P);
-        c.strokeStyle = col; c.lineWidth = u * .6;
+        c.strokeStyle = col; c.lineWidth = u * (s.w || .6);
         c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
         for (let i = 1; i < pts.length - 1; i++) c.quadraticCurveTo(pts[i][0], pts[i][1], (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2);
         const e = pts[pts.length - 1]; c.lineTo(e[0], e[1]);
@@ -1614,7 +1679,8 @@ const Ink = (() => {
     cv.setPointerCapture(e.pointerId);
     const p = norm(e);
     if (tool === 'eraser') { live = {k: 'erase'}; erase(e); return; }
-    if (tool === 'pen' || tool === 'route') live = {k: tool, c: ink, pts: [p]};
+    if (tool === 'pen') live = {k: 'pen', c: ink, w: (PENS[pick.pen] || PENS.medium).w, pts: [p]};
+    else if (tool === 'route') live = {k: 'route', c: ink, pts: [p]};
     else if (tool === 'arrow') live = {k: 'arrow', st: pick.arrow, c: ink, a: p, b: p};
     else if (tool === 'zone') live = {k: 'zone', z: pick.zone, a: p, r: 0};
     else if (tool === 'role') { commit({k: 'role', r: pick.role, team: ink === 'enemy' ? 'enemy' : 'ally', p}); return; }
@@ -1705,12 +1771,12 @@ const Ink = (() => {
     h += `<span class="sep"></span><button class="tool" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo" ${undo.length ? '' : 'disabled'}>${icon(IC.undo)}</button>`;
     h += `<button class="tool" id="redo" title="Redo (Ctrl+Y)" aria-label="Redo" ${redo.length ? '' : 'disabled'}>${icon(IC.redo)}</button>`;
     h += `<button class="tool" id="clear" title="Clear this callout" aria-label="Clear" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.clear)}</button>`;
-    h += `<span style="flex:1"></span><button class="tool" id="drawFs" title="Toggle fullscreen drawing (F)">${icon(IC.fs)}${Fs.on ? 'Window' : 'Fullscreen'}</button>`;
-    h += `<button class="tool" id="clipCall" title="Export 12s Discord breakdown clip frozen on this drawing" ${edit.shapes.length ? '' : 'disabled'}>Clip</button>`;
+    h += `<span style="flex:1"></span><button class="tool" id="clipCall" title="Export 12s Discord breakdown clip frozen on this drawing" ${edit.shapes.length ? '' : 'disabled'}>Clip</button>`;
     h += `<button class="tool" id="copy" title="Copy image for Discord (Ctrl+C)" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.copy)}Copy</button>`;
     h += `<button class="tool" id="save" title="Save as PNG" ${edit.shapes.length ? '' : 'disabled'}>${icon(IC.save)}Save</button></div>`;
     let opts = '', tip = hint[tool] || '';
     const chips = (obj, key, fmt) => Object.keys(obj).map(k => `<button class="chip" data-pick="${key}" data-v="${esc(k)}" aria-pressed="${pick[key] === k}" title="${esc(obj[k].def || obj[k])}">${fmt ? fmt(k) : ''}${esc(obj[k].label || k)}</button>`).join('');
+    if (tool === 'pen') { opts = chips(PENS, 'pen'); tip = `<b>Freehand pen (${PENS[pick.pen].label.toLowerCase()})</b> &middot; ${esc(PENS[pick.pen].def)} Drag anywhere to draw.`; }
     if (tool === 'arrow') { opts = chips(ARROWS, 'arrow'); tip = `<b>${ARROWS[pick.arrow].label}</b> &middot; ${esc(ARROWS[pick.arrow].def)} Drag to draw.`; }
     if (tool === 'zone') { opts = chips(ZONES, 'zone', k => `<svg class="g" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="${ZONES[k].c}55" stroke="${ZONES[k].c}" stroke-width="2"/></svg>`); tip = `<b>${ZONES[pick.zone].label}</b> &middot; ${esc(ZONES[pick.zone].def)} Drag out from the centre.`; }
     if (tool === 'role') { opts = chips(ROLES, 'role', k => gIcon(k, ink === 'enemy' ? 'enemy' : 'ally')); tip = `<b>${ink === 'enemy' ? 'Enemy' : 'Our'} ${ROLES[pick.role].label.toLowerCase()}</b> &middot; ${esc(ROLES[pick.role].def)} Click to place; pick Enemy colour for their side.`; }
@@ -1731,7 +1797,6 @@ const Ink = (() => {
       if (focusCustom) { ci.focus(); ci.setSelectionRange(ci.value.length, ci.value.length); } }
     $('#undo').onclick = doUndo; $('#redo').onclick = doRedo;
     $('#clear').onclick = () => { snapshot(); edit.shapes = []; changed(); };
-    $('#drawFs').onclick = () => Fs.toggle();
     $('#clipCall').onclick = () => { const t = edit.t; if (Fs.on) Fs.toggle(); exit(); Shr.openAround(t); };
     $('#copy').onclick = () => out(edit, true); $('#save').onclick = () => out(edit, false);
   }
@@ -2128,7 +2193,24 @@ const Shr = (() => {
 })();
 
 async function refresh(force) {
-  items = await api('/api/list'); renderList();
+  const prevIds = new Set(items.map(i => i.id));
+  const hadItems = items.length > 0;
+  items = await api('/api/list');
+  const added = hadItems ? items.find(i => !prevIds.has(i.id)) : null;
+  renderList();
+  if (added) {
+    const hiddenByFilter = (filter === 'fav' && !added.star) || (filter !== 'all' && filter !== 'fav' && added.kind !== filter) || !!query;
+    if (hiddenByFilter) {
+      toast(`New ${added.kind} saved`, 'View', () => {
+        filter = 'all'; query = '';
+        const si = $('#search'); if (si) si.value = '';
+        document.querySelectorAll('.seg [data-f]').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.f === 'all')));
+        renderList(); statsOff(); select(added.id);
+      });
+    } else {
+      const ul = $('#list'); if (ul) ul.scrollTop = 0;
+    }
+  }
   if (cur && !items.some(i => i.id === cur.id)) cur = null;
   if (!items.length) { cur = null; emptyState(); return; }
   if (statsShown) return;
@@ -2196,7 +2278,7 @@ async function poll() {
     state = await api('/api/state');
     if (appVer && state.app !== appVer) { location.reload(); return; } // updated: load the new page
     appVer = state.app; showUpdate();
-    if (offline) { offline = false; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
+    if (offline) { offline = false; ver = null; const v = $('#v'); if (v && v.error) { const t = v.currentTime; v.src = v.src; v.currentTime = t; } }
     applyAccent(state.accent);
     const savingNow = (state.saving || 0) > 0;
     $('#status').textContent = savingNow ? 'Saving recording...' : state.status;
@@ -2212,7 +2294,7 @@ async function poll() {
       }
     }
     $('#dot').className = 'dot' + (savingNow || /Recording/.test(state.status) ? ' rec' : /Keeping/.test(state.status) ? ' live' : '');
-    if (state.v !== ver) { const first = ver === null; ver = state.v; await refresh(!first); }
+    if (state.v !== ver) { const first = ver === null, nextVer = state.v; await refresh(!first); ver = nextVer; }
     else if (cur && cur.kind === 'session' && (curJob === 'running' || cur.job === 'running')) { const it = await api('/api/item?id=' + cur.id); if (it.job !== curJob) select(cur.id); }
     if (state.select) { statsOff(); await refresh(); select(state.select); }
   } catch (e) { offline = true; $('#status').textContent = 'ZergVOD is not running'; $('#dot').className = 'dot'; }
@@ -2224,7 +2306,8 @@ function schedulePoll() {
   pollTimer = setTimeout(async () => { if (!document.hidden) await poll(); schedulePoll(); }, fast ? 800 : 2000);
 }
 poll().then(schedulePoll);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); }); // brought to front by the tray or a toast: catch up at once
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+window.addEventListener('focus', () => poll()); // alt-tab back from Albion: refresh immediately
 </script>
 </body>
 </html>

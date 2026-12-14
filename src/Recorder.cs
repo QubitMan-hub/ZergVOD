@@ -1611,8 +1611,10 @@ namespace ZergVOD
                     SegEntry entry;
                     if (!ramRing.TryGetAtGlobalIndex(nextEntry, out entry))
                     {
-                        KeepInterruptedSession("A segment expired from the RAM recording buffer.");
-                        return false;
+                        // Recover gracefully if the RAM ring wrapped during a stall instead of stranding parts until app restart.
+                        Log.Info("session ram ring wrapped past segment " + nextEntry + ", advancing to " + ramRing.BaseIndex);
+                        nextEntry = ramRing.BaseIndex;
+                        if (nextEntry >= total || !ramRing.TryGetAtGlobalIndex(nextEntry, out entry)) break;
                     }
                     if (entry.End > sessionStartStream && entry.Data != null && entry.Data.Length > 0)
                     {
@@ -1656,6 +1658,14 @@ namespace ZergVOD
         void KeepInterruptedSession(string reason)
         {
             if (!InSession) return;
+            // If we already captured completed parts, build and publish the MP4 immediately instead of leaving
+            // raw .ts parts stranded in .parts_* until the user exits and restarts ZergVOD.
+            if (parts.Count > 0)
+            {
+                Log.Info("interrupted session (" + reason + "): saving " + parts.Count + " captured parts now");
+                FinishSession();
+                return;
+            }
             InSession = false;
             Notify(reason + " Completed session parts are in " + partsDir, true);
         }

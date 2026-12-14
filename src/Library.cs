@@ -25,6 +25,7 @@ namespace ZergVOD
         int port;
         string token;
         string pendingSelect;
+        int listEpoch;
         bool samePort;
         DateTime lastPing = DateTime.MinValue;
         readonly object startLock = new object();
@@ -337,6 +338,8 @@ namespace ZergVOD
                 string[] tn = trackNames != null && trackNames.Length > 0 ? trackNames : AudioEngine.TrackNames;
                 var m = new Dictionary<string, object> { { "stamp", stamp }, { "dur", Math.Max(0, duration) }, { "chapters", chapters }, { "audio", tn.Length }, { "trackNames", tn } };
                 lock (meta) { meta[fi.FullName] = m; SaveMetaLocked(); }
+                Interlocked.Increment(ref listEpoch);
+                lock (storageLock) storageInfo = null;
                 ThreadPool.QueueUserWorkItem(_ => { try { Thumb(fi.FullName); } catch { } });
             }
             catch { }
@@ -485,7 +488,7 @@ namespace ZergVOD
             long v = 0; int n = 0;
             foreach (var f in Videos()) { n++; v ^= f.LastWriteTimeUtc.Ticks + f.Length; var r = new FileInfo(Path.Combine(ReviewDir(f.FullName), "review.json")); if (r.Exists) v ^= r.LastWriteTimeUtc.Ticks; }
             foreach (var b in Directory.Exists(Path.Combine(Root, "Sessions")) ? Directory.GetFiles(Path.Combine(Root, "Sessions"), "*.battles.json") : new string[0]) v ^= File.GetLastWriteTimeUtc(b).Ticks;
-            return n + "." + v.ToString("x");
+            return Volatile.Read(ref listEpoch) + "." + n + "." + v.ToString("x");
         }
 
         // ---------- HTTP (HTTP/1.1 Keep-Alive + TCP_NODELAY) ----------
