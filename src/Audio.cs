@@ -181,9 +181,9 @@ namespace ZergVOD
             }
         }
 
-        // Tolerance for continuous WASAPI QPC packet jitter (USB 1 ms framing, Bluetooth batching, SRC buffering).
-        // Appending contiguously within +/-40 ms prevents micro-gaps and sample drops that cause audible static/crackling.
-        const int JitterToleranceFrames = Rate / 25; // 1920 frames = 40 ms
+        // Tolerance for continuous WASAPI QPC packet jitter (USB 1 ms framing, Bluetooth A2DP/HFP batching, Sonar/SRC buffering).
+        // Appending contiguously within +/-80 ms prevents micro-gaps and sample drops that cause audible static/crackling.
+        const int JitterToleranceFrames = Rate * 80 / 1000; // 3840 frames = 80 ms
 
         long ResolveStart(long now, int frames, int flags, long qpc100ns)
         {
@@ -287,7 +287,9 @@ namespace ZergVOD
         public readonly int BlockAlign;
         public readonly bool IsFloat;
         public readonly bool Native;
+        public readonly uint ChannelMask;
         readonly bool dcBlock;
+        readonly float[] chanGainL, chanGainR;
 
         // Reusable packet scratch buffers (zero GC allocations during steady-state capture)
         byte[] rawBuf = new byte[0];
@@ -299,10 +301,19 @@ namespace ZergVOD
         float prevL, prevR;
         bool hasPrev;
 
-        // First-order DC-offset blocker state (~22 Hz cutoff at 48 kHz; eliminates analog mic DC bias)
+        // First-order DC-offset blocker state (~80 Hz cutoff at 48 kHz; eliminates analog mic DC bias/hum)
         float dcInL, dcOutL, dcInR, dcOutR;
 
+        // Auto-center detector for 2-channel XLR audio interfaces (Focusrite Scarlett, Behringer, Audient, GoXLR)
+        // where a single mic plugged into Input 1 (L) or Input 2 (R) leaves the other channel dead silent.
+        double micEnvL, micEnvR;
+        int micCenterMode; // 0 = stereo, 1 = L-only -> mono, 2 = R-only -> mono
+        int micCenterCount;
+
         public PcmConverter(int sampleRate, int channels, int bits, int blockAlign, bool isFloat, bool native, bool dcBlock)
+            : this(sampleRate, channels, bits, blockAlign, isFloat, native, dcBlock, 0) { }
+
+        public PcmConverter(int sampleRate, int channels, int bits, int blockAlign, bool isFloat, bool native, bool dcBlock, uint channelMask)
         {
             SampleRate = sampleRate;
             Channels = channels;
@@ -310,7 +321,77 @@ namespace ZergVOD
             BlockAlign = blockAlign;
             IsFloat = isFloat;
             Native = native;
+            ChannelMask = channelMask;
             this.dcBlock = dcBlock;
+            if (channels > 2) BuildDownmixMatrix(channels, channelMask, out chanGainL, out chanGainR);
+        }
+
+        /// Builds an exact stereo downmix matrix from WAVEFORMATEXTENSIBLE dwChannelMask (supports 2.1, Quad, 5.1,
+        /// 5.1 Side, 7.1, and 7.1.4 Dolby Atmos / Windows Sonic spatial audio), with safe fallback when mask == 0.
+        static void BuildDownmixMatrix(int ch, uint mask, out float[] gL, out float[] gR)
+        {
+            gL = new float[ch];
+            gR = new float[ch];
+            var bits = new List<uint>();
+            if (mask != 0)
+            {
+                for (int b = 0; b < 32 && bits.Count < ch; b++)
+                    if ((mask & (1u << b)) != 0) bits.Add(1u << b);
+            }
+            if (bits.Count == ch)
+            {
+                float sumL = 0f, sumR = 0f;
+                for (int i = 0; i < ch; i++)
+                {
+                    uint sp = bits[i];
+                    float wl = 0f, wr = 0f;
+                    switch (sp)
+                    {
+                        case 0x0001: wl = 1.0f; break;                                   // FL
+                        case 0x0002: wr = 1.0f; break;                                   // FR
+                        case 0x0004: wl = 0.7071f; wr = 0.7071f; break;                  // FC
+                        case 0x0008: break;                                              // LFE (omit from stereo mix to avoid mud/clipping)
+                        case 0x0010: wl = 0.7071f; break;                                // BL
+                        case 0x0020: wr = 0.7071f; break;                                // BR
+                        case 0x0040: wl = 0.85f; wr = 0.35f; break;                      // FLC
+                        case 0x0080: wl = 0.35f; wr = 0.85f; break;                      // FRC
+                        case 0x0100: wl = 0.5f; wr = 0.5f; break;                        // BC
+                        case 0x0200: wl = 0.7071f; break;                                // SL
+                        case 0x0400: wr = 0.7071f; break;                                // SR
+                        case 0x0800: wl = 0.4f; wr = 0.4f; break;                        // TC
+                        case 0x1000: wl = 0.5f; break;                                   // TFL
+                        case 0x2000: wl = 0.35f; wr = 0.35f; break;                      // TFC
+                        case 0x4000: wr = 0.5f; break;                                   // TFR
+                        case 0x8000: wl = 0.5f; break;                                   // TBL
+                        case 0x10000: wl = 0.35f; wr = 0.35f; break;                     // TBC
+                        case 0x20000: wr = 0.5f; break;                                  // TBR
+                        default: if ((i & 1) == 0) wl = 0.5f; else wr = 0.5f; break;
+                    }
+                    gL[i] = wl; gR[i] = wr;
+                    sumL += wl; sumR += wr;
+                }
+                float norm = Math.Max(1f, Math.Max(sumL, sumR) * 0.62f);
+                for (int i = 0; i < ch; i++) { gL[i] /= norm; gR[i] /= norm; }
+                return;
+            }
+            // Fallback when dwChannelMask is 0 or doesn't match channel count: standard Windows order
+            if (ch == 4)
+            {
+                gL[0] = 0.85f; gR[1] = 0.85f; gL[2] = 0.601f; gR[3] = 0.601f;
+            }
+            else if (ch == 6)
+            {
+                gL[0] = 0.80f; gR[1] = 0.80f; gL[2] = 0.566f; gR[2] = 0.566f; gL[4] = 0.566f; gR[5] = 0.566f;
+            }
+            else if (ch >= 8)
+            {
+                gL[0] = 0.72f; gR[1] = 0.72f; gL[2] = 0.509f; gR[2] = 0.509f; gL[4] = 0.509f; gR[5] = 0.509f; gL[6] = 0.509f; gR[7] = 0.509f;
+            }
+            else
+            {
+                int nL = (ch + 1) / 2, nR = ch / 2;
+                for (int i = 0; i < ch; i++) { if ((i & 1) == 0) gL[i] = 1f / Math.Max(1, nL); else gR[i] = 1f / Math.Max(1, nR); }
+            }
         }
 
         public bool IsDirectS16Stereo48k { get { return !IsFloat && Bits == 16 && Channels == 2 && SampleRate == 48000 && !dcBlock; } }
@@ -329,11 +410,13 @@ namespace ZergVOD
             ushort align = (ushort)Marshal.ReadInt16(wfex, 12);
             ushort bits = (ushort)Marshal.ReadInt16(wfex, 14);
             ushort cbSize = (ushort)Marshal.ReadInt16(wfex, 16);
+            uint mask = 0;
             bool isFloat = false;
             if (tag == 3) isFloat = true;
             else if (tag == 1) isFloat = false;
             else if (tag == 0xFFFE && cbSize >= 22)
             {
+                mask = (uint)Marshal.ReadInt32(wfex, 20);
                 byte[] gb = new byte[16];
                 Marshal.Copy(IntPtr.Add(wfex, 24), gb, 0, 16);
                 var sub = new Guid(gb);
@@ -347,13 +430,14 @@ namespace ZergVOD
             if (isFloat && bits != 32) return null;
             if (!isFloat && bits != 16 && bits != 24 && bits != 32) return null;
             if (align < ch * (bits / 8)) return null;
-            return new PcmConverter(rate, ch, bits, align, isFloat, native, dcBlock);
+            return new PcmConverter(rate, ch, bits, align, isFloat, native, dcBlock, mask);
         }
 
         public void Reset()
         {
             phase = 0; prevL = prevR = 0; hasPrev = false;
             dcInL = dcOutL = dcInR = dcOutR = 0;
+            micEnvL = micEnvR = 0; micCenterMode = 0; micCenterCount = 0;
         }
 
         static float Clamp(float v)
@@ -406,54 +490,36 @@ namespace ZergVOD
             {
                 l = ReadSample(b, frameOff);
                 r = ReadSample(b, frameOff + bps);
+                if (dcBlock)
+                {
+                    // Auto-center single-input 2ch XLR interfaces (Focusrite Scarlett, Behringer, Audient, GoXLR)
+                    // where the mic feeds only L or only R while the unused channel is dead silent.
+                    float al = l < 0f ? -l : l, ar = r < 0f ? -r : r;
+                    micEnvL = micEnvL * 0.999 + al * 0.001;
+                    micEnvR = micEnvR * 0.999 + ar * 0.001;
+                    if (++micCenterCount >= 4096)
+                    {
+                        micCenterCount = 0;
+                        if (micEnvL > 0.004 && micEnvR < micEnvL * 0.08) micCenterMode = 1;
+                        else if (micEnvR > 0.004 && micEnvL < micEnvR * 0.08) micCenterMode = 2;
+                        else if (micEnvL > 0.002 && micEnvR > 0.002) micCenterMode = 0;
+                    }
+                    if (micCenterMode == 1) r = l;
+                    else if (micCenterMode == 2) l = r;
+                }
                 return;
             }
-            // Standard Windows WAVEFORMATEXTENSIBLE speaker order: FL, FR, FC, LFE, BL, BR, [SL, SR]
-            if (Channels == 4)
-            {
-                float fl = ReadSample(b, frameOff);
-                float fr = ReadSample(b, frameOff + bps);
-                float bl = ReadSample(b, frameOff + bps * 2);
-                float br = ReadSample(b, frameOff + bps * 3);
-                l = (fl + 0.7071f * bl) * 0.85f;
-                r = (fr + 0.7071f * br) * 0.85f;
-                return;
-            }
-            if (Channels == 6)
-            {
-                float fl = ReadSample(b, frameOff);
-                float fr = ReadSample(b, frameOff + bps);
-                float fc = ReadSample(b, frameOff + bps * 2);
-                float bl = ReadSample(b, frameOff + bps * 4);
-                float br = ReadSample(b, frameOff + bps * 5);
-                l = (fl + 0.7071f * fc + 0.7071f * bl) * 0.80f;
-                r = (fr + 0.7071f * fc + 0.7071f * br) * 0.80f;
-                return;
-            }
-            if (Channels >= 8)
-            {
-                float fl = ReadSample(b, frameOff);
-                float fr = ReadSample(b, frameOff + bps);
-                float fc = ReadSample(b, frameOff + bps * 2);
-                float bl = ReadSample(b, frameOff + bps * 4);
-                float br = ReadSample(b, frameOff + bps * 5);
-                float sl = ReadSample(b, frameOff + bps * 6);
-                float sr = ReadSample(b, frameOff + bps * 7);
-                l = (fl + 0.7071f * fc + 0.7071f * bl + 0.7071f * sl) * 0.72f;
-                r = (fr + 0.7071f * fc + 0.7071f * br + 0.7071f * sr) * 0.72f;
-                return;
-            }
-            // Odd channel counts (3, 5, 7)
             float sumL = 0f, sumR = 0f;
-            int cntL = 0, cntR = 0;
             for (int c = 0; c < Channels; c++)
             {
+                float gl = chanGainL[c], gr = chanGainR[c];
+                if (gl == 0f && gr == 0f) continue;
                 float v = ReadSample(b, frameOff + c * bps);
-                if ((c & 1) == 0) { sumL += v; cntL++; }
-                else { sumR += v; cntR++; }
+                sumL += v * gl;
+                sumR += v * gr;
             }
-            l = cntL > 0 ? sumL / cntL : 0f;
-            r = cntR > 0 ? sumR / cntR : l;
+            l = sumL;
+            r = sumR;
         }
 
         void ApplyDcBlock(ref float l, ref float r)
@@ -479,7 +545,7 @@ namespace ZergVOD
                 {
                     double step = SampleRate / 48000.0;
                     int cnt = 0;
-                    while (phase < inFrames) { phase += step; cnt++; }
+                    while (phase < inFrames - 1) { phase += step; cnt++; }
                     phase -= inFrames;
                     outFrames = cnt;
                 }
@@ -738,13 +804,24 @@ namespace ZergVOD
                     catch { }
                     finally { if (pref != null) Marshal.ReleaseComObject(pref); }
                 }
-                IMMDevice dev = en.GetDefaultAudioEndpoint(dataFlow, 0);
-                try
+                // Try eConsole (0) first, then eCommunications (2) and eMultimedia (1) so headsets whose mic/chat
+                // endpoint is only assigned as Default Communications Device (Sonar, Astro, Bluetooth) still resolve.
+                foreach (int role in new[] { 0, 2, 1 })
                 {
-                    string id; dev.GetId(out id);
-                    return id;
+                    IMMDevice dev = null;
+                    try
+                    {
+                        dev = en.GetDefaultAudioEndpoint(dataFlow, role);
+                        if (dev != null)
+                        {
+                            string id; dev.GetId(out id);
+                            if (!string.IsNullOrEmpty(id)) return id;
+                        }
+                    }
+                    catch { }
+                    finally { if (dev != null) Marshal.ReleaseComObject(dev); }
                 }
-                finally { Marshal.ReleaseComObject(dev); }
+                return null;
             }
             catch { return null; } // no device at all right now
             finally { if (ownEn && en != null) Marshal.ReleaseComObject(en); }
@@ -829,13 +906,14 @@ namespace ZergVOD
                     try
                     {
                         PcmConverter conv = null;
+                        bool eventDriven = true;
                         if (kind == SourceKind.Process)
                         {
                             pid = findPid();
                             if (pid == 0) { Status = "not running"; Buffer.Clear(); Sleep(2000); continue; }
                             ac = ActivateProcess(pid);
                             int pFlags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                            // Prefer 32-bit float with high-quality SRC to avoid premature quantization/aliasing; fall back to s16le if rejected.
+                            // Prefer 32-bit float with high-quality SRC to avoid premature quantization/aliasing; fall back to s16le on a fresh IAudioClient if rejected.
                             fmt = MakeFloatFormat();
                             try
                             {
@@ -844,6 +922,7 @@ namespace ZergVOD
                             }
                             catch
                             {
+                                Marshal.ReleaseComObject(ac); ac = ActivateProcess(pid);
                                 Marshal.FreeCoTaskMem(fmt); fmt = MakeFormat();
                                 ac.Initialize(0, pFlags, 2000000, 0, fmt, IntPtr.Zero);
                                 conv = new PcmConverter(48000, 2, 16, 4, false, false, false);
@@ -853,74 +932,31 @@ namespace ZergVOD
                         {
                             devId = ResolvedDeviceId(0, preferredDeviceId, threadEn);
                             if (devId == null) { Status = "no device"; Buffer.Clear(); Sleep(5000); continue; }
-                            ac = ActivateDevice(0, devId, threadEn);
-                            // Capture in the endpoint's native mix format (no AUTOCONVERTPCM) to prevent Windows loopback static
-                            // on 44.1/96/192 kHz DACs and 5.1/7.1 surround gaming headsets.
-                            try
-                            {
-                                fmt = ac.GetMixFormat();
-                                conv = PcmConverter.TryParse(fmt, true, false);
-                                if (conv != null)
-                                    ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, fmt, IntPtr.Zero);
-                            }
-                            catch { conv = null; }
-                            if (conv == null)
-                            {
-                                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
-                                fmt = MakeFormat();
-                                ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, fmt, IntPtr.Zero);
-                                conv = new PcmConverter(48000, 2, 16, 4, false, false, false);
-                            }
+                            ac = InitEndpoint(0, devId, threadEn, true, false, out fmt, out conv, out eventDriven);
                         }
                         else
                         {
                             devId = ResolvedDeviceId(1, preferredDeviceId, threadEn);
                             if (devId == null) { Status = "no mic"; Buffer.Clear(); Sleep(5000); continue; }
-                            ac = ActivateDevice(1, devId, threadEn);
-                            // Keep eCategory = AudioCategory_Other (0) without RAW so Bluetooth headsets do not switch to
-                            // Hands-Free mode while Realtek/Intel/headset microphone noise-suppression APOs remain active.
-                            try
-                            {
-                                var ac2 = ac as IAudioClient2;
-                                if (ac2 != null)
-                                {
-                                    var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 0 };
-                                    ac2.SetClientProperties(ref props);
-                                }
-                            }
-                            catch { }
-                            try
-                            {
-                                fmt = ac.GetMixFormat();
-                                conv = PcmConverter.TryParse(fmt, true, true);
-                                if (conv != null)
-                                    ac.Initialize(0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, fmt, IntPtr.Zero);
-                            }
-                            catch { conv = null; }
-                            if (conv == null)
-                            {
-                                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
-                                fmt = MakeFormat();
-                                ac.Initialize(0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, fmt, IntPtr.Zero);
-                                conv = new PcmConverter(48000, 2, 16, 4, false, false, true);
-                            }
+                            ac = InitEndpoint(1, devId, threadEn, false, true, out fmt, out conv, out eventDriven);
                         }
 
-                        using (var ev = new AutoResetEvent(false))
+                        using (var ev = eventDriven ? new AutoResetEvent(false) : null)
                         {
                             try
                             {
-                                ac.SetEventHandle(ev.SafeWaitHandle.DangerousGetHandle());
+                                if (ev != null) ac.SetEventHandle(ev.SafeWaitHandle.DangerousGetHandle());
                                 Guid iid = IID_IAudioCaptureClient;
                                 cc = (IAudioCaptureClient)ac.GetService(ref iid);
                                 ac.Start();
                                 lastErr = null;
-                                Status = pid != 0 ? "capturing pid " + pid : "capturing";
-                                Log.Info("audio " + Name + ": " + Status + " (" + conv.Describe() + ")");
-                                int nextCheck = Environment.TickCount + 2000;
+                                Status = (pid != 0 ? "capturing pid " + pid : "capturing") + " (" + conv.Describe() + (eventDriven ? "" : " poll") + ")";
+                                Log.Info("audio " + Name + ": " + Status);
+                                DateTime nextCheckUtc = DateTime.UtcNow.AddSeconds(2);
                                 while (!stop)
                                 {
-                                    ev.WaitOne(50);
+                                    if (ev != null) ev.WaitOne(50);
+                                    else Thread.Sleep(10);
                                     int frames, pHr;
                                     while ((pHr = cc.GetNextPacketSize(out frames)) == 0 && frames > 0)
                                     {
@@ -943,9 +979,9 @@ namespace ZergVOD
                                     // Re-initialize immediately on headset replug / format change / audio service restart
                                     // instead of silently recording zeros for the rest of the session.
                                     if (pHr < 0) Marshal.ThrowExceptionForHR(pHr);
-                                    if (Environment.TickCount - nextCheck > 0)
+                                    if (DateTime.UtcNow >= nextCheckUtc)
                                     {
-                                        nextCheck = Environment.TickCount + 2000;
+                                        nextCheckUtc = DateTime.UtcNow.AddSeconds(2);
                                         if (kind == SourceKind.Process) { if (findPid() != pid) break; } // app restarted or closed
                                         else if (ResolvedDeviceId(kind == SourceKind.SystemLoopback ? 0 : 1, preferredDeviceId, threadEn) != devId) { Log.Info("audio " + Name + ": device changed, switching"); break; }
                                     }
@@ -1008,6 +1044,81 @@ namespace ZergVOD
             {
                 if (threadEn != null) Marshal.ReleaseComObject(threadEn);
             }
+        }
+
+        /// Multi-tier WASAPI endpoint initializer that handles every Windows audio driver quirk cleanly:
+        /// 1) Native mix format + event-driven (best quality, zero Windows SRC static on 44.1/96/192kHz & 5.1/7.1/Atmos).
+        /// 2) Native mix format + polling mode with default buffer period (fixes virtual drivers like VoiceMeeter/Nahimic/Sonar/BT HFP that reject EVENTCALLBACK or 200 ms buffers).
+        /// 3) Windows AUTOCONVERTPCM 48kHz stereo s16le (event-driven, then polling) on a fresh IAudioClient instance.
+        static IAudioClient InitEndpoint(int dataFlow, string devId, IMMDeviceEnumerator en, bool loopback, bool isMic, out IntPtr fmt, out PcmConverter conv, out bool eventDriven)
+        {
+            int baseFlag = loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+            Action<IAudioClient> applyMicProps = client =>
+            {
+                if (!isMic) return;
+                // Keep eCategory = AudioCategory_Other (0) without RAW so Bluetooth headsets stay in Hi-Fi A2DP
+                // while Realtek/Intel/headset microphone noise-suppression APOs stay active.
+                try
+                {
+                    var ac2 = client as IAudioClient2;
+                    if (ac2 != null)
+                    {
+                        var props = new AudioClientProperties { cbSize = (uint)Marshal.SizeOf(typeof(AudioClientProperties)), bIsOffload = 0, eCategory = 0, Options = 0 };
+                        ac2.SetClientProperties(ref props);
+                    }
+                }
+                catch { }
+            };
+
+            // Tier 1 & 2: Native mix format (event-driven 200 ms, then polling default buffer)
+            foreach (bool useEv in new[] { true, false })
+            {
+                IAudioClient ac = null; IntPtr f = IntPtr.Zero;
+                try
+                {
+                    ac = ActivateDevice(dataFlow, devId, en);
+                    applyMicProps(ac);
+                    f = ac.GetMixFormat();
+                    var parsed = PcmConverter.TryParse(f, true, isMic);
+                    if (parsed != null)
+                    {
+                        int flags = baseFlag | (useEv ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0);
+                        ac.Initialize(0, flags, useEv ? 2000000 : 0, 0, f, IntPtr.Zero);
+                        fmt = f; conv = parsed; eventDriven = useEv;
+                        return ac;
+                    }
+                }
+                catch { }
+                if (f != IntPtr.Zero) Marshal.FreeCoTaskMem(f);
+                if (ac != null) Marshal.ReleaseComObject(ac);
+            }
+
+            // Tier 3 & 4: AUTOCONVERTPCM 48 kHz stereo s16le on a fresh IAudioClient (event-driven, then polling)
+            Exception lastEx = null;
+            foreach (bool useEv in new[] { true, false })
+            {
+                IAudioClient ac = null; IntPtr f = IntPtr.Zero;
+                try
+                {
+                    ac = ActivateDevice(dataFlow, devId, en);
+                    applyMicProps(ac);
+                    f = MakeFormat();
+                    int flags = baseFlag | (useEv ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0) | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    ac.Initialize(0, flags, useEv ? 2000000 : 0, 0, f, IntPtr.Zero);
+                    fmt = f;
+                    conv = new PcmConverter(48000, 2, 16, 4, false, false, isMic);
+                    eventDriven = useEv;
+                    return ac;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (f != IntPtr.Zero) Marshal.FreeCoTaskMem(f);
+                    if (ac != null) Marshal.ReleaseComObject(ac);
+                }
+            }
+            fmt = IntPtr.Zero; conv = null; eventDriven = false;
+            throw lastEx ?? new InvalidOperationException("Could not initialize audio endpoint");
         }
 
         static bool IsPre2004Windows()
@@ -1334,12 +1445,7 @@ namespace ZergVOD
                 if (sysScaleQ12 != 4096) ApplyGain(bSys, bytes, sysScaleQ12);
                 if (micInMix && gotMic && bMic != null)
                 {
-                    for (int i = 0; i < bytes; i += 2)
-                    {
-                        int s = (short)(bSys[i] | bSys[i + 1] << 8) + (short)(bMic[i] | bMic[i + 1] << 8);
-                        if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
-                        bSys[i] = (byte)s; bSys[i + 1] = (byte)(s >> 8);
-                    }
+                    MixInto(bSys, bMic, bytes);
                 }
                 if (vad)
                 {
@@ -1360,6 +1466,30 @@ namespace ZergVOD
         {
             if (db == 0) return 4096;
             return (int)Math.Round(4096.0 * Math.Pow(10.0, db / 20.0));
+        }
+
+        /// Mixes src into dst with a transparent soft-knee limiter above +/-28000 (-1.3 dBFS):
+        /// bit-identical below 28000, smoothly prevents harsh digital clipping when a ZvZ engage + boosted mic peak together.
+        internal static void MixInto(byte[] dst, byte[] src, int len)
+        {
+            const int Knee = 28000, Head = 4767; // 28000 + 4767 = 32767
+            for (int i = 0; i + 1 < len; i += 2)
+            {
+                int s = (short)(dst[i] | (dst[i + 1] << 8)) + (short)(src[i] | (src[i + 1] << 8));
+                if (s > Knee)
+                {
+                    int over = s - Knee;
+                    s = Knee + (over * Head) / (over + Head);
+                    if (s > 32767) s = 32767;
+                }
+                else if (s < -Knee)
+                {
+                    int over = -s - Knee;
+                    s = -(Knee + (over * Head) / (over + Head));
+                    if (s < -32768) s = -32768;
+                }
+                dst[i] = (byte)s; dst[i + 1] = (byte)(s >> 8);
+            }
         }
 
         /// In-place fixed-point gain scaling on s16le PCM with saturation clamping (zero allocations).
@@ -1469,9 +1599,9 @@ namespace ZergVOD
                     if (peak > 0.002)
                     {
                         int db = (int)Math.Round(20.0 * Math.Log10(peak));
-                        return label + ": capturing (signal " + db + " dB)";
+                        return label + ": " + st + " (signal " + db + " dB)";
                     }
-                    return label + ": capturing (quiet right now)";
+                    return label + ": " + st + " (quiet right now)";
                 };
                 var lines = new List<string>
                 {

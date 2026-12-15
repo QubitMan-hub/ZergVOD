@@ -477,6 +477,79 @@ namespace ZergVOD
                     recovered.ConfigVersion == Config.CurrentVersion && !recovered.FirstRunDone && !recovered.TrackTeamSpeak && recovered.RamBuffer);
             }
             finally { try { File.Delete(badCfgPath); } catch { } }
+
+            // v4.0.1: Audio hardware variety tests (XLR single-channel auto-center, 2.1 & Atmos channelMask, 16kHz BT HFP, 65ms jitter, soft-knee mix)
+            var xlr = new PcmConverter(48000, 2, 32, 8, true, true, true);
+            byte[] xlrBuf = new byte[5120 * 8]; // 5120 frames (~107 ms): Left has 440 Hz voice, Right is dead silent (Scarlett Input 1)
+            for (int i = 0; i < 5120; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2.0 * Math.PI * 440.0 * i / 48000.0));
+                Buffer.BlockCopy(BitConverter.GetBytes(s), 0, xlrBuf, i * 8, 4);
+            }
+            int xlrOut;
+            byte[] xlrRes = xlr.ConvertBytes(xlrBuf, 5120, out xlrOut);
+            int tailR = 0;
+            for (int i = 4600; i < xlrOut; i++) tailR = Math.Max(tailR, Math.Abs((short)(xlrRes[i * 4 + 2] | (xlrRes[i * 4 + 3] << 8))));
+            Check("PcmConverter auto-centers Left-only 2ch XLR mic (Focusrite/GoXLR)", tailR > 9000, "tailR=" + tailR);
+
+            // 2.1 (FL|FR|LFE = 0x0B): LFE alone must not leak asymmetrically into Left
+            var c21 = new PcmConverter(48000, 3, 32, 12, true, true, false, 0x000Bu);
+            byte[] raw21 = new byte[64 * 12];
+            for (int i = 0; i < 64; i++)
+            {
+                Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, raw21, i * 12 + 0, 4); // FL
+                Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, raw21, i * 12 + 4, 4); // FR
+                Buffer.BlockCopy(BitConverter.GetBytes(0.9f), 0, raw21, i * 12 + 8, 4); // LFE
+            }
+            int n21;
+            byte[] o21 = c21.ConvertBytes(raw21, 64, out n21);
+            short l21 = (short)(o21[0] | (o21[1] << 8)), r21 = (short)(o21[2] | (o21[3] << 8));
+            Check("PcmConverter 2.1 channelMask keeps L/R symmetric without LFE imbalance", l21 == r21 && l21 > 10000, "l=" + l21 + ", r=" + r21);
+
+            // 7.1.4 Dolby Atmos (12ch, FL|FR|FC|LFE|BL|BR|SL|SR|TFL|TFR|TBL|TBR = 0x2D63F)
+            var cAtmos = new PcmConverter(48000, 12, 32, 48, true, true, false, 0x2D63Fu);
+            byte[] rawAtmos = new byte[64 * 48];
+            for (int i = 0; i < 64; i++)
+            {
+                Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, rawAtmos, i * 48 + 0, 4);   // FL
+                Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, rawAtmos, i * 48 + 4, 4);   // FR
+                Buffer.BlockCopy(BitConverter.GetBytes(0.4f), 0, rawAtmos, i * 48 + 32, 4);  // TFL
+                Buffer.BlockCopy(BitConverter.GetBytes(0.4f), 0, rawAtmos, i * 48 + 36, 4);  // TFR
+            }
+            int nAt;
+            byte[] oAt = cAtmos.ConvertBytes(rawAtmos, 64, out nAt);
+            short lAt = (short)(oAt[0] | (oAt[1] << 8)), rAt = (short)(oAt[2] | (oAt[3] << 8));
+            Check("PcmConverter 7.1.4 Atmos channelMask downmixes symmetrically", lAt == rAt && lAt > 8000, "l=" + lAt + ", r=" + rAt);
+
+            // 16 kHz Bluetooth HFP mono mic -> 48 kHz stereo upsampling
+            var c16 = new PcmConverter(16000, 1, 16, 2, false, true, false);
+            byte[] raw16 = new byte[320 * 2]; // 20 ms @ 16 kHz -> ~960 frames @ 48 kHz
+            for (int i = 0; i < 320; i++) { short s = (short)(Math.Sin(2.0 * Math.PI * 300.0 * i / 16000.0) * 14000); raw16[i * 2] = (byte)s; raw16[i * 2 + 1] = (byte)(s >> 8); }
+            int n16;
+            byte[] o16 = c16.ConvertBytes(raw16, 320, out n16);
+            Check("PcmConverter 16kHz Bluetooth HFP mono upsamples cleanly to ~960 frames", n16 >= 954 && n16 <= 962, "n16=" + n16);
+
+            // 65 ms Bluetooth/Sonar burst jitter immunity in PcmBuffer
+            var btBuf = new PcmBuffer();
+            long btBase = PcmBuffer.NowFrame() - 4800;
+            long btQpc1 = (long)Math.Round(btBase * (10000000.0 / 48000.0));
+            long btQpc2 = (long)Math.Round((btBase + 480 + 3120) * (10000000.0 / 48000.0)); // +65 ms jitter spike
+            btBuf.WritePcm(p1, 480, 0, btQpc1);
+            btBuf.WritePcm(p2, 480, 0, btQpc2);
+            byte[] btRead = new byte[960 * 4];
+            bool btGot = btBuf.Read(btRead, btBase);
+            bool btGap = false;
+            for (int i = 0; i < 960; i++) if ((short)(btRead[i * 4] | (btRead[i * 4 + 1] << 8)) != 12000) { btGap = true; break; }
+            Check("PcmBuffer stays contiguous under 65 ms Bluetooth/Sonar burst jitter", btGot && !btGap);
+
+            // Soft-knee MixInto: bit-identical below 28000, smooth anti-clipping above
+            byte[] mDst = new byte[4], mSrc = new byte[4];
+            short a1 = 10000, b1 = 12000, a2 = 25000, b2 = 25000;
+            mDst[0] = (byte)a1; mDst[1] = (byte)(a1 >> 8); mDst[2] = (byte)a2; mDst[3] = (byte)(a2 >> 8);
+            mSrc[0] = (byte)b1; mSrc[1] = (byte)(b1 >> 8); mSrc[2] = (byte)b2; mSrc[3] = (byte)(b2 >> 8);
+            AudioEngine.MixInto(mDst, mSrc, 4);
+            short rLo = (short)(mDst[0] | (mDst[1] << 8)), rHi = (short)(mDst[2] | (mDst[3] << 8));
+            Check("MixInto is bit-identical below 28000 and soft-limits peaks without clipping", rLo == 22000 && rHi > 30000 && rHi < 32767, "lo=" + rLo + ", hi=" + rHi);
         }
     }
 }
