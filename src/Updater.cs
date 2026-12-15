@@ -64,7 +64,11 @@ namespace ZergVOD
                 Thread.Sleep(3000); // let the app settle first
                 while (true)
                 {
-                    if (cfg.CheckUpdates) Check(cfg);
+                    if (cfg.CheckUpdates && Interlocked.CompareExchange(ref checking, 1, 0) == 0)
+                    {
+                        try { Check(cfg); }
+                        finally { Interlocked.Exchange(ref checking, 0); }
+                    }
                     Thread.Sleep(TimeSpan.FromHours(1));
                 }
             }) { IsBackground = true, Name = "updates", Priority = ThreadPriority.BelowNormal }.Start();
@@ -90,6 +94,9 @@ namespace ZergVOD
         public static string CheckNow(Config cfg)
         {
             if (cfg == null) return "error: missing config";
+            if (Latest != null) return "update:" + Latest;
+            // If an automatic background check is already in flight, wait briefly for its result instead of falsely reporting "latest".
+            for (int i = 0; i < 60 && Volatile.Read(ref checking) != 0; i++) Thread.Sleep(100);
             if (Latest != null) return "update:" + Latest;
             // Guard against rapid button mashing while still allowing a fresh check after 8 seconds
             if ((DateTime.UtcNow - lastCheckUtc).TotalSeconds >= 8 && Interlocked.CompareExchange(ref checking, 1, 0) == 0)
@@ -197,11 +204,19 @@ namespace ZergVOD
                     // a running exe can be renamed but not overwritten: move it aside, put the new one in its place
                     try { File.Delete(old); } catch { }
                     File.Move(exe, old);
-                    try { File.Copy(file, exe, true); }
-                    catch { File.Move(old, exe); throw; }
+                    try
+                    {
+                        File.Copy(file, exe, true);
+                        Log.Info("updated to " + snapVer + ", restarting");
+                        Process.Start(exe, "--after-update " + Process.GetCurrentProcess().Id);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(exe)) File.Delete(exe); } catch { }
+                        try { if (File.Exists(old) && !File.Exists(exe)) File.Move(old, exe); } catch { }
+                        throw;
+                    }
                     try { File.Delete(file); } catch { }
-                    Log.Info("updated to " + snapVer + ", restarting");
-                    Process.Start(exe, "--after-update " + Process.GetCurrentProcess().Id);
                     quit();
                 }
                 catch (Exception e)

@@ -53,7 +53,14 @@ namespace ZergVOD
         {
             onUi(() =>
             {
-                try { var sc = new System.Collections.Specialized.StringCollection(); sc.Add(path); System.Windows.Forms.Clipboard.SetFileDropList(sc); }
+                try
+                {
+                    var sc = new System.Collections.Specialized.StringCollection();
+                    sc.Add(path);
+                    var data = new System.Windows.Forms.DataObject();
+                    data.SetFileDropList(sc);
+                    System.Windows.Forms.Clipboard.SetDataObject(data, true, 5, 100);
+                }
                 catch (Exception e) { Log.Info("clipboard: " + e.Message); }
             });
         }
@@ -189,10 +196,14 @@ namespace ZergVOD
             catch { }
         }
 
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+        volatile bool viewerSeen;
+
         static IntPtr FindViewer(out bool errorPage)
         {
             IntPtr found = IntPtr.Zero;
             bool err = false;
+            string profile = Path.Combine(Program.DataDir, "window");
             EnumWindows((h, l) =>
             {
                 if (!IsWindowVisible(h)) return true;
@@ -202,7 +213,15 @@ namespace ZergVOD
                 if (c.ToString().StartsWith("Chrome_WidgetWin"))
                 {
                     if (title == "ZergVOD") { found = h; err = false; return false; }
-                    if (title == "127.0.0.1" || title.StartsWith("127.0.0.1:")) { found = h; err = true; }
+                    if (title == "127.0.0.1" || title.StartsWith("127.0.0.1:"))
+                    {
+                        // Never match or close an unrelated Edge/Chrome window visiting another local dev server.
+                        int wpid;
+                        GetWindowThreadProcessId(h, out wpid);
+                        string cmd = ReadCommandLine(wpid);
+                        if (!string.IsNullOrEmpty(cmd) && cmd.IndexOf(profile, StringComparison.OrdinalIgnoreCase) >= 0)
+                        { found = h; err = true; }
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
@@ -232,7 +251,7 @@ namespace ZergVOD
             string id = selectPath != null ? Id(selectPath) : null;
             bool viewerError;
             IntPtr w = FindViewer(out viewerError);
-            if (w != IntPtr.Zero && !viewerError && (samePort || (DateTime.UtcNow - lastPing).TotalSeconds < 10)) // the open window polls this port and will pick it up
+            if (w != IntPtr.Zero && !viewerError && (samePort || viewerSeen || (DateTime.UtcNow - lastPing).TotalSeconds < 10)) // the open window polls this port and will pick it up
             {
                 Interlocked.Exchange(ref pendingSelect, id); // the open page picks this up on its next poll
                 if (IsIconic(w)) ShowWindow(w, 9);
@@ -251,6 +270,7 @@ namespace ZergVOD
             {
                 // If Edge stayed alive as a windowless background process holding our profile lock, clear it first so the window actually opens.
                 KillOrphanedViewer(profile);
+                viewerSeen = true;
                 Process.Start(psi);
                 return;
             }
@@ -263,6 +283,7 @@ namespace ZergVOD
                     for (int i = 0; i < 40 && FindViewer() != IntPtr.Zero; i++) Thread.Sleep(50);
                     KillOrphanedViewer(profile);
                     Thread.Sleep(200);
+                    viewerSeen = true;
                     Process.Start(psi);
                 }
                 catch (Exception e) { Log.Info("reopen viewer: " + e.Message); }
@@ -677,7 +698,10 @@ namespace ZergVOD
             tags = ReviewSearchText(rv);
             lock (meta)
             {
-                m["revStamp"] = stamp; m["revKills"] = kills; m["revDeaths"] = deaths; m["revTags"] = tags;
+                // Replace with a shallow copy so concurrent readers never hit Dictionary.Resize() on the cached instance.
+                var copy = new Dictionary<string, object>(m);
+                copy["revStamp"] = stamp; copy["revKills"] = kills; copy["revDeaths"] = deaths; copy["revTags"] = tags;
+                meta[video.FullName] = copy;
                 metaDirty = true;
             }
         }
@@ -697,6 +721,7 @@ namespace ZergVOD
                     return ka;
                 case "/api/state":
                     lastPing = DateTime.UtcNow;
+                    viewerSeen = true;
                     string sel = Interlocked.Exchange(ref pendingSelect, null);
                     SendJson(s, new Dictionary<string, object>
                     {
@@ -836,6 +861,20 @@ namespace ZergVOD
                 case "/api/stats":
                     SendJson(s, cfg.FeatStats ? Stats.Summary() : null, ka);
                     return ka;
+                case "/api/copytext":
+                    if (method != "POST") { Send(s, 405, "text/plain", new byte[0], null, method, ka); return ka; }
+                    string ctxt = Encoding.UTF8.GetString(body ?? new byte[0]);
+                    onUi(() =>
+                    {
+                        try
+                        {
+                            if (!string.IsNullOrEmpty(ctxt))
+                                System.Windows.Forms.Clipboard.SetDataObject(ctxt, true, 5, 100);
+                        }
+                        catch { }
+                    });
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/peaks":
                     if (file == null || !File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
                     SendJson(s, Peaks(file), ka);
@@ -866,6 +905,7 @@ namespace ZergVOD
                     SendJson(s, "ok", ka);
                     return ka;
                 case "/api/draw": // callouts drawn on the video, kept next to it
+                    if (!File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
                     string dj = Encoding.UTF8.GetString(body);
                     System.Collections.ICollection parsed = null;
                     try { parsed = Json.Parse(dj) as System.Collections.ICollection; } catch { }
@@ -882,11 +922,6 @@ namespace ZergVOD
                     return ka;
                 case "/api/copyfile":
                     CopyFile(file);
-                    SendJson(s, "ok", ka);
-                    return ka;
-                case "/api/copytext":
-                    string ctxt = Encoding.UTF8.GetString(body ?? new byte[0]);
-                    onUi(() => { try { if (!string.IsNullOrEmpty(ctxt)) System.Windows.Forms.Clipboard.SetText(ctxt); } catch { } });
                     SendJson(s, "ok", ka);
                     return ka;
                 case "/api/snapshot": // PNG of a frame + drawing, for Discord
@@ -907,9 +942,17 @@ namespace ZergVOD
                     SendJson(s, new Dictionary<string, object> { { "title", nt }, { "note", nn } }, ka);
                     return ka;
                 case "/api/delete": // to the Recycle Bin, never permanently
-                    Storage.Recycle(file);
+                    Exception delErr = null;
+                    for (int attempt = 0; attempt < 5; attempt++)
+                    {
+                        try { Storage.Recycle(file); delErr = null; break; }
+                        catch (Exception ex) { delErr = ex; Thread.Sleep(150); }
+                    }
+                    if (delErr != null) throw delErr;
                     SetUserNote(file, "", "");
                     lock (meta) { if (meta.Remove(file)) SaveMetaLocked(); }
+                    lock (storageLock) storageInfo = null;
+                    Interlocked.Increment(ref listEpoch);
                     SendJson(s, "ok", ka);
                     return ka;
             }
@@ -975,10 +1018,14 @@ namespace ZergVOD
                 using (var p = Process.Start(psi))
                 {
                     Job.Assign(p);
+                    // Drain stderr asynchronously so ffmpeg can never deadlock on a full stderr pipe buffer.
+                    p.ErrorDataReceived += delegate { };
+                    p.BeginErrorReadLine();
+                    using (var wd = new System.Threading.Timer(_ => { try { if (!p.HasExited) p.Kill(); } catch { } }, null, 20000, Timeout.Infinite))
                     using (var ms = new MemoryStream(65536))
                     {
-                        p.StandardOutput.BaseStream.CopyTo(ms);
-                        p.WaitForExit(15000);
+                        try { p.StandardOutput.BaseStream.CopyTo(ms); } catch { }
+                        if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } }
                         pcm = ms.ToArray();
                     }
                 }
@@ -987,7 +1034,14 @@ namespace ZergVOD
                 var samples = new short[n];
                 Buffer.BlockCopy(pcm, 0, samples, 0, n * 2);
                 var result = ComputePeaks(samples, dur, 160, trackLabel);
-                try { File.WriteAllText(cache, ToJson(result), new UTF8Encoding(false)); } catch { }
+                try
+                {
+                    string tmp = cache + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    File.WriteAllText(tmp, ToJson(result), new UTF8Encoding(false));
+                    if (File.Exists(cache)) { try { File.Replace(tmp, cache, null); } catch { File.Delete(tmp); } }
+                    else File.Move(tmp, cache);
+                }
+                catch { }
                 return result;
             }
             catch (Exception e) { Log.Info("peaks: " + e.Message); return null; }

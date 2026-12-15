@@ -290,7 +290,8 @@ namespace ZergVOD
         readonly Config cfg;
         readonly Recorder rec;
         readonly HashSet<string> done = new HashSet<string>();
-        int next = Environment.TickCount, busy;
+        DateTime nextUtc = DateTime.MinValue;
+        int busy;
 
         public Killboard(Config cfg, Recorder rec) { this.cfg = cfg; this.rec = rec; }
 
@@ -299,9 +300,9 @@ namespace ZergVOD
         /// Called from the 2 s UI timer. Polls every 60 s when clips or the webhook are on, else every 4 min (for the review).
         public void Tick()
         {
-            if (!rec.Armed || !Needed || Environment.TickCount - next < 0) return;
+            if (!rec.Armed || !Needed || DateTime.UtcNow < nextUtc) return;
             bool fast = cfg.FeatAutoClips || cfg.FeatWebhook || cfg.FeatStats;
-            next = Environment.TickCount + (fast ? 60000 : 4 * 60000);
+            nextUtc = DateTime.UtcNow.AddSeconds(fast ? 60 : 240);
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -354,20 +355,60 @@ namespace ZergVOD
             return Regex.IsMatch(url ?? "", @"^https://(discord\.com|discordapp\.com|ptb\.discord\.com|canary\.discord\.com)/api/webhooks/\d+/[\w-]+$");
         }
 
+        static readonly object postLock = new object();
+        static readonly Queue<Action> postQueue = new Queue<Action>();
+        static bool postRunning;
+
+        static void EnqueuePost(Action work)
+        {
+            lock (postLock)
+            {
+                postQueue.Enqueue(work);
+                if (postRunning) return;
+                postRunning = true;
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                while (true)
+                {
+                    Action next;
+                    lock (postLock)
+                    {
+                        if (postQueue.Count == 0) { postRunning = false; return; }
+                        next = postQueue.Dequeue();
+                    }
+                    try { next(); } catch { }
+                }
+            });
+        }
+
         public static void Post(Config cfg, object ev, bool kill, string clip, double silver)
         {
             if (!Valid(cfg.WebhookUrl)) return;
-            if (clip != null && File.Exists(clip))
+            EnqueuePost(() =>
             {
-                double dur = Ff.Duration(clip);
-                if (dur >= 1)
+                if (clip != null && File.Exists(clip))
                 {
-                    string req = "{\"start\":0,\"end\":" + Ff.F(dur) + ",\"limitMB\":10,\"tracks\":[0],\"height\":1080}";
-                    var job = Share.Start(cfg, clip, req, Path.Combine(cfg.ResolvedOutputDir, "Shared"), small => Send(cfg, ev, kill, small, silver), () => Send(cfg, ev, kill, null, silver));
-                    if (job != null) return; // Send runs when the small copy is ready (or falls back to text card on error)
+                    double dur = Ff.Duration(clip);
+                    if (dur >= 1)
+                    {
+                        string req = "{\"start\":0,\"end\":" + Ff.F(dur) + ",\"limitMB\":10,\"tracks\":[0],\"height\":1080}";
+                        ShareJob job = null;
+                        // Wait briefly if another multi-kill webhook clip or manual Share is currently encoding.
+                        for (int i = 0; i < 60 && job == null; i++)
+                        {
+                            job = Share.Start(cfg, clip, req, Path.Combine(cfg.ResolvedOutputDir, "Shared"), small => Send(cfg, ev, kill, small, silver), () => Send(cfg, ev, kill, null, silver));
+                            if (job == null) Thread.Sleep(500);
+                        }
+                        if (job != null)
+                        {
+                            for (int i = 0; i < 240 && job.State == "running"; i++) Thread.Sleep(500);
+                            return;
+                        }
+                    }
                 }
-            }
-            Send(cfg, ev, kill, null, silver);
+                Send(cfg, ev, kill, null, silver);
+            });
         }
 
         static void Send(Config cfg, object ev, bool kill, string file, double silver)
@@ -610,6 +651,11 @@ namespace ZergVOD
             {
                 try
                 {
+                    // Clean up any stale *.mp4.bak files left behind by interrupted chapter remuxes.
+                    string sessDir = Path.Combine(cfg.ResolvedOutputDir, "Sessions");
+                    if (Directory.Exists(sessDir))
+                        foreach (var bak in Directory.GetFiles(sessDir, "*.mp4.bak"))
+                            try { if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(bak)).TotalMinutes > 10) File.Delete(bak); } catch { }
                     var now = DateTime.Now;
                     if (cfg.SessionKeepDays > 0)
                         foreach (var f in Videos(cfg, "Sessions").ToList())
@@ -676,7 +722,7 @@ namespace ZergVOD
                     tmp = Path.Combine(f.DirectoryName, Path.GetFileNameWithoutExtension(f.Name) + ".tmp.mp4");
                     string tag = targetCodec == "hevc" ? " -tag:v hvc1" : "";
                     Log.Info("shrink: " + f.Name + " -> " + targetCodec + " with " + enc);
-                    var psi = new System.Diagnostics.ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + f.FullName + "\" -map 0 -map_chapters 0 -c copy -c:v " + enc + tag + " -movflags +faststart \"" + tmp + "\"")
+                    var psi = new System.Diagnostics.ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -i \"" + f.FullName + "\" -map 0:v -map 0:a -map_metadata 0 -map_chapters 0 -c copy -c:v " + enc + tag + " -movflags +faststart \"" + tmp + "\"")
                     { UseShellExecute = false, CreateNoWindow = true };
                     p = System.Diagnostics.Process.Start(psi);
                     Job.Assign(p);
@@ -684,17 +730,24 @@ namespace ZergVOD
                     while (!p.WaitForExit(2000))
                         if (IdleSeconds() < 60 || System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Online || ProcessScan.FindMatchingPids(cfg.GameExe).Count > 0)
                         { try { p.Kill(); } catch { } p.WaitForExit(); Log.Info("shrink: paused (PC active or Albion launched)"); return; }
-                    if (p.ExitCode != 0 || !File.Exists(tmp)) return;
+                    if (p.ExitCode != 0 || !File.Exists(tmp)) { lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(f.LastWriteTimeUtc.Ticks, "skip"); return; }
                     double a = Ff.Duration(f.FullName), b = Ff.Duration(tmp);
                     if (Math.Abs(a - b) > 0.5 || Streams(tmp) != Streams(f.FullName) || new FileInfo(tmp).Length >= f.Length)
-                    { Log.Info("shrink: check failed (" + a + " vs " + b + "), kept original"); return; }
+                    {
+                        Log.Info("shrink: check failed (" + a + " vs " + b + "), kept original");
+                        lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(f.LastWriteTimeUtc.Ticks, "skip");
+                        return;
+                    }
                     var stamp = f.LastWriteTime;
                     long before = f.Length, after = new FileInfo(tmp).Length;
-                    if (!SilentRecyclePath(f.FullName)) { Log.Info("shrink: original is in use, skipped"); return; }
-                    File.Move(tmp, f.FullName);
-                    tmp = null;
-                    File.SetLastWriteTime(f.FullName, stamp); // keep its place in the list and the retention clock
-                    lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp.Ticks, targetCodec);
+                    lock (gate)
+                    {
+                        if (!SilentRecyclePath(f.FullName)) { Log.Info("shrink: original is in use, skipped"); return; }
+                        File.Move(tmp, f.FullName);
+                        tmp = null;
+                        File.SetLastWriteTime(f.FullName, stamp); // keep its place in the list and the retention clock
+                    }
+                    lock (codecCache) codecCache[f.FullName] = new KeyValuePair<long, string>(stamp.ToUniversalTime().Ticks, targetCodec);
                     Log.Info("shrink: " + f.Name + " " + (before >> 20) + " MB -> " + (after >> 20) + " MB (" + targetCodec + ")");
                 }
                 catch (Exception e) { Log.Info("shrink: " + e.Message); }
@@ -722,20 +775,30 @@ namespace ZergVOD
             codec = "hevc";
             try
             {
-                string c = File.ReadAllText(Path.Combine(Program.DataDir, "encoder.txt"));
+                string path = Path.Combine(Program.DataDir, "encoder.txt");
+                if (!File.Exists(path)) return null;
+                var pipes = new List<string>();
+                foreach (var line in File.ReadAllLines(path))
+                {
+                    var kv = line.Split('|');
+                    if (kv.Length == 2 && !kv[0].StartsWith("screenmask/")) pipes.Add(kv[1].Trim());
+                }
                 // Prefer hardware AV1 when the GPU supports it (plays natively in Edge/Windows 11, smallest files)
-                if (c.StartsWith("av1-"))
+                string av1 = pipes.FirstOrDefault(x => x.StartsWith("av1-"));
+                if (av1 != null)
                 {
                     codec = "av1";
                     int aq = (q + 2) * 4;
-                    if (c.Contains("-nvenc")) return "av1_nvenc -preset p6 -rc vbr -cq " + (q + 2) + " -b:v 0";
-                    if (c.Contains("-qsv")) return "av1_qsv -preset slower -global_quality " + aq;
-                    if (c.Contains("-amf")) return "av1_amf -quality quality -rc cqp -qp_i " + aq + " -qp_p " + (aq + 8);
+                    if (av1.Contains("-nvenc")) return "av1_nvenc -preset p6 -rc vbr -cq " + (q + 2) + " -b:v 0";
+                    if (av1.Contains("-qsv")) return "av1_qsv -preset slower -global_quality " + aq;
+                    if (av1.Contains("-amf")) return "av1_amf -quality quality -rc cqp -qp_i " + aq + " -qp_p " + (aq + 8);
                 }
                 if (!Ff.HevcPlayable()) return null;
-                if (c.Contains("-nvenc")) return "hevc_nvenc -preset p6 -rc vbr -cq " + q + " -b:v 0";
-                if (c.Contains("-qsv")) return "hevc_qsv -preset slower -global_quality " + q;
-                if (c.Contains("-amf")) return "hevc_amf -quality quality -rc cqp -qp_i " + q + " -qp_p " + (q + 2);
+                string hevc = pipes.FirstOrDefault(x => x.StartsWith("hevc-"));
+                string src = hevc ?? pipes.FirstOrDefault() ?? "";
+                if (src.Contains("-nvenc")) return "hevc_nvenc -preset p6 -rc vbr -cq " + q + " -b:v 0";
+                if (src.Contains("-qsv")) return "hevc_qsv -preset slower -global_quality " + q;
+                if (src.Contains("-amf")) return "hevc_amf -quality quality -rc cqp -qp_i " + q + " -qp_p " + (q + 2);
             }
             catch { }
             return null;
@@ -751,8 +814,9 @@ namespace ZergVOD
         static int Streams(string f)
         {
             string o;
-            Ff.Run(Ff.Ffprobe, "-v error -show_entries stream=index -of csv=p=0 \"" + f + "\"", out o, 15000);
-            return o.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+            // Count only video + audio streams (ignore mov_text chapter streams that MP4 muxing adds/normalizes).
+            Ff.Run(Ff.Ffprobe, "-v error -show_entries stream=codec_type -of csv=p=0 \"" + f + "\"", out o, 15000);
+            return o.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Count(t => t == "video" || t == "audio");
         }
     }
 }

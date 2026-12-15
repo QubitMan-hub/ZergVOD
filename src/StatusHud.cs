@@ -38,6 +38,7 @@ namespace ZergVOD
         [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hDC);
         [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObj);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObj);
+        [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
 
         readonly Config cfg;
@@ -69,6 +70,8 @@ namespace ZergVOD
                 X = -2000, Y = -2000, Width = 1, Height = 1
             };
             CreateHandle(cp);
+            // Exclude the REC pill from Windows Graphics Capture so exclusive-fullscreen ScreenMode never burns the HUD into videos.
+            try { SetWindowDisplayAffinity(Handle, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */); } catch { }
             tick = new Timer { Interval = 1000 };
             tick.Tick += (s, e) => Refresh();
         }
@@ -220,12 +223,13 @@ namespace ZergVOD
                         g.DrawString(text, pillFont, tb, tx, ty);
                 }
 
-                IntPtr screenDc = GetDC(IntPtr.Zero);
-                IntPtr memDc = CreateCompatibleDC(screenDc);
-                IntPtr hBmp = bmp.GetHbitmap(Color.FromArgb(0));
-                IntPtr oldBmp = SelectObject(memDc, hBmp);
+                IntPtr screenDc = IntPtr.Zero, memDc = IntPtr.Zero, hBmp = IntPtr.Zero, oldBmp = IntPtr.Zero;
                 try
                 {
+                    screenDc = GetDC(IntPtr.Zero);
+                    memDc = CreateCompatibleDC(screenDc);
+                    hBmp = bmp.GetHbitmap(Color.FromArgb(0));
+                    oldBmp = SelectObject(memDc, hBmp);
                     var size = new SIZE { cx = w, cy = h };
                     var src = new POINT { X = 0, Y = 0 };
                     var dst = new POINT { X = x, Y = y };
@@ -234,10 +238,10 @@ namespace ZergVOD
                 }
                 finally
                 {
-                    SelectObject(memDc, oldBmp);
-                    DeleteObject(hBmp);
-                    DeleteDC(memDc);
-                    ReleaseDC(IntPtr.Zero, screenDc);
+                    if (oldBmp != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, oldBmp);
+                    if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                    if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                    if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
                 }
             }
 

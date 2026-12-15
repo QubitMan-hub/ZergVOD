@@ -274,8 +274,11 @@ namespace ZergVOD
             tune.LinkClicked += async (s, e) =>
             {
                 tune.Enabled = false; tune.Text = "Listening for the test tone..."; Refit();
+                string oid = outDev.SelectedIndex >= 0 && outDev.SelectedIndex < outDevIds.Count ? outDevIds[outDev.SelectedIndex] : "";
+                int selFps = fps.SelectedIndex >= 0 && fps.SelectedIndex < Fpss.Length ? Fpss[fps.SelectedIndex] : cfg.Fps;
+                var testCfg = new Config { OutputDeviceId = oid, Fps = selFps, GameExe = cfg.GameExe, SystemAudioAdvanceMs = cfg.SystemAudioAdvanceMs, GameAudioAdvanceMs = cfg.GameAudioAdvanceMs };
                 string msg;
-                try { msg = await System.Threading.Tasks.Task.Run(() => AudioSync.Calibrate(cfg)); }
+                try { msg = await System.Threading.Tasks.Task.Run(() => AudioSync.Calibrate(testCfg)); }
                 catch (Exception ex) { msg = "Audio sync check failed: " + ex.Message; }
                 if (IsDisposed) return;
                 tune.Enabled = true; tune.Text = "Fine-tune audio sync"; Refit();
@@ -610,13 +613,22 @@ namespace ZergVOD
         void UpdateFf()
         {
             bool found;
+            bool tooOld = false;
             if (!string.IsNullOrEmpty(pendingFfmpegPath))
             {
-                found = File.Exists(pendingFfmpegPath);
+                string dir = Path.GetDirectoryName(pendingFfmpegPath) ?? "";
+                bool hasBoth = File.Exists(pendingFfmpegPath) && File.Exists(Path.Combine(dir, "ffprobe.exe"));
+                if (hasBoth)
+                {
+                    string o;
+                    found = Ff.Run(pendingFfmpegPath, "-hide_banner -filters", out o, 8000) == 0 && o.Contains("gfxcapture");
+                    tooOld = !found;
+                }
+                else found = false;
             }
-            else found = Ff.Ffmpeg != null || Ff.Locate(cfg);
+            else { found = Ff.Ffmpeg != null || Ff.Locate(cfg); tooOld = Ff.TooOld; }
             if (welcome) ((Control)AcceptButton).Enabled = found;
-            ffStatus.Text = found ? "FFmpeg ready" : Ff.TooOld ? "FFmpeg is too old (needs 8.1+)." : "FFmpeg is needed to record.";
+            ffStatus.Text = found ? "FFmpeg ready" : tooOld ? "FFmpeg is too old (needs 8.1+ with ffprobe)." : "FFmpeg is needed to record.";
             ffStatus.ForeColor = found ? Theme.SubText : Theme.Rec;
             ffInstall.Visible = ffLocate.Visible = !found;
         }

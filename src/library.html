@@ -291,6 +291,9 @@ function unloadMedia() {
   Mixer.stop();
   Pov.close();
   Zoom.reset();
+  if (audSrc) { try { audSrc.disconnect(); } catch (e) {} audSrc = null; }
+  if (audGain) { try { audGain.disconnect(); } catch (e) {} audGain = null; }
+  audVideoEl = null; audTrack = 0;
   const v = $('#v'), aud = $('#aud');
   if (aud) { try { aud.pause(); aud.removeAttribute('src'); aud.load(); } catch (e) {} }
   if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
@@ -368,7 +371,7 @@ const Ctx = (() => {
       const target = id;
       close();
       const wasCur = cur && cur.id === target;
-      if (wasCur) { unloadMedia(); $('#main').innerHTML = ''; cur = null; }
+      if (wasCur) { if (Ink.on) Ink.exit(); Shr.reset(); unloadMedia(); $('#main').innerHTML = ''; cur = null; }
       // Optimistically remove row immediately for zero perceived lag
       const prevItems = items.slice();
       items = items.filter(x => x.id !== target);
@@ -406,12 +409,13 @@ const Ctx = (() => {
 })();
 
 $('#list').addEventListener('keydown', e => {
+  if (Fs.on) return;
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
   const btns = [...document.querySelectorAll('.item')];
   if (!btns.length) return;
   let i = btns.findIndex(b => b.getAttribute('aria-selected') === 'true');
   i = Math.max(0, Math.min(btns.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)));
-  Ctx.close(); statsOff(); btns[i].focus(); select(btns[i].dataset.id); e.preventDefault();
+  Ctx.close(); statsOff(); btns[i].focus(); select(btns[i].dataset.id); e.preventDefault(); e.stopPropagation();
 });
 
 function emptyState() {
@@ -427,13 +431,12 @@ async function select(id, keepTime) {
   document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-selected', b.dataset.id === id));
   const same = cur && cur.id === id;
   if (!same) {
-    // Save any active drawings onto the PREVIOUS video before switching!
+    // Save any active drawings onto the PREVIOUS video and cleanly unload all audio/video streams before switching!
     if (Ink.on) Ink.exit();
     Shr.reset();
-    Mixer.stop();
-    Pov.close();
+    unloadMedia();
     // Mount <video> IMMEDIATELY (0 ms) so Edge starts loading frame 0 in parallel with /api/item!
-    cur = {...meta, chapters: [], tracks: [], drawings: null, peaks: null};
+    cur = {...meta, chapters: [], tracks: [], drawings: null, peaks: null, _hydrated: false};
     const dispTitle = cur.title || `${meta.kind === 'session' ? 'Session' : 'Clip'} \u00b7 ${when(meta.name, meta.when)}`;
     $('#main').innerHTML = `<div class="wrap"><div class="player" id="pl"><div class="zoom-wrap" id="zw"><video id="v" controls controlsList="nofullscreen" preload="auto" src="${url('/media', {id})}"></video><canvas id="ink"></canvas></div><div class="pov2-box" id="pov2Box" hidden><video id="v2" preload="auto"></video><span class="pov2-tag" id="pov2Tag">POV 2</span></div><div class="osd" id="osd" aria-hidden="true"></div><button class="fs-corner" id="fsCornerBtn" title="Fullscreen with drawing tools (F)"><svg class="i" style="width:15px;height:15px" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>Fullscreen</button><div class="fs-hud" id="fsHud" hidden></div><audio id="aud" preload="auto"></audio></div>
       <div class="tline" id="tline" title="Click or drag to scrub; colored ticks jump to fights, engage spikes, callouts, and markers"></div><div class="tline-leg" id="tleg"></div>
@@ -455,13 +458,15 @@ async function select(id, keepTime) {
   }
   const it = await api('/api/item?id=' + id).catch(() => null);
   if (!it || gen !== selectGen) return;
-  cur = {...meta, ...it, peaks: cur && cur.id === id ? cur.peaks : null}; curJob = it.job;
-  if (!same) {
+  const wasHydrated = !!(cur && cur.id === id && cur._hydrated);
+  cur = {...meta, ...it, peaks: cur && cur.id === id ? cur.peaks : null, _hydrated: true}; curJob = it.job;
+  if (!same || !wasHydrated) {
     tracks();
     // Load caller-audio waveform & auto-engage spikes lazily off the critical path
     api('/api/peaks?id=' + id).then(pk => { if (cur && cur.id === id && pk) { cur.peaks = pk; Timeline.render(); } }).catch(() => {});
   }
-  Ink.load(cur.drawings);
+  if (Shr.on) Shr.syncTracks();
+  if (!Ink.on) Ink.load(cur.drawings);
   analysis();
   Timeline.render();
 }
@@ -540,6 +545,8 @@ function actions() {
       if (!moreArmDel) { moreArmDel = true; renderMore(); return; }
       const id = cur.id;
       closeMore();
+      if (Ink.on) Ink.exit();
+      Shr.reset();
       unloadMedia();
       try {
         await api('/api/delete?id=' + id, {method: 'POST'});
@@ -548,6 +555,7 @@ function actions() {
         toast('Moved to Recycle Bin.');
       } catch (err) {
         toast('Couldn\'t delete (file may still be in use).');
+        cur = null;
         select(id);
       }
     };
@@ -594,21 +602,24 @@ async function regearProof(fight, btn) {
     fight.verdict ? `> ${fight.verdict}` : ''
   ].filter(Boolean).join('\n');
 
+  const clipId = cur.id;
   quickBusy = true;
   if (btn) { btn.disabled = true; btn.textContent = 'Building...'; }
   try {
     const body = {start: a, end: b, tracks: useTracks, limitMB: 10, label: 'Regear_' + player, stamp, freeze: false, height: v.videoHeight || 1080, overlays: []};
-    const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
+    const id = await api('/api/share?id=' + clipId, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
     if (id === 'err' || !id) { toast(id ? 'Could not build Regear Proof.' : 'Already making a clip — wait for it to finish.'); return; }
     toast('Building Regear Proof (<10 MB)...');
+    let misses = 0;
     while (true) {
       await new Promise(r => setTimeout(r, 400));
       const st = await api('/api/sharejob?job=' + id).catch(() => null);
-      if (!st) return;
+      if (!st) { if (++misses >= 3) { toast('Lost connection to Regear Proof export.'); return; } continue; }
+      misses = 0;
       if (st.state === 'running' && btn) btn.textContent = Math.round((st.progress || 0) * 100) + '%';
       if (st.state === 'done') {
         toast(`Regear Proof copied (${size(st.bytes)}) — Ctrl+V video into #regears`, 'Copy regear text', () => {
-          api('/api/copytext?id=' + cur.id, {method: 'POST', body: mdLines}).catch(() => {});
+          api('/api/copytext', {method: 'POST', body: mdLines}).catch(() => {});
           if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(mdLines).catch(() => {});
           toast('Regear text copied — Ctrl+V in Discord.');
         });
@@ -830,6 +841,7 @@ const Fs = (() => {
     }
     barHidden = false;
     if (on) {
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
       if (Shr.on) Shr.close();
       if (db && p && db.parentNode !== p) p.appendChild(db);
       if (vid) vid.controls = false;
@@ -894,7 +906,7 @@ const Fs = (() => {
 
 // ---------- v3.0: Millisecond-Synced Multi-POV Side-by-Side Playback ----------
 const Pov = (() => {
-  let on = false, offset = 0, blobUrl = null, muted2 = true, label2 = '';
+  let on = false, offset = 0, blobUrl = null, muted2 = true, label2 = '', selectedId = '';
   const v1 = () => $('#v'), v2 = () => $('#v2');
   function sync(force) {
     const a = v1(), b = v2();
@@ -902,7 +914,12 @@ const Pov = (() => {
     b.playbackRate = a.playbackRate;
     b.muted = muted2;
     const target = a.currentTime - offset;
-    if (target < 0 || (isFinite(b.duration) && target > b.duration)) { if (!b.paused) b.pause(); return; }
+    if (target < 0 || (isFinite(b.duration) && target > b.duration)) {
+      const clamped = target < 0 ? 0 : b.duration;
+      if (Math.abs(b.currentTime - clamped) > 0.12) { try { b.currentTime = clamped; } catch (e) {} }
+      if (!b.paused) b.pause();
+      return;
+    }
     if (force || Math.abs(b.currentTime - target) > 0.12) { try { b.currentTime = target; } catch (e) {} }
     if (!a.paused && b.paused) b.play().catch(() => {});
     else if (a.paused && !b.paused) b.pause();
@@ -941,15 +958,16 @@ const Pov = (() => {
       <select id="povSel"><option value="">Pick a library recording...</option>${others.map(i => {
         const dt = (cUtc && i.startUtc) ? Math.round((Date.parse(i.startUtc) - cUtc) / 1000) : null;
         const ov = dt != null && Math.abs(dt) < 3600 ? ` (${dt >= 0 ? '+' : ''}${dt}s)` : '';
-        return `<option value="${i.id}">${esc((i.title || i.name) + ov)}</option>`;
+        return `<option value="${i.id}"${i.id === selectedId ? ' selected' : ''}>${esc((i.title || i.name) + ov)}</option>`;
       }).join('')}</select>
       <label class="chip" style="cursor:pointer">Load teammate .mp4<input type="file" id="povFile" accept="video/*" hidden></label>
-      <span class="sub">Sync: ${offset >= 0 ? '+' : ''}${offset.toFixed(1)}s</span>
+      <span class="sub" id="povOff">Sync: ${offset >= 0 ? '+' : ''}${offset.toFixed(1)}s</span>
       <button class="chip" data-n="-1">-1s</button><button class="chip" data-n="-0.1">-0.1s</button><button class="chip" data-n="0.1">+0.1s</button><button class="chip" data-n="1">+1s</button>
       <button class="chip" id="povMute" aria-pressed="${muted2}">${muted2 ? 'POV 2 Muted' : 'POV 2 Audio'}</button>
       <button class="chip" id="povClose" style="margin-left:auto">Close</button>`;
     $('#povSel').onchange = e => {
       const oid = e.target.value; if (!oid) return;
+      selectedId = oid;
       const other = items.find(i => i.id === oid);
       let off = 0;
       if (cUtc && other && other.startUtc) {
@@ -961,12 +979,21 @@ const Pov = (() => {
     };
     $('#povFile').onchange = e => {
       const f = e.target.files && e.target.files[0]; if (!f) return;
+      selectedId = '';
       if (blobUrl) URL.revokeObjectURL(blobUrl);
       blobUrl = URL.createObjectURL(f);
       loadSrc(blobUrl, f.name.replace(/\.[^.]+$/, ''), 0);
     };
-    bar.querySelectorAll('[data-n]').forEach(b => b.onclick = () => { offset = Math.round((offset + parseFloat(b.dataset.n)) * 10) / 10; renderBar(); sync(true); });
-    $('#povMute').onclick = () => { muted2 = !muted2; const b = v2(); if (b) b.muted = muted2; renderBar(); };
+    bar.querySelectorAll('[data-n]').forEach(b => b.onclick = () => {
+      offset = Math.round((offset + parseFloat(b.dataset.n)) * 10) / 10;
+      const po = $('#povOff'); if (po) po.textContent = `Sync: ${offset >= 0 ? '+' : ''}${offset.toFixed(1)}s`;
+      sync(true);
+    });
+    $('#povMute').onclick = () => {
+      muted2 = !muted2;
+      const b = v2(); if (b) b.muted = muted2;
+      const pm = $('#povMute'); if (pm) { pm.setAttribute('aria-pressed', String(muted2)); pm.textContent = muted2 ? 'POV 2 Muted' : 'POV 2 Audio'; }
+    };
     $('#povClose').onclick = () => close();
   }
   function toggle() {
@@ -978,7 +1005,7 @@ const Pov = (() => {
     const btn = $('#povBtn'); if (btn) btn.setAttribute('aria-pressed', 'true');
   }
   function close() {
-    on = false; offset = 0;
+    on = false; offset = 0; selectedId = '';
     const b = v2(), box = $('#pov2Box'), pl = $('#pl'), bar = $('#povbar');
     if (b) { try { b.pause(); b.removeAttribute('src'); b.load(); } catch (e) {} }
     if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = null; }
@@ -1007,10 +1034,12 @@ async function quickClip() {
     const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
     if (id === 'err' || !id) { toast(id ? 'Could not start 30s clip.' : 'Already making a clip — wait for it to finish.'); return; }
     toast('Clipping 30s for Discord...');
+    let misses = 0;
     while (true) {
       await new Promise(r => setTimeout(r, 400));
       const st = await api('/api/sharejob?job=' + id).catch(() => null);
-      if (!st) return;
+      if (!st) { if (++misses >= 3) { toast('Lost connection to 30s clip export.'); return; } continue; }
+      misses = 0;
       if (st.state === 'running' && btn) btn.textContent = `Clipping ${Math.round((st.progress || 0) * 100)}%`;
       if (st.state === 'done') { toast(`30s clip copied (${size(st.bytes)}) — paste into Discord (Ctrl+V).`, 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'})); return; }
       if (st.state !== 'running') { toast(st.error || 'Clip failed.'); return; }
@@ -1030,7 +1059,7 @@ async function copySummary() {
   const rv = cur.review;
   if (rv) {
     const kd = `${rv.kills || 0}K / ${rv.deaths || 0}D`;
-    const fame = rv.fame ? ` · ${Number(rv.fame).toLocaleString()} fame` : '';
+    const fame = rv.fameWon ? ` · ${Number(rv.fameWon).toLocaleString()} kill fame` : (rv.fameLost ? ` · ${Number(rv.fameLost).toLocaleString()} fame given` : '');
     lines.push(`**Killboard:** ${kd}${fame}`);
     if (rv.takeaways && rv.takeaways.length) {
       for (const tk of rv.takeaways.slice(0, 4)) lines.push(`- ${tk}`);
@@ -1050,8 +1079,7 @@ async function copySummary() {
   if (draws.length) {
     lines.push('**Caller callouts:**');
     for (const m of draws.slice(0, 15)) {
-      const desc = m.shapes.map(s => s.text || s.role || s.kind || s.tool).filter(Boolean).slice(0, 4).join(', ');
-      lines.push(`- \`${clock(m.t || 0)}\` ${desc || 'Drawing'}`);
+      lines.push(`- \`${clock(m.t || 0)}\` ${Ink.summary(m)}`);
     }
   }
   const ch = (cur.chapters || []).filter(c => c.title && c.title !== 'Start' && !/^Kill:|^Death:/.test(c.title));
@@ -1073,7 +1101,7 @@ async function copySummary() {
   }
 }
 
-let audCtx = null, audGain = null, audTrack = 0, audVideoEl = null;
+let audCtx = null, audSrc = null, audGain = null, audTrack = 0, audVideoEl = null;
 function ensureVideoGain(v) {
   if (audVideoEl === v && audGain) return true;
   try {
@@ -1081,13 +1109,15 @@ function ensureVideoGain(v) {
     if (!AC) return false;
     if (!audCtx) audCtx = new AC();
     if (audCtx.state === 'suspended') audCtx.resume().catch(() => {});
-    const src = audCtx.createMediaElementSource(v);
+    if (audSrc) { try { audSrc.disconnect(); } catch (e) {} audSrc = null; }
+    if (audGain) { try { audGain.disconnect(); } catch (e) {} audGain = null; }
+    audSrc = audCtx.createMediaElementSource(v);
     audGain = audCtx.createGain();
-    src.connect(audGain);
+    audSrc.connect(audGain);
     audGain.connect(audCtx.destination);
     audVideoEl = v;
     return true;
-  } catch (e) { audGain = null; audVideoEl = null; return false; }
+  } catch (e) { audSrc = null; audGain = null; audVideoEl = null; return false; }
 }
 
 // ---------- live multi-track playback mixer (instant .m4a streams) ----------
@@ -1098,6 +1128,7 @@ const Mixer = (() => {
     on = false; usingGain = false;
     for (const c of chans) {
       try { c.el.pause(); c.el.removeAttribute('src'); c.el.load(); c.el.remove(); } catch (e) {}
+      try { if (c.src) c.src.disconnect(); } catch (e) {}
       try { if (c.gain) c.gain.disconnect(); } catch (e) {}
     }
     chans = [];
@@ -1148,11 +1179,11 @@ const Mixer = (() => {
     chans = names.slice(1).map((n, i) => {
       const el = document.createElement('audio');
       el.preload = 'auto'; el.src = url('/audio', {id: cur.id, a: i + 1});
-      let g = null;
+      let g = null, srcNode = null;
       try {
-        if (audCtx) { const s = audCtx.createMediaElementSource(el); g = audCtx.createGain(); s.connect(g); g.connect(audCtx.destination); }
-      } catch (e) { g = null; }
-      const c = {idx: i + 1, name: n, el, gain: g, vol: 1.0, muted: false};
+        if (audCtx) { srcNode = audCtx.createMediaElementSource(el); g = audCtx.createGain(); srcNode.connect(g); g.connect(audCtx.destination); }
+      } catch (e) { srcNode = null; g = null; }
+      const c = {idx: i + 1, name: n, el, src: srcNode, gain: g, vol: 1.0, muted: false};
       el.addEventListener('canplay', () => {
         if (!on) return;
         applyGain(c); el.playbackRate = vid.playbackRate;
@@ -1378,19 +1409,19 @@ function tracks() {
   if (mb) mb.onclick = () => {
     if (Mixer.on) {
       Mixer.stop(); audTrack = 0;
-      box.querySelectorAll('.seg button').forEach((x, i) => x.setAttribute('aria-pressed', String(i === 0)));
+      box.querySelectorAll('button[data-t]').forEach((x, i) => x.setAttribute('aria-pressed', String(i === 0)));
       if (audGain) audGain.gain.value = 1; else v.muted = false;
     } else {
-      box.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', 'false'));
+      box.querySelectorAll('button[data-t]').forEach(x => x.setAttribute('aria-pressed', 'false'));
       mb.setAttribute('aria-pressed', 'true');
       Mixer.open(names);
     }
   };
 
-  box.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
+  box.querySelectorAll('button[data-t]').forEach(b => b.onclick = () => {
     const n = +b.dataset.t, gen = ++switchGen;
     if (Mixer.on) Mixer.stop();
-    box.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', x === b));
+    box.querySelectorAll('button[data-t]').forEach(x => x.setAttribute('aria-pressed', x === b));
     audTrack = n;
     if (n === 0) {
       $('#tstat').innerHTML = '';
@@ -1627,18 +1658,18 @@ const Ink = (() => {
 
   let marks = [], edit = null, on = false, tool = 'pen', ink = 'ally';
   const pick = {pen: 'medium', arrow: 'engage', zone: 'bomb', role: 'tank', call: 'Bomb'};
-  let live = null, undo = [], redo = [], prevT = 0, armed = false, saveTimer = 0;
+  let live = null, undo = [], redo = [], prevT = 0, skipHit = null, armed = false, saveTimer = 0;
   let v, pl, cv, g, W = 0, H = 0, R = {x: 0, y: 0, w: 1, h: 1}, ro;
 
   function attach() {
     v = $('#v'); pl = $('#pl'); cv = $('#ink'); g = cv.getContext('2d');
     marks = (cur.drawings || []).map(m => ({t: m.t, shapes: m.shapes || []}));
-    on = false; edit = null; live = null; armed = false; prevT = 0; clearTimeout(saveTimer);
+    on = false; edit = null; live = null; skipHit = null; armed = false; prevT = 0; clearTimeout(saveTimer);
     if (ro) ro.disconnect(); ro = new ResizeObserver(fit); ro.observe(pl);
     ['loadedmetadata', 'seeked', 'pause', 'play'].forEach(e => v.addEventListener(e, show));
     v.addEventListener('timeupdate', () => { if (!on && marks.some(m => m.shapes.length)) show(); });
     v.addEventListener('loadedmetadata', fit);
-    v.addEventListener('seeking', () => prevT = v.currentTime);
+    v.addEventListener('seeking', () => { prevT = v.currentTime; if (skipHit && Math.abs(v.currentTime - skipHit.t) > 0.1) skipHit = null; });
     v.addEventListener('play', () => { prevT = v.currentTime; arm(); show(); });
     cv.addEventListener('pointerdown', down);
     cv.addEventListener('pointermove', move);
@@ -1654,8 +1685,9 @@ const Ink = (() => {
     armed = false;
     const t = md.mediaTime;
     if (!on && !v.paused) {
-      const hit = marks.find(m => m.shapes.length && m.t > prevT + .01 && m.t <= t + .02);
-      if (hit) { v.pause(); v.currentTime = hit.t; prevT = hit.t; show(); return; }
+      if (skipHit && t > skipHit.t + 0.08) skipHit = null;
+      const hit = marks.find(m => m !== skipHit && m.shapes.length && m.t > prevT + .01 && m.t <= t + .02);
+      if (hit) { skipHit = hit; v.pause(); v.currentTime = hit.t; prevT = hit.t; show(); return; }
       prevT = t;
       if (marks.some(m => m.shapes.length)) show();
     }
@@ -1938,10 +1970,18 @@ const Ink = (() => {
     box.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => out(ms[+b.dataset.copy], true));
     box.querySelectorAll('[data-save]').forEach(b => b.onclick = () => out(ms[+b.dataset.save], false));
   }
-  function go(m) { if (on) exit(); v.pause(); prevT = m.t; v.currentTime = m.t; pl.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
+  function go(m) { if (on) exit(); skipHit = m; v.pause(); prevT = m.t; v.currentTime = m.t; pl.scrollIntoView({behavior: 'smooth', block: 'nearest'}); }
   async function out(m, copy) {
     if (!m.shapes.length || !v || !v.videoWidth) { toast('Wait a moment for the video to load.'); return; }
-    if (Math.abs(v.currentTime - m.t) > .05) { v.pause(); await new Promise(r => { v.addEventListener('seeked', r, {once: true}); v.currentTime = m.t; }); }
+    const target = Math.max(0, Math.min(isFinite(v.duration) ? v.duration : m.t, m.t));
+    if (Math.abs(v.currentTime - target) > .05) {
+      v.pause();
+      await new Promise(r => {
+        const tm = setTimeout(r, 1500);
+        v.addEventListener('seeked', () => { clearTimeout(tm); r(); }, {once: true});
+        v.currentTime = target;
+      });
+    }
     const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
     const x = c.getContext('2d'); x.drawImage(v, 0, 0, c.width, c.height);
     paint(x, m.shapes, {x: 0, y: 0, w: c.width, h: c.height});
@@ -1950,8 +1990,12 @@ const Ink = (() => {
       try { await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]); toast('Copied. Paste it in Discord with Ctrl+V.'); return; }
       catch (e) { /* fall through to saving */ }
     }
-    const id = await api(`/api/snapshot?id=${cur.id}&at=${clock(m.t).replace(/:/g, '-')}`, {method: 'POST', body: blob});
-    toast((copy ? 'Couldn\'t copy, so it was saved' : 'Saved') + ' to the Callouts folder.', 'Show', () => api('/api/reveal?id=' + id, {method: 'POST'}));
+    try {
+      const id = await api(`/api/snapshot?id=${cur.id}&at=${clock(target).replace(/:/g, '-')}`, {method: 'POST', body: blob});
+      toast((copy ? 'Couldn\'t copy, so it was saved' : 'Saved') + ' to the Callouts folder.', 'Show', () => api('/api/reveal?id=' + id, {method: 'POST'}));
+    } catch (e) {
+      toast('Couldn\'t save snapshot.');
+    }
   }
 
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2];
@@ -2029,7 +2073,7 @@ const Ink = (() => {
     show();
   }
 
-  return {attach, load, toggle, exit, fit, bar, overlays, count, get on() { return on; }};
+  return {attach, load, toggle, exit, fit, bar, overlays, count, summary, get on() { return on; }};
 })();
 
 // ---------- share: a small, Discord-ready clip on the clipboard ----------
@@ -2101,20 +2145,30 @@ const Shr = (() => {
   }
   function maxFor() { return Math.floor(limit * 8 * 1024 * .92 / (250 + 64)); }
 
+  function defaultTracks() {
+    const names = (cur && cur.tracks) || [];
+    const hasGame = names.some(x => /^albion/i.test(x));
+    return names.length > 1 && hasGame ? [...Array(names.length).keys()].slice(1) : [0];
+  }
+  function syncTracks() {
+    const names = (cur && cur.tracks) || [];
+    if (!names.length) return;
+    const hasGame = names.some(x => /^albion/i.test(x));
+    if (!tracks || (hasGame && tracks.includes(0))) { tracks = defaultTracks(); if (on) render(); }
+  }
+
   function open() {
     if (!v() || !v().videoWidth) { toast('Wait a moment for the video to load.'); return; }
     if (Ink.on) Ink.exit();
     on = true; done = null; v().pause();
-    const n = (cur.tracks || []).length;
-    const hasGame = (cur.tracks || []).some(x => /^albion/i.test(x));
-    if (!tracks) tracks = n > 1 && hasGame ? [...Array(n).keys()].slice(1) : [0];
+    if (!tracks) tracks = defaultTracks();
     const t = v().currentTime, D = dur();
     if (cur.kind === 'clip' && D <= 120) set(0, D);
     else { const f = fightNear(t); if (f && t >= f.t - 25 && t <= f.t + 8) set(f.t - 25, f.t + 8); else set(t - 20, t + 10); }
     if (Mixer.on) {
       Mixer.stop(); audTrack = 0;
       if (audGain) audGain.gain.value = 1; else v().muted = false;
-      document.querySelectorAll('#tracks .seg button').forEach((x, i) => x.setAttribute('aria-pressed', String(i === 0)));
+      document.querySelectorAll('#tracks button[data-t]').forEach((x, i) => x.setAttribute('aria-pressed', String(i === 0)));
     }
     $('#tracks').hidden = true; $('#sharebar').hidden = false;
     const s = $('#share'); if (s) s.textContent = 'Close';
@@ -2272,10 +2326,21 @@ const Shr = (() => {
     if (!id) { toast('Already making a clip. Wait for it to finish.'); return; }
     job = {state: 'running', progress: 0}; render();
     const forId = cur.id;
+    let misses = 0;
     while (true) {
       await new Promise(r => setTimeout(r, 500));
+      if (!cur || cur.id !== forId) return;
       const st = await api('/api/sharejob?job=' + id).catch(() => null);
-      if (!st || !cur || cur.id !== forId) return;
+      if (!st) {
+        if (++misses >= 3) {
+          job = {state: 'error', error: 'Lost connection to export job.'};
+          if (on) render();
+          toast('Couldn\'t finish Share clip.');
+          return;
+        }
+        continue;
+      }
+      misses = 0;
       job = st;
       if (st.state === 'done') { done = st; toast('Copied. Paste it into Discord with Ctrl+V.', 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'})); }
       if (on) render();
@@ -2300,7 +2365,7 @@ const Shr = (() => {
     changed();
   }
 
-  return {open, openAround, close, reset, dragRange, commitDrag, syncVis, range: () => [a, b], get on() { return on; }};
+  return {open, openAround, close, reset, dragRange, commitDrag, syncVis, syncTracks, range: () => [a, b], get on() { return on; }};
 })();
 
 async function refresh(force) {
@@ -2322,8 +2387,8 @@ async function refresh(force) {
       const ul = $('#list'); if (ul) ul.scrollTop = 0;
     }
   }
-  if (cur && !items.some(i => i.id === cur.id)) cur = null;
-  if (!items.length) { cur = null; emptyState(); return; }
+  if (cur && !items.some(i => i.id === cur.id)) { if (Ink.on) Ink.exit(); Shr.reset(); unloadMedia(); cur = null; }
+  if (!items.length) { if (Ink.on) Ink.exit(); Shr.reset(); unloadMedia(); cur = null; emptyState(); return; }
   if (statsShown) return;
   if (!cur) select((location.hash.slice(1) && items.some(i => i.id === location.hash.slice(1))) ? location.hash.slice(1) : items[0].id);
   else if (force) select(cur.id);
@@ -2347,7 +2412,15 @@ function showUpdate() {
   $('#updP').textContent = err ? u.status.slice(7) : dl ? 'Downloading. ZergVOD restarts by itself in a few seconds.' : 'Updating takes a few seconds. Your settings and recordings stay as they are.';
   $('#updGo').disabled = dl;
 }
-$('#updGo').onclick = async () => { const r = await api('/api/update', {method: 'POST'}); if (r !== 'ok') { toast(r); return; } updating = true; showUpdate(); };
+$('#updGo').onclick = async () => {
+  try {
+    const r = await api('/api/update', {method: 'POST'});
+    if (r !== 'ok') { toast(r); return; }
+    if (state.update) state.update.status = 'downloading';
+    updating = true;
+    showUpdate();
+  } catch (e) { toast('Couldn\'t start update.'); }
+};
 $('#updLater').onclick = () => { skipUpd = state.update && state.update.version; $('#upd').hidden = true; };
 $('#chkUpdBtn').onclick = async () => {
   const btn = $('#chkUpdBtn'); if (!btn || btn.disabled) return;
@@ -2370,7 +2443,7 @@ $('#chkUpdBtn').onclick = async () => {
     showUpdate();
   }
 };
-let polling = false, lastAccent = '', lastStore = '';
+let polling = false, lastAccent = '', lastStore = '', lastCfgKey = '';
 function applyAccent(hex) {
   if (!hex || hex === lastAccent) return;
   lastAccent = hex;
@@ -2394,6 +2467,13 @@ async function poll() {
     const savingNow = (state.saving || 0) > 0;
     $('#status').textContent = savingNow ? 'Saving recording...' : state.status;
     $('#statsBtn').hidden = !feat('stats');
+    const cfgKey = JSON.stringify([state.player || '', state.features || {}]);
+    if (lastCfgKey && cfgKey !== lastCfgKey && cur && !statsShown) {
+      actions();
+      analysis();
+      if (Fs.on) Fs.renderHud();
+    }
+    lastCfgKey = cfgKey;
     const sg = state.storage;
     if (sg) {
       const sk = sg.used + '|' + sg.limit;

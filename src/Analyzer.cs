@@ -250,13 +250,16 @@ namespace ZergVOD
                         string bak = video + ".bak";
                         try
                         {
+                            // Skip in-place replace if the video is actively being streamed so playback never breaks.
+                            using (var probeLock = new FileStream(video, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                            var origTime = File.GetLastWriteTime(video);
                             if (File.Exists(bak)) File.Delete(bak);
                             File.Move(video, bak);
-                            try { File.Move(tmp, video); }
+                            try { File.Move(tmp, video); File.SetLastWriteTime(video, origTime); }
                             catch { File.Move(bak, video); throw; }
                             try { File.Delete(bak); } catch { }
                         }
-                        catch (Exception ex) { Log.Info("chapter replace failed: " + ex.Message); }
+                        catch (Exception ex) { Log.Info("chapter replace skipped: " + ex.Message); }
                     }
                     else Log.Info("chapter remux failed: " + o);
                     try { File.Delete(meta); if (File.Exists(tmp)) File.Delete(tmp); } catch { }

@@ -75,9 +75,9 @@ namespace ZergVOD
                     if (Directory.Exists(work)) Directory.Delete(work, true);
                     Directory.CreateDirectory(work);
                     Run(cfg, job, video, req, work, outDir);
-                    if (copied != null) copied(job.Output);
                     job.State = "done";
                     Log.Info("shared " + job.Output + " (" + job.Bytes / 1024 + " KB)");
+                    if (copied != null) ThreadPool.QueueUserWorkItem(__ => { try { copied(job.Output); } catch (Exception ce) { Log.Info("share callback: " + ce.Message); } });
                 }
                 catch (Exception e)
                 {
@@ -273,8 +273,11 @@ namespace ZergVOD
             bool tryQsvFullGpu = family == "qsv" && shots.Count == 0 && !hasStamp;
             string audioOut = !hasAudio ? "-an" : "-map " + (shots.Count == 0 ? "[am]" : "[ca]") + " -c:a aac -aac_coder fast -b:a " + audioK + "k -ac 2";
 
-            for (int attempt = 0; attempt < 4; attempt++)
+            bool ok = false;
+            int sizeRetries = 0;
+            for (int attempt = 0; attempt < 6; attempt++)
             {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
                 job.Progress = 0;
                 string enc, fmt, hwIn = "", fc;
                 Encoder(family, videoK, fps, out enc, out fmt);
@@ -300,12 +303,15 @@ namespace ZergVOD
                     string errLine = (err ?? "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0);
                     throw new Exception("FFmpeg failed: " + (errLine ?? "exit " + rc));
                 }
-                long size = new FileInfo(tmp).Length;
-                if (original || size <= max * 0.98) break;
-                if (attempt == 3) throw new Exception("Couldn't get it under " + limit + " MB. Try a shorter part.");
-                videoK = (int)((videoK + audioK) * (max * 0.88 / size)) - audioK; // over budget: scale bitrate down and redo once
+                long size = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
+                if (size <= 0) throw new Exception("FFmpeg produced an empty clip.");
+                if (original || size <= max * 0.98) { ok = true; break; }
+                sizeRetries++;
+                if (sizeRetries >= 3) throw new Exception("Couldn't get it under " + limit + " MB. Try a shorter part.");
+                videoK = (int)((videoK + audioK) * (max * 0.88 / size)) - audioK; // over budget: scale bitrate down and redo
                 if (videoK < 200) throw new Exception("Too long for " + limit + " MB. Shorten it or pick a bigger size.");
             }
+            if (!ok || !File.Exists(tmp)) throw new Exception("Could not export clip.");
             PublishResult(tmp, outp, job);
         }
 
@@ -326,7 +332,10 @@ namespace ZergVOD
             foreach (char c in s)
             {
                 if (c == '\r' || c == '\n' || c == '"') { sb.Append(' '); continue; }
-                if (c == '\\' || c == ':' || c == '\'' || c == ',' || c == ';' || c == '[' || c == ']') sb.Append('\\');
+                // Inside single-quoted FFmpeg drawtext values, backslashes are literal so \' breaks parsing;
+                // substitute typographic apostrophe for safe rendering without filtergraph syntax errors.
+                if (c == '\'') { sb.Append('\u2019'); continue; }
+                if (c == '\\' || c == ':' || c == ',' || c == ';' || c == '[' || c == ']') sb.Append('\\');
                 if (c == '%') sb.Append('%');
                 sb.Append(c);
             }
@@ -335,7 +344,11 @@ namespace ZergVOD
 
         internal static string BuildStampFilter(string stamp)
         {
-            string font = File.Exists(@"C:\Windows\Fonts\segoeuib.ttf") ? @"C\:/Windows/Fonts/segoeuib.ttf" : @"C\:/Windows/Fonts/segoeui.ttf";
+            string fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+            if (string.IsNullOrEmpty(fontsDir)) fontsDir = @"C:\Windows\Fonts";
+            string fontPath = Path.Combine(fontsDir, "segoeuib.ttf");
+            if (!File.Exists(fontPath)) fontPath = Path.Combine(fontsDir, "segoeui.ttf");
+            string font = fontPath.Replace("\\", "/").Replace(":", @"\:");
             return ",drawtext=fontfile='" + font + "':text='" + EscapeDrawtext(stamp)
                 + "':x=w-tw-16:y=h-th-14:fontsize=max(14\\,h/48):fontcolor=white@0.92:box=1:boxcolor=black@0.68:boxborderw=8";
         }

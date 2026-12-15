@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("3.0.9.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.0.9.0")]
+[assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.0.0.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "3.0.9";
+        public const string Version = "4.0.0";
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
@@ -151,12 +151,14 @@ namespace ZergVOD
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string lpModuleName);
 
         class FallbackEntry { public int Id, Mods, Vk, DownTick; public bool Down; }
+        class PrimaryCombo { public int Id, Mods, Vk; }
 
         public Action<int> Pressed = delegate { };
         public int LastErrorCode { get; private set; }
         readonly Dictionary<int, int> regMap = new Dictionary<int, int>(); // OS hotkey id -> logical id (1/2/3)
+        readonly List<PrimaryCombo> primaries = new List<PrimaryCombo>();
         readonly List<FallbackEntry> fallbacks = new List<FallbackEntry>();
-        readonly LowLevelKeyboardProc hookProc; // kept in a field so GC never collects the native callback
+        readonly LowLevelKeyboardProc hookProc; // kept alive in a field so GC never collects the native callback
         IntPtr hook;
 
         public HotkeyWindow()
@@ -200,19 +202,37 @@ namespace ZergVOD
             return m;
         }
 
-        public HotkeyRegisterResult Register(int id, string combo)
+        static int ModBitCount(int m)
+        {
+            int n = 0;
+            if ((m & MOD_ALT) != 0) n++;
+            if ((m & MOD_CONTROL) != 0) n++;
+            if ((m & MOD_SHIFT) != 0) n++;
+            if ((m & MOD_WIN) != 0) n++;
+            return n;
+        }
+
+        bool HasPrimaryCollision(int mods, int vk, int skipId)
+        {
+            for (int i = 0; i < primaries.Count; i++)
+                if (primaries[i].Id != skipId && primaries[i].Vk == vk && primaries[i].Mods == mods) return true;
+            return false;
+        }
+
+        public HotkeyRegisterResult Register(int id, string combo) { return RegisterPrimary(id, combo, true); }
+
+        /// Registers primary hotkey only (call RegisterToleranceVariants() after all primaries are registered so
+        /// subset modifiers like Alt+F10 and Ctrl+Alt+F10 never self-collide).
+        public HotkeyRegisterResult RegisterPrimary(int id, string combo, bool addToleranceNow = false)
         {
             LastErrorCode = 0;
             int m, vk;
             if (!Parse(combo, out m, out vk)) return HotkeyRegisterResult.Invalid;
+            primaries.Add(new PrimaryCombo { Id = id, Mods = m, Vk = vk });
             if (RegisterHotKey(Handle, id, m | MOD_NOREPEAT, vk))
             {
                 regMap[id] = id;
-                // Best-effort combat modifier tolerance (+Shift, +Ctrl, +Shift+Ctrl) so holding Shift/Ctrl
-                // to loot, move, or use AltGr on EU keyboards never silently ignores Alt+F10 / Alt+F9 / Alt+F8.
-                if ((m & MOD_SHIFT) == 0 && RegisterHotKey(Handle, id + 10, m | MOD_SHIFT | MOD_NOREPEAT, vk)) regMap[id + 10] = id;
-                if ((m & MOD_CONTROL) == 0 && RegisterHotKey(Handle, id + 20, m | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 20] = id;
-                if ((m & (MOD_SHIFT | MOD_CONTROL)) == 0 && RegisterHotKey(Handle, id + 30, m | MOD_SHIFT | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 30] = id;
+                if (addToleranceNow) RegisterToleranceFor(id, m, vk);
                 return HotkeyRegisterResult.Registered;
             }
             LastErrorCode = Marshal.GetLastWin32Error();
@@ -230,6 +250,27 @@ namespace ZergVOD
             return HotkeyRegisterResult.Failed;
         }
 
+        /// Registers best-effort +Shift/+Ctrl/+Shift+Ctrl combat modifier tolerance for all registered primary
+        /// hotkeys, skipping any combination that collides with another configured primary hotkey.
+        public void RegisterToleranceVariants()
+        {
+            for (int i = 0; i < primaries.Count; i++)
+            {
+                var p = primaries[i];
+                if (regMap.ContainsKey(p.Id)) RegisterToleranceFor(p.Id, p.Mods, p.Vk);
+            }
+        }
+
+        void RegisterToleranceFor(int id, int m, int vk)
+        {
+            if ((m & MOD_SHIFT) == 0 && !HasPrimaryCollision(m | MOD_SHIFT, vk, id)
+                && RegisterHotKey(Handle, id + 10, m | MOD_SHIFT | MOD_NOREPEAT, vk)) regMap[id + 10] = id;
+            if ((m & MOD_CONTROL) == 0 && !HasPrimaryCollision(m | MOD_CONTROL, vk, id)
+                && RegisterHotKey(Handle, id + 20, m | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 20] = id;
+            if ((m & (MOD_SHIFT | MOD_CONTROL)) == 0 && !HasPrimaryCollision(m | MOD_SHIFT | MOD_CONTROL, vk, id)
+                && RegisterHotKey(Handle, id + 30, m | MOD_SHIFT | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 30] = id;
+        }
+
         IntPtr OnLowLevelKey(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && fallbacks.Count > 0)
@@ -242,17 +283,41 @@ namespace ZergVOD
                     int vk = Marshal.ReadInt32(lParam);
                     int flags = Marshal.ReadInt32(lParam, 8);
                     int now = Environment.TickCount;
-                    for (int i = 0; i < fallbacks.Count; i++)
+                    if (up)
                     {
-                        var f = fallbacks[i];
-                        if (f.Vk != vk) continue;
-                        if (up) { f.Down = false; continue; }
-                        if (f.Down && unchecked(now - f.DownTick) < 1500) continue;
-                        if (ModifiersMatch(f.Mods, CurrentModifiers((flags & 0x20) != 0)))
+                        for (int i = 0; i < fallbacks.Count; i++)
+                            if (fallbacks[i].Vk == vk) fallbacks[i].Down = false;
+                    }
+                    else
+                    {
+                        int active = CurrentModifiers((flags & 0x20) != 0);
+                        // Pick only the single most-specific matching fallback, and skip if a more-specific registered primary owns active.
+                        FallbackEntry best = null;
+                        int bestBits = -1;
+                        for (int i = 0; i < fallbacks.Count; i++)
                         {
-                            f.Down = true;
-                            f.DownTick = now;
-                            PostMessage(Handle, WM_APP_HOTKEY, (IntPtr)f.Id, IntPtr.Zero);
+                            var f = fallbacks[i];
+                            if (f.Vk != vk) continue;
+                            if (f.Down && unchecked((uint)(now - f.DownTick)) < 1500) continue;
+                            if (!ModifiersMatch(f.Mods, active)) continue;
+                            int bits = ModBitCount(f.Mods);
+                            if (bits > bestBits) { best = f; bestBits = bits; }
+                        }
+                        if (best != null)
+                        {
+                            bool shadowedByPrimary = false;
+                            for (int i = 0; i < primaries.Count; i++)
+                            {
+                                var p = primaries[i];
+                                if (p.Id != best.Id && p.Vk == vk && ModifiersMatch(p.Mods, active) && ModBitCount(p.Mods) > bestBits)
+                                { shadowedByPrimary = true; break; }
+                            }
+                            if (!shadowedByPrimary)
+                            {
+                                best.Down = true;
+                                best.DownTick = now;
+                                PostMessage(Handle, WM_APP_HOTKEY, (IntPtr)best.Id, IntPtr.Zero);
+                            }
                         }
                     }
                 }
@@ -264,6 +329,7 @@ namespace ZergVOD
         {
             foreach (int osId in regMap.Keys) UnregisterHotKey(Handle, osId);
             regMap.Clear();
+            primaries.Clear();
             fallbacks.Clear();
             if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
         }
@@ -305,7 +371,8 @@ namespace ZergVOD
         string toastOpens; // file to open when the current toast is clicked
         bool manualArm, gameSeen;
         int busy, pendingToggle;
-        int lastIconState = -1, retryAt = Environment.TickCount;
+        int lastIconState = -1;
+        DateTime retryAtUtc = DateTime.MinValue;
 
         public TrayApp(Config cfg, bool firstRun, bool afterInstall)
         {
@@ -419,6 +486,7 @@ namespace ZergVOD
             RegisterOne(1, "clip", cfg.HotkeySaveClip, bad, shared);
             RegisterOne(2, "session", cfg.HotkeyToggleSession, bad, shared);
             RegisterOne(3, "marker", cfg.HotkeyMarker, bad, shared);
+            keys.RegisterToleranceVariants();
             if (bad.Count > 0) Toast("Hotkey unavailable (used by another app?): " + string.Join(", ", bad.ToArray()), true);
             else if (shared.Count > 0) Log.Info("hotkeys using pass-through fallback (shared with another app): " + string.Join(", ", shared.ToArray()));
         }
@@ -426,7 +494,7 @@ namespace ZergVOD
         void RegisterOne(int id, string label, string combo, List<string> bad, List<string> shared)
         {
             if (string.IsNullOrEmpty(combo) || combo == "None") return;
-            var res = keys.Register(id, combo);
+            var res = keys.RegisterPrimary(id, combo, false);
             if (res == HotkeyRegisterResult.Registered) Log.Info("hotkey " + label + " (" + combo + "): registered");
             else if (res == HotkeyRegisterResult.Fallback)
             {
@@ -682,7 +750,7 @@ namespace ZergVOD
             bool running = GameRunning();
             if (!rec.Tick())
             {
-                if (running || manualArm) retryAt = Environment.TickCount + 5000; // window may not exist yet: retry
+                if (running || manualArm) retryAtUtc = DateTime.UtcNow.AddSeconds(5); // window may not exist yet: retry
                 if (!cfg.AutoArm && manualArm && !rec.RestartWanted)
                 {
                     manualArm = false; gameSeen = false;
@@ -704,7 +772,7 @@ namespace ZergVOD
             }
             if (cfg.AutoArm && Ff.Ffmpeg != null)
             {
-                if (running && !rec.Armed && Environment.TickCount - retryAt >= 0) { gameSeen = true; Arm(); }
+                if (running && !rec.Armed && DateTime.UtcNow >= retryAtUtc) { gameSeen = true; Arm(); }
                 else if (!running && gameSeen && rec.Armed && !manualArm) { gameSeen = false; Disarm(); guard.Reset(); guardWarned = false; }
             }
             kb.Tick();
@@ -758,7 +826,7 @@ namespace ZergVOD
             {
                 try
                 {
-                    if (!rec.Arm()) { retryAt = Environment.TickCount + 30000; ui.Post(_ => Toast(rec.LastError, true), null); }
+                    if (!rec.Arm()) { retryAtUtc = DateTime.UtcNow.AddSeconds(30); ui.Post(_ => Toast(rec.LastError, true), null); }
                     else { Log.Info("armed"); if (Activities.StartsSession(cfg) && !rec.InSession) rec.StartSession(); }
                 }
                 finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
@@ -784,13 +852,13 @@ namespace ZergVOD
                 ui.Post(_ => ToggleSession(), null);
         }
 
-        int lastClipTick;
+        DateTime lastClipUtc = DateTime.MinValue;
 
         void SaveClip()
         {
-            int now = Environment.TickCount;
-            if (lastClipTick != 0 && unchecked(now - lastClipTick) < 500) return;
-            lastClipTick = now;
+            var nowUtc = DateTime.UtcNow;
+            if ((nowUtc - lastClipUtc).TotalMilliseconds < 500) return;
+            lastClipUtc = nowUtc;
 
             bool armed = rec.Armed;
             bool starting = Volatile.Read(ref busy) != 0;
@@ -873,6 +941,7 @@ namespace ZergVOD
                 {
                     try
                     {
+                        bool armedHere = false;
                         if (!rec.Armed)
                         {
                             if (!rec.Arm())
@@ -882,6 +951,7 @@ namespace ZergVOD
                                 return;
                             }
                             manualArm = true;
+                            armedHere = true;
                         }
                         if (rec.StartSession())
                         {
@@ -895,6 +965,7 @@ namespace ZergVOD
                         }
                         else
                         {
+                            if (armedHere && !cfg.AutoArm) { rec.Disarm(); manualArm = false; }
                             string err = string.IsNullOrEmpty(rec.LastError) ? "Could not start session" : rec.LastError;
                             ui.Post(_ => { hud.SetRecording(false); hud.Flash("Rec failed", StatusHud.Amber, 2500); SetIcon(rec.Armed ? 1 : 0); if (cfg.ClipSound) SystemSounds.Hand.Play(); Toast(err, true); }, null);
                         }
@@ -960,9 +1031,9 @@ namespace ZergVOD
             }
             open.RequestUninstall = () =>
             {
-                if (rec.InSession || rec.Armed)
+                if (rec.InSession || rec.Armed || rec.PendingSaves > 0)
                 {
-                    MessageBox.Show("Stop recording before uninstalling ZergVOD.", "ZergVOD");
+                    MessageBox.Show("Wait for recording/saving to finish before uninstalling ZergVOD.", "ZergVOD");
                     return;
                 }
                 if (Installer.UninstallSelf()) Quit();
@@ -1008,7 +1079,7 @@ namespace ZergVOD
                             rec.Disarm();
                             if (rec.Arm() && resume) rec.StartSession();
                         }
-                        finally { Interlocked.Exchange(ref busy, 0); }
+                        finally { Interlocked.Exchange(ref busy, 0); DrainPendingToggle(); }
                     });
                 }
                 lastIconState = -1;

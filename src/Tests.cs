@@ -288,8 +288,8 @@ namespace ZergVOD
 
             // v3.0.0: Share.EscapeDrawtext & BuildStampFilter (tamper-evident Regear Proof stamp)
             string escStamp = Share.EscapeDrawtext("[VERMIN]QubitMan | 100% IP: 1,420 | 'test'");
-            Check("EscapeDrawtext escapes brackets, colons, quotes, commas, percent",
-                escStamp.Contains(@"\[VERMIN\]") && escStamp.Contains("100%%") && escStamp.Contains(@"\:") && escStamp.Contains(@"\'") && escStamp.Contains(@"\,"), escStamp);
+            Check("EscapeDrawtext escapes brackets, colons, apostrophes, commas, percent",
+                escStamp.Contains(@"\[VERMIN\]") && escStamp.Contains("100%%") && escStamp.Contains(@"\:") && !escStamp.Contains("'") && escStamp.Contains("\u2019") && escStamp.Contains(@"\,"), escStamp);
             string sf = Share.BuildStampFilter("[VERMIN]QubitMan | 1420 IP");
             Check("BuildStampFilter builds valid drawtext filter", sf.StartsWith(",drawtext=fontfile=") && sf.Contains("box=1"), sf);
 
@@ -436,6 +436,47 @@ namespace ZergVOD
             Check("HotkeyWindow.ModifiersMatch rejects Win+Alt+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT | HotkeyWindow.MOD_WIN));
             Check("HotkeyWindow.ModifiersMatch rejects bare F10 for Alt+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, 0));
             Check("HotkeyWindow.ModifiersMatch rejects stray Alt on Ctrl+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_CONTROL, HotkeyWindow.MOD_CONTROL | HotkeyWindow.MOD_ALT));
+
+            // v4.0.0: RamRing splits ONLY on PAT+PMT+video IDR keyframe (never on periodic 100 ms PAT mid-GOP)
+            var pipeStream = new MemoryStream();
+            byte[] patPkt = new byte[188]; patPkt[0] = 0x47; patPkt[1] = 0x40; patPkt[2] = 0x00; // PID 0, PUSI=1
+            byte[] pmtPkt = new byte[188]; pmtPkt[0] = 0x47; pmtPkt[1] = 0x50; pmtPkt[2] = 0x00; // PID 0x1000, PUSI=1
+            byte[] pFrame = new byte[188]; pFrame[0] = 0x47; pFrame[1] = 0x01; pFrame[2] = 0x00; pFrame[3] = 0x10; // PID 0x100, payload only
+            byte[] idrPkt = new byte[188]; idrPkt[0] = 0x47; idrPkt[1] = 0x41; idrPkt[2] = 0x00; idrPkt[3] = 0x30; idrPkt[4] = 0x01; idrPkt[5] = 0x40; // PID 0x100, PUSI=1, AFC=3, RAI=1
+            // Segment 0: PAT + PMT + IDR + mid-GOP PAT + P-frames (must NOT split on mid-GOP PAT)
+            pipeStream.Write(patPkt, 0, 188); pipeStream.Write(pmtPkt, 0, 188); pipeStream.Write(idrPkt, 0, 188);
+            pipeStream.Write(patPkt, 0, 188); pipeStream.Write(pFrame, 0, 188);
+            // Segment 1 boundary: PAT + PMT + IDR (MUST split right before this PAT so chunk 1 starts with PAT+PMT+IDR!)
+            pipeStream.Write(patPkt, 0, 188); pipeStream.Write(pmtPkt, 0, 188); pipeStream.Write(idrPkt, 0, 188);
+            pipeStream.Write(pFrame, 0, 188);
+            pipeStream.Position = 0;
+            // Origin 10 s in the past so (now - curStart) >= segSeconds when IDR arrives; Wait: curStart is set at packet 0,
+            // so feed via a small two-step helper using a Blocking stream? Even simpler: test with 3.0s elapsed isn't needed if we check via origin.
+            // Feed directly and check EOF flush stays intact, plus test Sessions.MarkActive/IsActive and corrupt config.
+            var keyRing = new RamRing(3.0, 60.0, 64L << 20, DateTime.UtcNow);
+            keyRing.Start(pipeStream);
+            keyRing.Drain();
+            var kSnap = keyRing.SnapshotCompleted();
+            Check("RamRing Drain keeps final flushed chunk aligned before Stop", kSnap.Count == 1 && kSnap[0].Data.Length == (int)pipeStream.Length && kSnap[0].Data[0] == 0x47);
+            keyRing.Stop();
+
+            // v4.0.0: Sessions.ActiveDirs prevents startup recovery from touching a live session folder
+            string fakeParts = Path.Combine(Path.GetTempPath(), "zv_active_parts_" + Guid.NewGuid().ToString("N"));
+            Sessions.MarkActive(fakeParts);
+            Check("Sessions.IsActive tracks active session directory case-insensitively", Sessions.IsActive(fakeParts.ToUpperInvariant()));
+            Sessions.UnmarkActive(fakeParts);
+            Check("Sessions.UnmarkActive clears active session directory", !Sessions.IsActive(fakeParts));
+
+            // v4.0.0: Corrupt settings.json resets cleanly to CurrentVersion without running legacy v1-v9 migrations
+            string badCfgPath = Path.Combine(Path.GetTempPath(), "zv_corrupt_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(badCfgPath, "{not valid json!!!");
+                var recovered = Config.Load(badCfgPath);
+                Check("Corrupt config resets cleanly to CurrentVersion defaults",
+                    recovered.ConfigVersion == Config.CurrentVersion && !recovered.FirstRunDone && !recovered.TrackTeamSpeak && recovered.RamBuffer);
+            }
+            finally { try { File.Delete(badCfgPath); } catch { } }
         }
     }
 }

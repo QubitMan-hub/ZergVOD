@@ -351,6 +351,34 @@ namespace ZergVOD
                 return encoder == "mf" || encoder == "x264" ? 2 : 1;
             }).ToList();
         }
+        static readonly object cacheLock = new object();
+
+        static string[] ReadCacheLines()
+        {
+            lock (cacheLock)
+            {
+                try { return File.Exists(CachePath) ? File.ReadAllLines(CachePath) : new string[0]; }
+                catch { return new string[0]; }
+            }
+        }
+
+        static void WriteCacheEntry(string key, string value)
+        {
+            lock (cacheLock)
+            {
+                try
+                {
+                    var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
+                    keep.Add(key + "|" + value);
+                    string tmp = CachePath + ".tmp";
+                    File.WriteAllLines(tmp, keep);
+                    if (File.Exists(CachePath)) { try { File.Replace(tmp, CachePath, null); } catch { File.Copy(tmp, CachePath, true); try { File.Delete(tmp); } catch { } } }
+                    else File.Move(tmp, CachePath);
+                }
+                catch { }
+            }
+        }
+
         /// Picks the first pipeline that really encodes on this PC (tested against a short desktop capture).
         public static Pipeline PickEncoder(Config cfg, bool forceProbe)
         {
@@ -358,9 +386,9 @@ namespace ZergVOD
             string want = (cfg.Encoder ?? "auto").Trim().ToLowerInvariant();
             if (want != "auto" && want.Length > 0) all = all.Where(p => p.Name.Contains("-" + want)).ToList();
             string key = CacheKey(cfg, want);
-            if (!forceProbe && File.Exists(CachePath))
+            if (!forceProbe)
             {
-                var cached = File.ReadAllLines(CachePath);
+                var cached = ReadCacheLines();
                 // cache line: <codec setting>|<pipeline>; a pipeline that failed for HEVC stays failed
                 foreach (var line in cached)
                 {
@@ -383,13 +411,7 @@ namespace ZergVOD
                 Log.Info("encoder probe " + p.Name + ": " + (rc == 0 ? "ok" : "fail " + o.Trim().Replace(Environment.NewLine, " | ")));
                 if (rc == 0)
                 {
-                    try
-                    {
-                        var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
-                        keep.Add(key + "|" + p.Name);
-                        File.WriteAllLines(CachePath, keep);
-                    }
-                    catch { }
+                    WriteCacheEntry(key, p.Name);
                     return p;
                 }
             }
@@ -430,16 +452,11 @@ namespace ZergVOD
         {
             if (p == null || !p.Name.EndsWith("-zerocopy")) return false;
             string key = "screenmask/" + p.Name;
-            try
+            foreach (var line in ReadCacheLines())
             {
-                if (File.Exists(CachePath))
-                    foreach (var line in File.ReadAllLines(CachePath))
-                    {
-                        var kv = line.Split('|');
-                        if (kv.Length == 2 && kv[0] == key) return kv[1] == "1";
-                    }
+                var kv = line.Split('|');
+                if (kv.Length == 2 && kv[0] == key) return kv[1] == "1";
             }
-            catch { }
             string map = p.Chain.Length > 0 ? "," + p.Chain : "";
             string fc = "gfxcapture=monitor_idx=0:max_framerate=30:width=640:height=360:resize_mode=scale_aspect" + map + ",settb=1/10000[live];"
                 + "color=c=black:s=640x360:r=30,trim=end_frame=1,format=bgra,hwupload" + map + ",loop=loop=-1:size=1:start=0,setpts=N/30/TB,settb=1/10000[blk];"
@@ -455,14 +472,7 @@ namespace ZergVOD
         public static void SaveGpuScreenMask(Pipeline p, bool ok)
         {
             if (p == null) return;
-            try
-            {
-                string key = "screenmask/" + p.Name;
-                var keep = File.Exists(CachePath) ? File.ReadAllLines(CachePath).Where(l => !l.StartsWith(key + "|") && l.Contains("|")).ToList() : new List<string>();
-                keep.Add(key + "|" + (ok ? "1" : "0"));
-                File.WriteAllLines(CachePath, keep);
-            }
-            catch { }
+            WriteCacheEntry("screenmask/" + p.Name, ok ? "1" : "0");
         }
 
         public static string Escape(string s)
@@ -530,7 +540,7 @@ namespace ZergVOD
         readonly DateTime originUtc;
         MemoryStream cur = new MemoryStream(1 << 20);
         double curStart;
-        long totalBytes;
+        long totalBytes, lastPatOffset = -1;
         int baseIndex;
         volatile bool stopped;
         Thread reader;
@@ -551,11 +561,17 @@ namespace ZergVOD
             reader.Start();
         }
 
+        /// Waits for the reader thread to finish draining stdout after ffmpeg exits, keeping flushed segments readable.
+        public void Drain()
+        {
+            try { if (reader != null && reader.IsAlive) reader.Join(2000); } catch { }
+        }
+
         public void Stop()
         {
             stopped = true;
             try { if (reader != null && reader.IsAlive) reader.Join(1500); } catch { }
-            lock (gate) { done.Clear(); cur.SetLength(0); totalBytes = 0; }
+            lock (gate) { done.Clear(); cur.SetLength(0); totalBytes = 0; lastPatOffset = -1; }
         }
 
         double NowSec() { return Math.Max(0, (DateTime.UtcNow - originUtc).TotalSeconds); }
@@ -620,26 +636,59 @@ namespace ZergVOD
         {
             int pid = ((pkt[off + 1] & 0x1F) << 8) | pkt[off + 2];
             bool pusi = (pkt[off + 1] & 0x40) != 0;
+            // FFmpeg mpegts maps the first stream (-map [v]) to PID 0x0100 and sets the Adaptation Field
+            // Random Access Indicator (bit 0x40 of byte 5) on every IDR keyframe, immediately after PAT+PMT.
+            bool isVideoKey = pid == 0x0100 && pusi && (pkt[off + 3] & 0x20) != 0 && pkt[off + 4] >= 1 && (pkt[off + 5] & 0x40) != 0;
             double now = NowSec();
             lock (gate)
             {
                 if (firstPacket) { curStart = now; firstPacket = false; }
-                // Split cleanly right before a PAT packet (PID 0, PUSI=1) once we have >= segSeconds of data.
-                // FFmpeg emits PAT+PMT right before every forced keyframe (-mpegts_flags +resend_headers).
-                if (pid == 0 && pusi && cur.Length >= 188 && (now - curStart) >= segSeconds)
+                if (pid == 0 && pusi)
                 {
-                    FlushLocked(now);
+                    // Fallback cap when minimized (no video keyframes arriving): still bound chunk length cleanly.
+                    if (cur.Length >= 188 && (now - curStart) >= segSeconds * 3.0)
+                    {
+                        FlushLocked(now);
+                        curStart = now;
+                    }
+                    lastPatOffset = cur.Length;
+                }
+                else if (isVideoKey && (now - curStart) >= segSeconds && lastPatOffset > 0 && lastPatOffset <= cur.Length)
+                {
+                    // Split right BEFORE the PAT+PMT that preceded this IDR keyframe so every chunk starts cleanly on PAT+PMT+IDR.
+                    FlushPrefixLocked(lastPatOffset, now);
+                    lastPatOffset = 0;
                     curStart = now;
                 }
                 cur.Write(pkt, off, 188);
             }
         }
 
+        void FlushPrefixLocked(long prefixBytes, double endSec)
+        {
+            int split = (int)(prefixBytes - (prefixBytes % 188));
+            int total = (int)cur.Length;
+            if (split < 188 || split > total) return;
+            var raw = cur.GetBuffer();
+            var data = new byte[split];
+            Buffer.BlockCopy(raw, 0, data, 0, split);
+            int rem = total - split;
+            if (rem > 0) Buffer.BlockCopy(raw, split, raw, 0, rem);
+            cur.SetLength(rem);
+            PushCompletedLocked(data, endSec);
+        }
+
         void FlushLocked(double endSec)
         {
             byte[] data = cur.ToArray();
             cur.SetLength(0);
+            lastPatOffset = -1;
             if (data.Length < 188) return;
+            PushCompletedLocked(data, endSec);
+        }
+
+        void PushCompletedLocked(byte[] data, double endSec)
+        {
             double st = curStart;
             double en = Math.Max(st + 0.25, endSec);
             done.Add(new SegEntry { Data = data, Start = st, End = en });
@@ -658,6 +707,30 @@ namespace ZergVOD
         public List<SegEntry> SnapshotCompleted()
         {
             lock (gate) return new List<SegEntry>(done);
+        }
+
+        /// Atomically snapshots all remaining completed chunks from `fromGlobalIdx` plus the live in-progress tail
+        /// under a single lock so StopSession can never lose a chunk that flushes between CopyNewParts and InProgress.
+        public void SnapshotTail(int fromGlobalIdx, out List<SegEntry> completed, out int nextGlobalIdx, out SegEntry inProgress)
+        {
+            lock (gate)
+            {
+                completed = new List<SegEntry>();
+                int start = Math.Max(fromGlobalIdx, baseIndex);
+                int total = baseIndex + done.Count;
+                for (int gi = start; gi < total; gi++)
+                    completed.Add(done[gi - baseIndex]);
+                nextGlobalIdx = total;
+                int aligned = (int)(cur.Length - (cur.Length % 188));
+                if (aligned < 188) inProgress = new SegEntry { Start = curStart, End = curStart, Partial = true };
+                else
+                {
+                    var data = new byte[aligned];
+                    Buffer.BlockCopy(cur.GetBuffer(), 0, data, 0, aligned);
+                    double end = Math.Max(curStart, NowSec() - 0.15);
+                    inProgress = new SegEntry { Data = data, Start = curStart, End = end, Partial = true };
+                }
+            }
         }
 
         public SegEntry SnapshotInProgress()
@@ -1336,6 +1409,8 @@ namespace ZergVOD
         void Cleanup()
         {
             armGen++;
+            // Wait for RamRing to finish draining stdout after ffmpeg exits so the last flushed chunk is never dropped.
+            if (ramRing != null) ramRing.Drain();
             if (InSession) { if (CopyNewParts(ReadList())) FinishSession(); else KeepInterruptedSession("Could not save the final segments."); }
             if (maskTimer != null) { maskTimer.Dispose(); maskTimer = null; }
             if (audio != null) { audio.Stop(); audio = null; }
@@ -1605,6 +1680,7 @@ namespace ZergVOD
                 partsDir = Path.Combine(cfg.ResolvedOutputDir, "Sessions", ".parts_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N"));
                 try { Directory.CreateDirectory(partsDir); }
                 catch (Exception e) { Notify("Cannot start session: " + e.Message, true); return false; }
+                Sessions.MarkActive(partsDir);
                 parts.Clear();
                 nextEntry = (useRam && ramRing != null) ? ramRing.TotalCount : ReadList().Count;
                 if (audio != null) audio.ResetTalk();
@@ -1681,6 +1757,7 @@ namespace ZergVOD
                 return;
             }
             InSession = false;
+            Sessions.UnmarkActive(partsDir);
             Notify(reason + " Completed session parts are in " + partsDir, true);
         }
         /// What a crash would need to rebuild the session: start time, markers, talk spans.
@@ -1703,6 +1780,34 @@ namespace ZergVOD
         void StopSessionLocked()
         {
             if (!InSession) return;
+            if (useRam && ramRing != null)
+            {
+                List<SegEntry> tailDone;
+                SegEntry cur;
+                int nextIdx;
+                ramRing.SnapshotTail(nextEntry, out tailDone, out nextIdx, out cur);
+                for (int i = 0; i < tailDone.Count; i++)
+                {
+                    var entry = tailDone[i];
+                    if (entry.End > sessionStartStream && entry.Data != null && entry.Data.Length > 0)
+                    {
+                        string dst = Path.Combine(partsDir, "part_" + (nextEntry + i).ToString("000000") + ".ts");
+                        try { File.WriteAllBytes(dst + ".tmp", entry.Data); File.Move(dst + ".tmp", dst); }
+                        catch (Exception e) { KeepInterruptedSession("Could not save the final segments: " + e.Message); return; }
+                        parts.Add(new SegEntry { File = dst, Start = entry.Start, End = entry.End });
+                    }
+                }
+                nextEntry = nextIdx;
+                if (cur.End > cur.Start && cur.Data != null && cur.Data.Length >= 188)
+                {
+                    string dst = Path.Combine(partsDir, "part_999999.ts");
+                    try { File.WriteAllBytes(dst + ".tmp", cur.Data); File.Move(dst + ".tmp", dst); }
+                    catch (Exception e) { KeepInterruptedSession("Could not save the final segment: " + e.Message); return; }
+                    parts.Add(new SegEntry { File = dst, Start = cur.Start, End = cur.End, Partial = true });
+                }
+                FinishSession();
+                return;
+            }
             var completed = ReadList();
             if (!CopyNewParts(completed)) { KeepInterruptedSession("Could not save the final segments."); return; }
             if (ff != null)
@@ -1741,7 +1846,7 @@ namespace ZergVOD
                 try
                 {
                     double builtDur;
-                    outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify, out builtDur);
+                    outp = Sessions.Build(cfg, myParts, dir, fileStartUtc, marks, talk, tag, trackNames, Notify, out builtDur, savedPath => LastSaved = savedPath);
                     if (outp != null)
                     {
                         LastSaved = outp;
@@ -1766,17 +1871,30 @@ namespace ZergVOD
     /// Turns session parts into one MP4 without needing twice the space, and recovers sessions after a crash.
     static class Sessions
     {
+        static readonly object activeLock = new object();
+        static readonly HashSet<string> activeDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static string NormDir(string d)
+        {
+            try { return Path.GetFullPath(d).TrimEnd('\\', '/'); }
+            catch { return d ?? ""; }
+        }
+        public static void MarkActive(string dir) { if (!string.IsNullOrEmpty(dir)) lock (activeLock) activeDirs.Add(NormDir(dir)); }
+        public static void UnmarkActive(string dir) { if (!string.IsNullOrEmpty(dir)) lock (activeLock) activeDirs.Remove(NormDir(dir)); }
+        public static bool IsActive(string dir) { if (string.IsNullOrEmpty(dir)) return false; lock (activeLock) return activeDirs.Contains(NormDir(dir)); }
+
         /// Fragmented MP4: playable up to the last fragment even if building is interrupted.
         /// Each part is deleted as soon as ffmpeg has read past it, so the peak is about 1x the session, not 2x.
         public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify)
         {
             double ignored;
-            return Build(cfg, parts, dir, fileStartUtc, marks, talk, tag, trackNames, notify, out ignored);
+            return Build(cfg, parts, dir, fileStartUtc, marks, talk, tag, trackNames, notify, out ignored, null);
         }
 
-        public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify, out double builtDuration)
+        public static string Build(Config cfg, List<SegEntry> parts, string dir, DateTime fileStartUtc, List<KeyValuePair<double, string>> marks, List<object[]> talk, string tag, string[] trackNames, Action<string, bool> notify, out double builtDuration, Action<string> onPublished = null)
         {
             builtDuration = 0;
+            MarkActive(dir);
             try
             {
                 if (parts.Count == 0) { notify("Session was empty", true); try { Directory.Delete(dir, true); } catch { } return null; }
@@ -1808,7 +1926,7 @@ namespace ZergVOD
                     + "\"" + leadSeek + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
-                int deleted = 0;
+                int deleted = 0, fedParts = 0;
                 int rc;
                 double lastOutSec = 0;
                 bool pipeEnded = false;
@@ -1825,6 +1943,7 @@ namespace ZergVOD
                         try
                         {
                             foreach (var part in parts)
+                            {
                                 using (var fs = new FileStream(part.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20))
                                 {
                                     try { fs.CopyTo(feed, 1 << 20); }
@@ -1836,6 +1955,8 @@ namespace ZergVOD
                                         throw;
                                     }
                                 }
+                                Interlocked.Increment(ref fedParts);
+                            }
                         }
                         catch (Exception e) { feedError = e; }
                         finally { try { feed.Close(); } catch { } }
@@ -1848,7 +1969,9 @@ namespace ZergVOD
                         if (!line.StartsWith("out_time_us=") || !long.TryParse(line.Substring(12), out us)) continue;
                         double t = us / 1e6;
                         if (t > lastOutSec) lastOutSec = t;
-                        while (deleted < parts.Count - 1 && ends[deleted] < t - 4)
+                        // Never delete a part before writer has closed it (prevents FileNotFoundException on PTS jumps).
+                        int ready = Volatile.Read(ref fedParts);
+                        while (deleted < ready && deleted < parts.Count - 1 && ends[deleted] < t - 4)
                         {
                             try { File.Delete(parts[deleted].File); deleted++; } catch { break; } // still open: next time
                         }
@@ -1880,11 +2003,13 @@ namespace ZergVOD
                 File.WriteAllText(sidecar, Json.Pretty(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(side)));
                 try { Directory.Delete(dir, true); } catch { }
                 builtDuration = total;
+                if (onPublished != null) try { onPublished(outp); } catch { }
                 Log.Info("session saved " + outp);
                 notify("Session saved: " + Path.GetFileName(outp), false);
                 return outp;
             }
             catch (Exception e) { Log.Info("session build: " + e); notify("Session save failed: " + e.Message, true); return null; }
+            finally { UnmarkActive(dir); }
         }
 
         /// After a crash or power loss: finish any session whose parts are still on disk.
@@ -1895,6 +2020,7 @@ namespace ZergVOD
             if (!Directory.Exists(root)) return;
             foreach (var dir in Directory.GetDirectories(root, ".parts_*"))
             {
+                if (IsActive(dir)) continue; // live session started before startup recovery finished
                 try
                 {
                     var files = Directory.GetFiles(dir, "part_*.ts").OrderBy(f => f).ToList();
@@ -1903,12 +2029,17 @@ namespace ZergVOD
                     if (!DateTime.TryParseExact(string.Join("_", Path.GetFileName(dir).Substring(7).Split('_').Take(2).ToArray()), "yyyyMMdd_HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out start)) start = Directory.GetCreationTime(dir);
                     var startUtc = start.ToUniversalTime();
                     string name = "Albion_" + start.ToString("yyyy-MM-dd_HH-mm-ss");
-                    if (File.Exists(building) && new FileInfo(building).Length > 0)
+                    if (File.Exists(building) && new FileInfo(building).Length >= 4096)
                     {
-                        // interrupted while building: what was built so far is a valid file; the rest becomes part 2
-                        string p1 = Path.Combine(root, name + "_part1.mp4");
-                        p1 = Ff.Publish(building, p1);
-                        startUtc = startUtc.AddSeconds(Ff.Duration(p1));
+                        double bDur = Ff.Duration(building);
+                        if (bDur > 0.5)
+                        {
+                            // interrupted while building: what was built so far is a valid file; the rest becomes part 2
+                            string p1 = Path.Combine(root, name + "_part1.mp4");
+                            p1 = Ff.Publish(building, p1);
+                            startUtc = startUtc.AddSeconds(bDur);
+                        }
+                        else { try { File.Delete(building); } catch { } }
                     }
                     if (files.Count == 0) { Directory.Delete(dir, true); continue; }
                     var parts = new List<SegEntry>();

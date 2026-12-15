@@ -825,7 +825,7 @@ namespace ZergVOD
                 {
                     int pid = 0; string devId = null;
                     IAudioClient ac = null; IAudioCaptureClient cc = null; IntPtr fmt = IntPtr.Zero;
-                    bool sleepAfter = false;
+                    int retryDelayMs = 0;
                     try
                     {
                         PcmConverter conv = null;
@@ -921,8 +921,8 @@ namespace ZergVOD
                                 while (!stop)
                                 {
                                     ev.WaitOne(50);
-                                    int frames;
-                                    while (cc.GetNextPacketSize(out frames) == 0 && frames > 0)
+                                    int frames, pHr;
+                                    while ((pHr = cc.GetNextPacketSize(out frames)) == 0 && frames > 0)
                                     {
                                         IntPtr data; int got, bf; long d1, d2;
                                         int hr = cc.GetBuffer(out data, out got, out bf, out d1, out d2);
@@ -940,6 +940,9 @@ namespace ZergVOD
                                         }
                                         cc.ReleaseBuffer(got);
                                     }
+                                    // Re-initialize immediately on headset replug / format change / audio service restart
+                                    // instead of silently recording zeros for the rest of the session.
+                                    if (pHr < 0) Marshal.ThrowExceptionForHR(pHr);
                                     if (Environment.TickCount - nextCheck > 0)
                                     {
                                         nextCheck = Environment.TickCount + 2000;
@@ -959,22 +962,38 @@ namespace ZergVOD
                     }
                     catch (COMException ce)
                     {
-                        if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80004001) || ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))
+                        bool oldWindows = IsPre2004Windows();
+                        if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80004001) || (oldWindows && (ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))))
                         {
                             // Windows 10 builds older than 2004 do not support VAD\Process_Loopback: keep recording cleanly with system mix + mic.
                             Status = "unsupported";
                             Log.Info("audio " + Name + ": per-app audio requires Windows 10 2004+ (" + ce.Message + "), continuing with system mix");
                             return;
                         }
-                        Status = "error";
-                        if (ce.Message != lastErr) { lastErr = ce.Message; Log.Info("audio " + Name + " error: " + ce.Message); }
-                        sleepAfter = true;
+                        if (kind == SourceKind.Process && (ce.ErrorCode == unchecked((int)0x80070057) || ce.ErrorCode == unchecked((int)0x80070490)))
+                        {
+                            // Transient dead-PID race (e.g. Discord/Albion restarting): clear buffer and retry quickly.
+                            Buffer.Clear();
+                            retryDelayMs = 500;
+                        }
+                        else if (ce.ErrorCode == unchecked((int)0x88890004) /* AUDCLNT_E_DEVICE_INVALIDATED */)
+                        {
+                            Log.Info("audio " + Name + ": device invalidated (replug/format change), reconnecting");
+                            Buffer.Clear();
+                            retryDelayMs = 250;
+                        }
+                        else
+                        {
+                            Status = "error";
+                            if (ce.Message != lastErr) { lastErr = ce.Message; Log.Info("audio " + Name + " error: " + ce.Message); }
+                            retryDelayMs = 5000;
+                        }
                     }
                     catch (Exception e)
                     {
                         Status = "error";
                         if (e.Message != lastErr) { lastErr = e.Message; Log.Info("audio " + Name + " error: " + e.Message); }
-                        sleepAfter = true;
+                        retryDelayMs = 5000;
                     }
                     finally
                     {
@@ -982,13 +1001,27 @@ namespace ZergVOD
                         if (ac != null) Marshal.ReleaseComObject(ac);
                         if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
                     }
-                    if (sleepAfter && !stop) Sleep(5000);
+                    if (retryDelayMs > 0 && !stop) Sleep(retryDelayMs);
                 }
             }
             finally
             {
                 if (threadEn != null) Marshal.ReleaseComObject(threadEn);
             }
+        }
+
+        static bool IsPre2004Windows()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    int build;
+                    if (k != null && int.TryParse(k.GetValue("CurrentBuildNumber") as string, out build)) return build < 19041;
+                }
+            }
+            catch { }
+            return false;
         }
 
         void Sleep(int ms) { for (int i = 0; i < ms / 50 && !stop; i++) Thread.Sleep(50); }

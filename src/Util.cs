@@ -188,8 +188,8 @@ namespace ZergVOD
             bool dirty = !File.Exists(path);
             if (!dirty)
             {
-                try { c = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(path)); if (c == null) { c = new Config(); dirty = true; } }
-                catch (Exception e) { Log.Info("config parse error, using defaults: " + e.Message); c = new Config(); dirty = true; }
+                try { c = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(path)); if (c == null) { c = new Config { ConfigVersion = CurrentVersion }; dirty = true; } }
+                catch (Exception e) { Log.Info("config parse error, using defaults: " + e.Message); c = new Config { ConfigVersion = CurrentVersion }; dirty = true; }
             }
             else { c = new Config(); c.ConfigVersion = CurrentVersion; }
             if (c.ConfigVersion < CurrentVersion) dirty = true;
