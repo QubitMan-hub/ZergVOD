@@ -12,14 +12,14 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("ZergVOD")]
 [assembly: System.Reflection.AssemblyProduct("ZergVOD")]
 [assembly: System.Reflection.AssemblyDescription("Featherweight Albion Online recorder and VOD reviewer")]
-[assembly: System.Reflection.AssemblyVersion("3.0.8.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.0.8.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.9.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.0.9.0")]
 
 namespace ZergVOD
 {
     static class Program
     {
-        public const string Version = "3.0.8";
+        public const string Version = "3.0.9";
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
         // Settings live in %APPDATA%, logs and caches in %LOCALAPPDATA%: the exe folder stays just ZergVOD.exe.
         public static readonly string ConfigDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZergVOD");
@@ -130,14 +130,40 @@ namespace ZergVOD
         }
     }
 
+    enum HotkeyRegisterResult { Invalid, Registered, Fallback, Failed }
+
     class HotkeyWindow : NativeWindow, IDisposable
     {
-        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
-        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
-        public Action<int> Pressed = delegate { };
-        int count;
+        const int WM_HOTKEY = 0x0312;
+        const int WM_APP_HOTKEY = 0x8001;
+        const int WH_KEYBOARD_LL = 13;
+        const int WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
+        internal const int MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8, MOD_NOREPEAT = 0x4000;
 
-        public HotkeyWindow() { CreateHandle(new CreateParams()); }
+        [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+        delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        class FallbackEntry { public int Id, Mods, Vk, DownTick; public bool Down; }
+
+        public Action<int> Pressed = delegate { };
+        public int LastErrorCode { get; private set; }
+        readonly Dictionary<int, int> regMap = new Dictionary<int, int>(); // OS hotkey id -> logical id (1/2/3)
+        readonly List<FallbackEntry> fallbacks = new List<FallbackEntry>();
+        readonly LowLevelKeyboardProc hookProc; // kept in a field so GC never collects the native callback
+        IntPtr hook;
+
+        public HotkeyWindow()
+        {
+            hookProc = OnLowLevelKey;
+            CreateHandle(new CreateParams());
+        }
 
         public static bool Parse(string s, out int mods, out int vk)
         {
@@ -146,28 +172,113 @@ namespace ZergVOD
             foreach (var raw in s.Split('+'))
             {
                 string p = raw.Trim().ToLowerInvariant();
-                if (p == "ctrl" || p == "control") mods |= 2;
-                else if (p == "alt") mods |= 1;
-                else if (p == "shift") mods |= 4;
-                else if (p == "win") mods |= 8;
+                if (p == "ctrl" || p == "control") mods |= MOD_CONTROL;
+                else if (p == "alt") mods |= MOD_ALT;
+                else if (p == "shift") mods |= MOD_SHIFT;
+                else if (p == "win") mods |= MOD_WIN;
                 else { try { vk = (int)(Keys)Enum.Parse(typeof(Keys), raw.Trim(), true); } catch { return false; } }
             }
             return vk != 0;
         }
 
-        public bool Register(int id, string combo)
+        /// Matches when all required modifiers are down. Extra Shift or Ctrl held during combat (or AltGr -> Ctrl+Alt)
+        /// is tolerated so combat inputs never silently drop Alt+F10 / Alt+F9, while extra Alt or Win is rejected.
+        internal static bool ModifiersMatch(int requiredMods, int activeMods)
         {
-            int m, vk;
-            if (!Parse(combo, out m, out vk)) return false;
-            count = Math.Max(count, id);
-            return RegisterHotKey(Handle, id, m | 0x4000 /*MOD_NOREPEAT*/, vk);
+            if ((activeMods & requiredMods) != requiredMods) return false;
+            int extra = activeMods & ~requiredMods;
+            return (extra & (MOD_ALT | MOD_WIN)) == 0;
         }
 
-        public void UnregisterAll() { for (int i = 1; i <= count; i++) UnregisterHotKey(Handle, i); }
+        static int CurrentModifiers(bool altDownFlag)
+        {
+            int m = altDownFlag ? MOD_ALT : 0;
+            if ((GetAsyncKeyState(0x12 /*VK_MENU*/) & 0x8000) != 0) m |= MOD_ALT;
+            if ((GetAsyncKeyState(0x11 /*VK_CONTROL*/) & 0x8000) != 0) m |= MOD_CONTROL;
+            if ((GetAsyncKeyState(0x10 /*VK_SHIFT*/) & 0x8000) != 0) m |= MOD_SHIFT;
+            if (((GetAsyncKeyState(0x5B /*VK_LWIN*/) | GetAsyncKeyState(0x5C /*VK_RWIN*/)) & 0x8000) != 0) m |= MOD_WIN;
+            return m;
+        }
+
+        public HotkeyRegisterResult Register(int id, string combo)
+        {
+            LastErrorCode = 0;
+            int m, vk;
+            if (!Parse(combo, out m, out vk)) return HotkeyRegisterResult.Invalid;
+            if (RegisterHotKey(Handle, id, m | MOD_NOREPEAT, vk))
+            {
+                regMap[id] = id;
+                // Best-effort combat modifier tolerance (+Shift, +Ctrl, +Shift+Ctrl) so holding Shift/Ctrl
+                // to loot, move, or use AltGr on EU keyboards never silently ignores Alt+F10 / Alt+F9 / Alt+F8.
+                if ((m & MOD_SHIFT) == 0 && RegisterHotKey(Handle, id + 10, m | MOD_SHIFT | MOD_NOREPEAT, vk)) regMap[id + 10] = id;
+                if ((m & MOD_CONTROL) == 0 && RegisterHotKey(Handle, id + 20, m | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 20] = id;
+                if ((m & (MOD_SHIFT | MOD_CONTROL)) == 0 && RegisterHotKey(Handle, id + 30, m | MOD_SHIFT | MOD_CONTROL | MOD_NOREPEAT, vk)) regMap[id + 30] = id;
+                return HotkeyRegisterResult.Registered;
+            }
+            LastErrorCode = Marshal.GetLastWin32Error();
+            // Another app (e.g. NVIDIA Overlay / ShadowPlay on Alt+F10) already owns the global hotkey.
+            // Install a read-only pass-through WH_KEYBOARD_LL observer only for conflicted keys (never blocks keys).
+            var entry = new FallbackEntry { Id = id, Mods = m, Vk = vk };
+            fallbacks.Add(entry);
+            if (hook == IntPtr.Zero)
+            {
+                hook = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, IntPtr.Zero, 0);
+                if (hook == IntPtr.Zero) hook = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(null), 0);
+            }
+            if (hook != IntPtr.Zero) return HotkeyRegisterResult.Fallback;
+            fallbacks.Remove(entry);
+            return HotkeyRegisterResult.Failed;
+        }
+
+        IntPtr OnLowLevelKey(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && fallbacks.Count > 0)
+            {
+                int msg = wParam.ToInt32();
+                bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                if (down || up)
+                {
+                    int vk = Marshal.ReadInt32(lParam);
+                    int flags = Marshal.ReadInt32(lParam, 8);
+                    int now = Environment.TickCount;
+                    for (int i = 0; i < fallbacks.Count; i++)
+                    {
+                        var f = fallbacks[i];
+                        if (f.Vk != vk) continue;
+                        if (up) { f.Down = false; continue; }
+                        if (f.Down && unchecked(now - f.DownTick) < 1500) continue;
+                        if (ModifiersMatch(f.Mods, CurrentModifiers((flags & 0x20) != 0)))
+                        {
+                            f.Down = true;
+                            f.DownTick = now;
+                            PostMessage(Handle, WM_APP_HOTKEY, (IntPtr)f.Id, IntPtr.Zero);
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        public void UnregisterAll()
+        {
+            foreach (int osId in regMap.Keys) UnregisterHotKey(Handle, osId);
+            regMap.Clear();
+            fallbacks.Clear();
+            if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+        }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == 0x0312) Pressed(m.WParam.ToInt32());
+            if (m.Msg == WM_HOTKEY)
+            {
+                int logical;
+                if (regMap.TryGetValue(m.WParam.ToInt32(), out logical)) Pressed(logical);
+            }
+            else if (m.Msg == WM_APP_HOTKEY)
+            {
+                Pressed(m.WParam.ToInt32());
+            }
             base.WndProc(ref m);
         }
 
@@ -303,12 +414,30 @@ namespace ZergVOD
         void RegisterKeys()
         {
             keys.UnregisterAll();
-            var bad = new System.Collections.Generic.List<string>();
-            if (!keys.Register(1, cfg.HotkeySaveClip)) bad.Add(cfg.HotkeySaveClip);
-            if (!keys.Register(2, cfg.HotkeyToggleSession)) bad.Add(cfg.HotkeyToggleSession);
-            if (!keys.Register(3, cfg.HotkeyMarker)) bad.Add(cfg.HotkeyMarker);
-            bad.RemoveAll(b => string.IsNullOrEmpty(b) || b == "None");
+            var bad = new List<string>();
+            var shared = new List<string>();
+            RegisterOne(1, "clip", cfg.HotkeySaveClip, bad, shared);
+            RegisterOne(2, "session", cfg.HotkeyToggleSession, bad, shared);
+            RegisterOne(3, "marker", cfg.HotkeyMarker, bad, shared);
             if (bad.Count > 0) Toast("Hotkey unavailable (used by another app?): " + string.Join(", ", bad.ToArray()), true);
+            else if (shared.Count > 0) Log.Info("hotkeys using pass-through fallback (shared with another app): " + string.Join(", ", shared.ToArray()));
+        }
+
+        void RegisterOne(int id, string label, string combo, List<string> bad, List<string> shared)
+        {
+            if (string.IsNullOrEmpty(combo) || combo == "None") return;
+            var res = keys.Register(id, combo);
+            if (res == HotkeyRegisterResult.Registered) Log.Info("hotkey " + label + " (" + combo + "): registered");
+            else if (res == HotkeyRegisterResult.Fallback)
+            {
+                shared.Add(combo);
+                Log.Info("hotkey " + label + " (" + combo + "): in use by another app (err " + keys.LastErrorCode + "), using keyboard fallback");
+            }
+            else if (res == HotkeyRegisterResult.Failed)
+            {
+                bad.Add(combo);
+                Log.Info("hotkey " + label + " (" + combo + "): failed (err " + keys.LastErrorCode + ")");
+            }
         }
 
         public void OpenRecordingsSoon() { ui.Post(_ => OpenRecordings(null), null); }
@@ -655,15 +784,32 @@ namespace ZergVOD
                 ui.Post(_ => ToggleSession(), null);
         }
 
+        int lastClipTick;
+
         void SaveClip()
         {
-            if (!rec.Armed)
+            int now = Environment.TickCount;
+            if (lastClipTick != 0 && unchecked(now - lastClipTick) < 500) return;
+            lastClipTick = now;
+
+            bool armed = rec.Armed;
+            bool starting = Volatile.Read(ref busy) != 0;
+            Log.Info("hotkey clip pressed (armed=" + armed + ", session=" + rec.InSession + ", busy=" + starting + ", autoArm=" + cfg.AutoArm + ")");
+            if (!armed)
             {
-                if (cfg.ClipSound) SystemSounds.Exclamation.Play();
-                hud.Flash("Not recording (" + cfg.HotkeyToggleSession + ")", StatusHud.Amber, 2200);
+                if (starting)
+                {
+                    if (cfg.ClipSound) Sfx.Play("marker");
+                    hud.Flash("Starting up - press " + cfg.HotkeySaveClip + " in a moment", StatusHud.Amber, 2800);
+                    return;
+                }
+                if (cfg.ClipSound) Sfx.Play("stop");
+                hud.Flash(cfg.AutoArm
+                    ? "Open Albion first to clip"
+                    : "Not recording - press " + cfg.HotkeyToggleSession + " first", StatusHud.Amber, 3500);
                 Toast(cfg.AutoArm
                     ? "Albion isn't open yet, so nothing is kept. " + cfg.HotkeySaveClip + " works once it is."
-                    : "Not recording yet. Press " + cfg.HotkeyToggleSession + " to start, then " + cfg.HotkeySaveClip + " saves the last " + Clip(cfg.BufferSeconds) + ". To clip without recording, turn on \"Always keep the last " + Clip(cfg.BufferSeconds) + "\" in Settings.", true);
+                    : "Not recording yet. Press " + cfg.HotkeyToggleSession + " to start, then " + cfg.HotkeySaveClip + " saves the last " + Clip(cfg.BufferSeconds) + ". To clip anytime without pressing " + cfg.HotkeyToggleSession + ", turn on \"Always keep the last " + Clip(cfg.BufferSeconds) + "\" in Settings.", true);
                 return;
             }
             // Instant feedback on keypress (<5 ms RAM sound + HUD pill) instead of waiting for ffmpeg muxing.
@@ -672,9 +818,10 @@ namespace ZergVOD
             Background(() =>
             {
                 string p = rec.SaveClip(Activities.ClipSeconds(cfg));
+                if (p == null) Log.Info("clip not saved: " + rec.LastError);
                 ui.Post(_ =>
                 {
-                    if (p == null) { hud.Flash("Clip failed", StatusHud.Amber, 2200); if (cfg.ClipSound) SystemSounds.Hand.Play(); }
+                    if (p == null) { hud.Flash("Clip failed", StatusHud.Amber, 2600); if (cfg.ClipSound) Sfx.Play("stop"); }
                     Toast(p != null ? "Clip saved - click to watch" : rec.LastError, p == null);
                     toastOpens = p;
                 }, null);
@@ -683,6 +830,7 @@ namespace ZergVOD
 
         void ToggleSession()
         {
+            Log.Info("hotkey session pressed (armed=" + rec.Armed + ", session=" + rec.InSession + ", busy=" + (Volatile.Read(ref busy) != 0) + ")");
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
             {
                 // Never silently drop Alt+F9 while stopping/restarting: queue one toggle and execute as soon as busy clears.
@@ -800,7 +948,16 @@ namespace ZergVOD
         {
             if (open != null) { open.Activate(); return; }
             keys.UnregisterAll(); // so pressing a hotkey in a box records it instead of firing it
-            open = new SettingsForm(cfg, StatusText(), welcome);
+            try
+            {
+                open = new SettingsForm(cfg, StatusText(), welcome);
+            }
+            catch
+            {
+                open = null;
+                RegisterKeys();
+                throw;
+            }
             open.RequestUninstall = () =>
             {
                 if (rec.InSession || rec.Armed)

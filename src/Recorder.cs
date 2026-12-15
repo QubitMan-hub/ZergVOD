@@ -1453,6 +1453,7 @@ namespace ZergVOD
 
         string SaveRange(double from, double to, string name, string label, int lastSeconds)
         {
+            bool rolling = double.IsNaN(from);
             List<SegEntry> chosen; SegEntry cur;
             string snapBufDir, snapTag;
             DateTime snapArmedUtc;
@@ -1468,10 +1469,15 @@ namespace ZergVOD
                 if (cur.End > cur.Start) all.Add(cur);
                 if (all.Count == 0) { LastError = "Nothing recorded yet. Try again in a few seconds."; return null; }
                 double end = Math.Min(to, all[all.Count - 1].End);
-                double start = double.IsNaN(from) ? end - lastSeconds : from;
+                double start = rolling ? end - lastSeconds : from;
                 start = Math.Max(start, all[0].Start);
-                if (end - start < 1) { LastError = "That moment is too long ago to save"; return null; }
+                if (end - start < 1)
+                {
+                    LastError = rolling ? "Nothing recorded yet. Try again in a few seconds." : "That moment is too long ago to save";
+                    return null;
+                }
                 chosen = all.Where(s => s.End > start && s.Start < end).ToList();
+                if (chosen.Count == 0) { LastError = "Nothing recorded yet. Try again in a few seconds."; return null; }
                 from = start; to = end;
                 snapBufDir = bufDir;
                 snapArmedUtc = armedUtc;
@@ -1480,6 +1486,13 @@ namespace ZergVOD
                 lock (Markers) snapMarkers = new List<KeyValuePair<DateTime, string>>(Markers);
             }
             bool fromRam = chosen.Count > 0 && chosen[0].Data != null;
+            if (fromRam && rolling)
+            {
+                // RAM chunks are already keyframe-aligned (~5 s PAT+PMT+IDR boundaries). Remuxing them whole to EOF
+                // avoids output -ss skipping the opening IDR keyframe and avoids -t closing pipe:0 prematurely.
+                from = chosen[0].Start;
+                to = chosen[chosen.Count - 1].End;
+            }
             string staged = null;
             // For disk mode, copy the files out first because the ring rotates underneath us.
             // For RAM mode, stream the snapshotted byte[] chunks straight into ffmpeg's stdin (zero temp disk writes!).
@@ -1499,7 +1512,7 @@ namespace ZergVOD
                         files.Add(dst);
                     }
                 }
-                double ss = Math.Max(0, from - chosen[0].Start), len = to - from;
+                double ss = Math.Max(0, from - chosen[0].Start), len = Math.Max(0.1, to - from);
                 if (!fromRam)
                 {
                     double lead = chosen[0].Start < 2.0 ? Ff.VideoLeadIn(files[0]) : 0;
@@ -1527,8 +1540,9 @@ namespace ZergVOD
                 int rc;
                 if (fromRam)
                 {
+                    string trimArgs = rolling ? "" : " -ss " + Ff.F(ss) + " -t " + Ff.F(len);
                     var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -y -f mpegts -i pipe:0 -i \"" + meta
-                        + "\" -ss " + Ff.F(ss) + " -t " + Ff.F(len) + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero"
+                        + "\"" + trimArgs + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero"
                         + snapTag + Ff.TrackTitles(snapTrackNames) + " -movflags +faststart -f mp4 \"" + staged + "\"")
                     { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardError = true };
                     using (var p = Process.Start(psi))
@@ -1787,17 +1801,17 @@ namespace ZergVOD
                 string sessions = Path.GetDirectoryName(dir);
                 string outp = Path.Combine(sessions, name + ".mp4");
                 string building = Path.Combine(dir, "building.mp4"); // inside the parts folder, so a crash leaves it with the rest
-                // InProgress measured a safe endpoint before the live segment was copied.
-                // The copy can end inside a later AAC packet.
-                bool partialTail = parts[parts.Count - 1].Partial;
+                // Remux all captured MPEG-TS parts cleanly to EOF without -t: wall-clock `total` can drift slightly from
+                // stream PTS on multi-minute sessions, which previously caused -t to close pipe:0 while earlier parts were still feeding.
                 string leadSeek = lead > 0 ? " -ss " + lead.ToString("0.######", CultureInfo.InvariantCulture) : "";
-                string durationLimit = partialTail ? " -t " + Ff.F(total) : "";
                 var psi = new ProcessStartInfo(Ff.Ffmpeg, "-hide_banner -loglevel error -nostats -progress pipe:1 -y -f mpegts -i pipe:0 -i \"" + meta
-                    + "\"" + leadSeek + durationLimit + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
+                    + "\"" + leadSeek + " -map 0:v -map 0:a -map_chapters 1 -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero" + tag + Ff.TrackTitles(trackNames) + " -movflags +frag_keyframe+empty_moov+default_base_moof \"" + building + "\"")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
                 var err = new StringBuilder();
                 int deleted = 0;
                 int rc;
+                double lastOutSec = 0;
+                bool pipeEnded = false;
                 Exception feedError = null;
                 using (var p = Process.Start(psi))
                 {
@@ -1816,9 +1830,10 @@ namespace ZergVOD
                                     try { fs.CopyTo(feed, 1 << 20); }
                                     catch (IOException e)
                                     {
-                                        // FFmpeg may finish at the requested endpoint before consuming the tail.
+                                        // If ffmpeg closes stdin early, let ffmpeg's own exit code + output file decide success.
                                         int code = e.HResult & 0xffff;
-                                        if (part != parts[parts.Count - 1] || !partialTail || (code != 109 && code != 232)) throw;
+                                        if (code == 109 || code == 232) { pipeEnded = true; break; }
+                                        throw;
                                     }
                                 }
                         }
@@ -1832,6 +1847,7 @@ namespace ZergVOD
                         long us;
                         if (!line.StartsWith("out_time_us=") || !long.TryParse(line.Substring(12), out us)) continue;
                         double t = us / 1e6;
+                        if (t > lastOutSec) lastOutSec = t;
                         while (deleted < parts.Count - 1 && ends[deleted] < t - 4)
                         {
                             try { File.Delete(parts[deleted].File); deleted++; } catch { break; } // still open: next time
@@ -1841,14 +1857,17 @@ namespace ZergVOD
                     writer.Join();
                     rc = p.ExitCode;
                 }
-                if (feedError != null || rc != 0 || !File.Exists(building))
+                bool builtOk = rc == 0 && File.Exists(building) && new FileInfo(building).Length >= 4096;
+                if (feedError != null || !builtOk)
                 {
                     if (feedError != null) Log.Info("session feed: " + feedError.Message);
+                    else if (pipeEnded) Log.Info("session feed: pipe ended before ffmpeg finished (rc=" + rc + ")");
                     Log.Info("session build failed: " + err);
                     try { if (File.Exists(building) && new FileInfo(building).Length < 4096) File.Delete(building); } catch { } // a partial build is kept: recovery saves it as part 1
                     notify("Session save failed. Its parts are kept in " + dir, true);
                     return null;
                 }
+                if (lastOutSec > 0.5) total = lastOutSec;
                 outp = Ff.Publish(building, outp);
                 var side = new Dictionary<string, object>();
                 side["video"] = Path.GetFileName(outp);

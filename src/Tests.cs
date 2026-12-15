@@ -425,6 +425,17 @@ namespace ZergVOD
             int speechPeak = 0;
             for (int i = 480; i < 960; i++) speechPeak = Math.Max(speechPeak, Math.Abs((short)(speechBlk[i * 4] | (speechBlk[i * 4 + 1] << 8))));
             Check("MicGate opens within 10 ms on speech without clipping volume", speechPeak > 11500, "speechPeak=" + speechPeak);
+
+            // v3.0.9: Hotkey parsing and combat modifier tolerance (Shift/Ctrl/AltGr allowed, stray Alt/Win rejected)
+            int hm, hvk;
+            Check("HotkeyWindow.Parse parses Alt+F10", HotkeyWindow.Parse("Alt+F10", out hm, out hvk) && hm == HotkeyWindow.MOD_ALT && hvk == (int)System.Windows.Forms.Keys.F10);
+            Check("HotkeyWindow.ModifiersMatch allows Alt+F10 exact", HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT));
+            Check("HotkeyWindow.ModifiersMatch allows Alt+Shift+F10 (combat Shift held)", HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT | HotkeyWindow.MOD_SHIFT));
+            Check("HotkeyWindow.ModifiersMatch allows Alt+Ctrl+F10 (combat Ctrl / AltGr)", HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT | HotkeyWindow.MOD_CONTROL));
+            Check("HotkeyWindow.ModifiersMatch allows Alt+Ctrl+Shift+F10", HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT | HotkeyWindow.MOD_CONTROL | HotkeyWindow.MOD_SHIFT));
+            Check("HotkeyWindow.ModifiersMatch rejects Win+Alt+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, HotkeyWindow.MOD_ALT | HotkeyWindow.MOD_WIN));
+            Check("HotkeyWindow.ModifiersMatch rejects bare F10 for Alt+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_ALT, 0));
+            Check("HotkeyWindow.ModifiersMatch rejects stray Alt on Ctrl+F10", !HotkeyWindow.ModifiersMatch(HotkeyWindow.MOD_CONTROL, HotkeyWindow.MOD_CONTROL | HotkeyWindow.MOD_ALT));
         }
     }
 }
