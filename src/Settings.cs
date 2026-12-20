@@ -228,7 +228,7 @@ namespace ZergVOD
             startup = ToggleRow(t, "Run silently in tray with Windows", IsStartup());
             autoRec = ToggleRow(t, "Always keep the last " + Minutes(cfg.BufferSeconds) + " while Albion is open", cfg.AutoArm, out autoRecLabel);
             clipLen.SelectedIndexChanged += (s, e) => { if (autoRecLabel != null && clipLen.SelectedIndex >= 0) autoRecLabel.Text = "Always keep the last " + Minutes(Lengths[clipLen.SelectedIndex]) + " while Albion is open"; };
-            Hint(t, "Off (default): nothing records until " + cfg.HotkeyToggleSession + ". On: " + cfg.HotkeySaveClip + " saves a clip any time and kill/death clips work without a session, but the recording cost (about 5% CPU) runs the whole time Albion is open.");
+            Hint(t, "On (default): keeps the last " + Minutes(cfg.BufferSeconds) + " in RAM while Albion is open (0 SSD writes, ~4-5% GPU CPU; 0% when Albion is closed) so " + cfg.HotkeySaveClip + " saves a clip any time. Off: nothing records until you press " + cfg.HotkeyToggleSession + ".");
             updates = ToggleRow(t, "Tell me when a new version is out", cfg.CheckUpdates);
 
             var adv = Fold(t);

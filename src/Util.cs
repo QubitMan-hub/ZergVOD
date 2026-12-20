@@ -112,7 +112,7 @@ namespace ZergVOD
             AudioBitrateKbps = 160;
             GameExe = "Albion-Online.exe";
             CaptureWindowExe = "";
-            AutoArm = false; // nothing records until the hotkey
+            AutoArm = true; // keep the last 2 min in RAM while Albion is open (0 SSD writes, 0% CPU when closed) so Alt+F10 works anytime
             CheckUpdates = true;
             HotkeySaveClip = "Alt+F10";
             HotkeyToggleSession = "Alt+F9";
@@ -153,7 +153,7 @@ namespace ZergVOD
             ConfigVersion = 0;
         }
 
-        public const int CurrentVersion = 10;
+        public const int CurrentVersion = 11;
 
         /// Seconds the disk ring keeps: the clip length, or 10 minutes when automatic kill/death clips are on.
         [ScriptIgnore]
@@ -247,6 +247,13 @@ namespace ZergVOD
                 // 3.0: in-RAM replay ring buffer (zero SSD wear) on by default
                 c.RamBuffer = true;
                 if (c.RamBufferMaxMB <= 0) c.RamBufferMaxMB = 256;
+                c.ConfigVersion = 10;
+            }
+            if (c.ConfigVersion < 11)
+            {
+                // 4.0.2: ShadowPlay-style in-RAM 2-min replay while Albion is open (0 SSD writes, 0% CPU when closed)
+                // so Alt+F10 works anytime out of the box without needing Alt+F9 first.
+                c.AutoArm = true;
                 c.ConfigVersion = CurrentVersion;
             }
             if (dirty) c.Save(path); // writes new/migrated keys back without clobbering on read-only second launch

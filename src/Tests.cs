@@ -123,7 +123,7 @@ namespace ZergVOD
             var c = Config.Load(f);
             Check("version brought up to date", c.ConfigVersion == Config.CurrentVersion, c.ConfigVersion.ToString());
             Check("30 fps becomes automatic", c.Fps == 0);
-            Check("recording becomes hotkey-only", !c.AutoArm);
+            Check("v11 enables ShadowPlay-style RAM AutoArm by default", c.AutoArm);
             Check("update check on by default", c.CheckUpdates);
             Check("player kept", c.PlayerName == "QubitMan" && c.Server == "asia");
             Check("written back", File.ReadAllText(f).Contains("\"CheckUpdates\""));
@@ -134,9 +134,15 @@ namespace ZergVOD
             File.WriteAllText(f, "{\"ConfigVersion\":7,\"TrackTeamSpeak\":false,\"TrackMic\":false}");
             c = Config.Load(f);
             Check("v7 keeps pruned tracks off", c.TrackGame && c.TrackDiscord && !c.TrackTeamSpeak && !c.TrackMic);
+            File.WriteAllText(f, "{\"ConfigVersion\":10,\"AutoArm\":false}");
+            c = Config.Load(f);
+            Check("v10 migrates AutoArm on for Alt+F10 instant replay", c.ConfigVersion == Config.CurrentVersion && c.AutoArm);
+            File.WriteAllText(f, "{\"ConfigVersion\":11,\"AutoArm\":false}");
+            c = Config.Load(f);
+            Check("v11 respects user turning AutoArm off", c.ConfigVersion == Config.CurrentVersion && !c.AutoArm);
             File.WriteAllText(f, "{ not json");
             c = Config.Load(f);
-            Check("broken file falls back to defaults", !c.AutoArm && c.CheckUpdates);
+            Check("broken file falls back to defaults", c.AutoArm && c.CheckUpdates);
         }
 
         static void EncoderHelpers()

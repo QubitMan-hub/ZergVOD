@@ -408,10 +408,18 @@ namespace ZergVOD
                 // -frames:v 1: WGC always emits the initial frame immediately even on a completely static desktop,
                 // preventing 20s false timeouts that would downgrade a zero-copy GPU encoder.
                 int rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 1 " + p.Encoder + " -fps_mode:v vfr -f null -", out o, 20000);
+                // Retry zero-copy GPU pipelines once after a short pause so a transient desktop/WGC glitch never
+                // permanently downgrades a user from ~5% GPU CPU to ~14% hwdownload CPU.
+                if (rc != 0 && p.Name.EndsWith("-zerocopy"))
+                {
+                    Thread.Sleep(250);
+                    rc = Run(Ffmpeg, "-hide_banner -loglevel error -filter_complex \"" + chain + "\" -frames:v 1 " + p.Encoder + " -fps_mode:v vfr -f null -", out o, 20000);
+                }
                 Log.Info("encoder probe " + p.Name + ": " + (rc == 0 ? "ok" : "fail " + o.Trim().Replace(Environment.NewLine, " | ")));
                 if (rc == 0)
                 {
-                    WriteCacheEntry(key, p.Name);
+                    if (!forceProbe) WriteCacheEntry(key, p.Name);
+                    else if (!File.Exists(CachePath)) WriteCacheEntry(key, p.Name);
                     return p;
                 }
             }
