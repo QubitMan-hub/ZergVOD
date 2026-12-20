@@ -201,6 +201,16 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .trimvis .tv-hdl::after{content:'';width:2px;height:12px;background:var(--accent-fg);border-radius:1px;opacity:.9}
 .trimvis.dragging .tv-dim,.trimvis.dragging .tv-sel,.trimvis.dragging .tv-hdl{transition:none}
 .trimvis-foot{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);margin-top:4px}
+/* v4.1: minimal YouTube quick-upload card inside Share */
+.yt-card{margin:8px 0 4px;padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.yt-row{display:flex;align-items:center;gap:8px}
+.yt-row .lab{width:46px;font-size:12px;color:var(--muted);flex:none}
+.yt-in,.yt-ta{flex:1;min-width:0;font:inherit;font-size:13px;background:var(--side);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+.yt-ta{resize:vertical;min-height:68px;line-height:1.4;font-size:12.5px}
+.yt-in:focus,.yt-ta:focus{outline:1.5px solid var(--accent);border-color:transparent}
+.yt-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--muted)}
+.yt-cred{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;color:var(--muted)}
+.yt-cred input{accent-color:var(--accent);margin:0}
 /* fullscreen player + floating draw HUD */
 .fs-corner{position:absolute;top:10px;right:10px;z-index:12;height:32px;padding:0 10px;border-radius:7px;background:rgba(18,18,18,.78);border:1px solid rgba(255,255,255,.16);color:#ececec;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;opacity:0;transition:opacity .15s,background .12s;backdrop-filter:blur(6px)}
 .player:hover .fs-corner,.player.drawing .fs-corner,.fs-corner:focus-visible{opacity:1}
@@ -531,11 +541,13 @@ function actions() {
 
   function renderMore() {
     const m = $('#moreMenu'); if (!m || !cur) return;
-    m.innerHTML = `<button role="menuitem" id="mQclip"><span>Instant 30s clip</span><small>C</small></button>`
+    m.innerHTML = `<button role="menuitem" id="mYt"><span>Upload to YouTube</span><small>Y</small></button>`
+      + `<button role="menuitem" id="mQclip"><span>Instant 30s clip</span><small>C</small></button>`
       + `<button role="menuitem" id="mPov"><span>${Pov.on ? 'Close Compare POV' : 'Compare second POV'}</span><small>${Pov.on ? 'On' : ''}</small></button>`
       + `<button role="menuitem" id="mSum"><span>Copy Discord summary</span></button>`
       + `<button role="menuitem" id="mReveal"><span>Show in folder</span></button><hr>`
       + `<button role="menuitem" id="mDel" class="danger${moreArmDel ? ' arm' : ''}"><span>${moreArmDel ? 'Confirm delete?' : 'Delete'}</span><small>${moreArmDel ? 'Recycle Bin' : ''}</small></button>`;
+    $('#mYt').onclick = () => { closeMore(); Shr.openYouTube(); };
     $('#mQclip').onclick = () => { closeMore(); quickClip(); };
     $('#mPov').onclick = () => { closeMore(); Pov.toggle(); };
     $('#mSum').onclick = () => { closeMore(); copySummary(); };
@@ -2035,6 +2047,7 @@ const Ink = (() => {
       else if (k === 'k' || (k === ' ' && (!onBtn || Fs.on))) { Fs.togglePlay(); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
       else if (k === 'd' && feat('draw')) { enter(); e.preventDefault(); }
       else if (k === 's') { if (Fs.on) Fs.toggle(); Shr.open(); e.preventDefault(); e.stopImmediatePropagation(); }
+      else if (k === 'y') { if (Fs.on) Fs.toggle(); Shr.openYouTube(); e.preventDefault(); e.stopImmediatePropagation(); }
       else if (k === 'c') { quickClip(); e.preventDefault(); }
       else if (k === 'm') { v.muted = !v.muted; Fs.osd(v.muted ? 'Muted' : 'Volume ' + Math.round(v.volume * 100) + '%'); Fs.updateHud(); Fs.wake(); e.preventDefault(); }
       else if (k === ',' || k === '.') { stepFrame(k === '.' ? 1 : -1); e.preventDefault(); }
@@ -2078,11 +2091,82 @@ const Ink = (() => {
 
 // ---------- share: a small, Discord-ready clip on the clipboard ----------
 const Shr = (() => {
-  const SIZES = [[10, 'Discord', 'Free Discord upload limit'], [50, 'Nitro Basic', 'Nitro Basic upload limit'], [500, 'Nitro', 'Nitro upload limit'], [0, 'Original', 'Full original quality (instant copy, no size cap)']];
+  const SIZES = [[10, 'Discord', 'Free Discord upload limit'], [50, 'Nitro Basic', 'Nitro Basic upload limit'], [500, 'Nitro', 'Nitro upload limit'], [0, 'Original', 'Full original quality (instant copy, no size cap)'], [-1, 'YouTube', 'Full quality + auto YouTube chapters & 1-click upload']];
   let on = false, a = 0, b = 0, tracks = null, limit = 10, freeze = true, job = null, done = null, previewing = false;
+  let ytTitle = '', ytDesc = '', ytTitleEdited = false, ytDescEdited = false, ytCredit = true, ytReadyId = null;
   const v = () => $('#v');
   const dur = () => (v() && v().duration) || (cur && cur.dur) || 0;
   const fights = () => (cur && cur.review && cur.review.fights) || [];
+
+  function ytCanDirect(nCall) {
+    const D = dur(), names = (cur && cur.tracks) || [];
+    const whole = a <= 0.5 && b >= Math.max(0, D - 0.5);
+    const allIsolated = names.length > 1 && tracks && tracks.length === names.length - 1 && !tracks.includes(0);
+    const defaultAudio = !tracks || tracks.length === 0 || (tracks.length === 1 && tracks[0] === 0) || allIsolated;
+    return whole && defaultAudio && !(freeze && nCall > 0);
+  }
+  function ytBuildMeta() {
+    if (!cur) return;
+    if (!ytTitleEdited) {
+      const rv = cur.review;
+      const kd = rv && ((rv.kills || 0) + (rv.deaths || 0) > 0) ? ` (${rv.kills || 0}K/${rv.deaths || 0}D)` : '';
+      const who = state.player ? ` - ${state.player}` : '';
+      const m = /(\d{4})-(\d\d)-(\d\d)/.exec(cur.name || '');
+      const dt = m ? new Date(+m[1], m[2] - 1, +m[3]).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+      ytTitle = (cur.title || (`Albion Online ${cur.kind === 'session' ? 'ZvZ VOD' : 'Clip'}${who}${kd}${dt ? ' - ' + dt : ''}`)).slice(0, 100);
+    }
+    if (!ytDescEdited) {
+      const lines = [];
+      if (cur.note) { lines.push(cur.note); lines.push(''); }
+      const rawEvs = [];
+      for (const f of fights()) {
+        if (f.t >= a && f.t <= b) {
+          const who = (f.who || '').replace(/^Killed by /i, '');
+          rawEvs.push({t: Math.max(0, f.t - a), label: `${f.kill ? 'Kill' : 'Death'}${who ? ': ' + who : ''}`, prio: 3});
+        }
+      }
+      for (const c of (cur.chapters || [])) {
+        if (c.t >= a && c.t <= b && c.title && c.title !== 'Start' && !/^Kill:|^Death:/.test(c.title))
+          rawEvs.push({t: Math.max(0, c.t - a), label: c.title, prio: 2});
+      }
+      for (const dm of (cur.drawings || [])) {
+        if (dm.shapes && dm.shapes.length && dm.t >= a && dm.t <= b)
+          rawEvs.push({t: Math.max(0, dm.t - a), label: Ink.summary(dm), prio: 2});
+      }
+      if (rawEvs.length < 2 && cur.peaks && cur.peaks.spikes) {
+        for (const sp of cur.peaks.spikes) {
+          if (sp.t >= a && sp.t <= b) rawEvs.push({t: Math.max(0, sp.t - a), label: 'Engage', prio: 1});
+        }
+      }
+      rawEvs.sort((x, y) => x.t - y.t || y.prio - x.prio);
+      // Enforce YouTube chapter rules: starts at 0:00, ascending, at least 10 s between chapters.
+      const chaps = [{t: 0, label: 'Start'}];
+      for (const ev of rawEvs) {
+        const sec = Math.floor(ev.t);
+        if (sec < chaps[chaps.length - 1].t + 10) continue;
+        chaps.push({t: sec, label: ev.label});
+        if (chaps.length >= 25) break;
+      }
+      if (chaps.length >= 3) {
+        lines.push('Chapters:');
+        for (const ch of chaps) lines.push(`${clock(ch.t)} ${ch.label}`);
+      } else if (chaps.length === 2) {
+        lines.push(`${clock(0)} Start`);
+        lines.push(`${clock(chaps[1].t)} ${chaps[1].label}`);
+      }
+      if (ytCredit) {
+        if (lines.length) lines.push('');
+        lines.push('Recorded with ZergVOD (free lightweight Albion VOD recorder): https://github.com/QubitMan-hub/ZergVOD');
+      }
+      ytDesc = lines.join('\n');
+    }
+  }
+  async function copyPlain(txt, label) {
+    if (!txt) return;
+    api('/api/copytext', {method: 'POST', body: txt}).catch(() => {});
+    try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt); } catch (e) {}
+    toast(`${label} copied (Ctrl+V).`);
+  }
 
   function fightNear(t) {
     let best = null;
@@ -2182,7 +2266,7 @@ const Shr = (() => {
     const s = $('#share'); if (s) s.textContent = 'Share';
     Timeline.render();
   }
-  function reset() { if (on) close(); tracks = null; job = null; done = null; }
+  function reset() { if (on) close(); tracks = null; job = null; done = null; ytTitle = ''; ytDesc = ''; ytTitleEdited = false; ytDescEdited = false; ytReadyId = null; }
   function dragRange(na, nb) {
     const D = dur();
     if (na != null) a = Math.max(0, Math.min(na, b - 1));
@@ -2220,29 +2304,43 @@ const Shr = (() => {
       <span class="sub">&middot; ${mins(len)}</span><span class="sep"></span>
       ${fights().length ? `<button class="chip" data-p="fight" data-g="fight" aria-pressed="${isFight}" title="25 s before to 8 s after the nearest fight">This fight</button>` : ''}
       <button class="chip" data-p="around" data-g="around" aria-pressed="${isAround}" title="20 s before to 10 s after where you are">Around here</button>
-      ${D <= 600 ? `<button class="chip" data-p="all" data-g="all" aria-pressed="${isAll}" title="Select the entire recording from 0:00 to ${clock(D)}">Whole ${cur.kind === 'clip' ? 'clip' : 'video'}</button>` : ''}
+      ${(D <= 600 || limit <= 0) ? `<button class="chip" data-p="all" data-g="all" aria-pressed="${isAll}" title="Select the entire recording from 0:00 to ${clock(D)}">Whole ${cur.kind === 'clip' ? 'clip' : 'video'}</button>` : ''}
       <button class="tool" id="sPrev" title="Play just this part">${previewing ? 'Stop' : 'Preview'}</button></div>`;
     const hasGame = names.some(x => /^albion/i.test(x));
     if (names.length > 1) h += `<div class="drow"><span class="lab">Audio</span>` + (hasGame ? names.slice(1).map((n, i) =>
       `<button class="chip" data-tr="${i + 1}" aria-pressed="${tracks.includes(i + 1)}">${esc(n)}</button>`).join('') : names.map((n, i) =>
       `<button class="chip" data-tr="${i}" aria-pressed="${tracks.includes(i)}">${esc(n.replace(' (all + mic)', ''))}</button>`).join('')) + '</div>';
-    h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[0] ? `${z[1]} &middot; ${z[0]} MB` : `${z[1]} &middot; full quality`}</button>`).join('');
+    h += `<div class="drow"><span class="lab">Size</span>` + SIZES.map(z => `<button class="chip" data-mb="${z[0]}" aria-pressed="${limit === z[0]}" title="${z[2]}">${z[0] > 0 ? `${z[1]} &middot; ${z[0]} MB` : z[0] === 0 ? `${z[1]} &middot; full quality` : `${z[1]} &middot; upload`}</button>`).join('');
     if (nCall) h += `<span class="sep"></span><button class="chip" id="sFz" aria-pressed="${freeze}" title="Freeze 3 s on each drawing so people can read it">Pause on drawings (${nCall})</button>`;
     h += '</div>';
+    const isYt = limit === -1;
+    const ytDirect = isYt && ytCanDirect(nCall);
+    if (isYt) {
+      ytBuildMeta();
+      h += `<div class="yt-card">
+        <div class="yt-row"><span class="lab">Title</span><input class="yt-in" id="ytTitle" maxlength="100" value="${esc(ytTitle)}"><button class="chip" id="ytCopyT" title="Copy title">Copy</button></div>
+        <div class="yt-row" style="align-items:flex-start"><span class="lab" style="padding-top:6px">Desc</span><textarea class="yt-ta" id="ytDesc" rows="4">${esc(ytDesc)}</textarea><button class="chip" id="ytCopyD" title="Copy chapters & description">Copy</button></div>
+        <div class="yt-foot"><span>${ytDirect ? 'Direct upload (0 ms, no re-encode) &middot; opens YouTube Studio + highlights your file' : 'Lossless trim / custom audio (~1-2 s), then opens YouTube Studio + highlights your file'}</span>
+        <label class="yt-cred"><input type="checkbox" id="ytCred"${ytCredit ? ' checked' : ''}>Credit ZergVOD</label></div>
+      </div>`;
+    }
     const busy = job && job.state === 'running';
     let msg;
     const pct = Math.round(((job && job.progress) || 0) * 100);
-    if (busy) msg = `<span class="spin"></span>Making your clip... ${pct}%`;
+    if (busy) msg = `<span class="spin"></span>${isYt ? 'Preparing for YouTube...' : 'Making your clip...'} ${pct}%`;
+    else if (isYt && ytReadyId) msg = `<b>YouTube Studio opened &amp; file highlighted.</b> Drag the file onto YouTube, then paste Title &amp; Description.`;
     else if (done) msg = `<b>Copied ${esc(done.name)}</b> (${(done.bytes / 1048576).toFixed(1)} MB). Paste it into Discord with Ctrl+V.`;
     else if (job && job.error) msg = `<b>Couldn't make it.</b> ${esc(job.error)}`;
     else if (!p) msg = `<b>Too long for ${limit} MB.</b> Keep it under ${mins(maxFor())} or pick a bigger size.`;
     else if (!tracks.length) msg = '<b>Pick at least one audio track.</b>';
+    else if (isYt) msg = `YouTube ${p.h}p &middot; ${mins(outLen)}${ytDirect ? ' &middot; instant (zero re-encode)' : nCall && freeze ? ' with drawings' : ' &middot; fast lossless trim'}`;
     else if (p.original) msg = `Original ${p.h}p &middot; ${mins(outLen)}${nCall && freeze ? ' with drawings' : ' &middot; instant full-quality copy'}`;
     else if (p.videoK < 900) msg = `<b>Low quality (${p.h}p, ~${p.videoK} kbps)</b> for ${mins(outLen)} in ${limit} MB &middot; shorten under 1 min, or pick Nitro / Original.`;
     else msg = `${p.h}p &middot; ${p.fps} fps &middot; ${mins(outLen)}${nCall && freeze ? ' with drawings' : ''} &middot; under ${limit} MB`;
     h += `<div class="drow" style="margin-top:10px"><p class="hint" style="margin:0;flex:1;max-width:none">${msg}</p>`;
-    if (done) h += `<button class="btn" id="sAgain">Copy again</button><button class="btn" id="sShow">Show in folder</button>`;
-    else h += `<button class="btn primary" id="sGo" ${busy || !p || !tracks.length ? 'disabled' : ''}>Share</button>`;
+    if (isYt && ytReadyId) h += `<button class="btn" id="ytReT">Copy title</button><button class="btn" id="ytReD">Copy description</button><button class="btn" id="ytReOpen">Open YouTube again</button>`;
+    else if (done) h += `<button class="btn" id="sAgain">Copy again</button><button class="btn" id="sShow">Show in folder</button>`;
+    else h += `<button class="btn primary" id="sGo" ${busy || !p || !tracks.length ? 'disabled' : ''}>${isYt ? (ytDirect ? 'Open YouTube & File' : 'Prepare & Open YouTube') : 'Share'}</button>`;
     h += '</div>';
     if (busy) h += `<div class="pbar"><i style="width:${Math.max(4, pct)}%"></i></div>`;
     box.innerHTML = h;
@@ -2288,8 +2386,35 @@ const Shr = (() => {
     const go = $('#sGo'); if (go) go.onclick = start;
     const ag = $('#sAgain'); if (ag) ag.onclick = () => api('/api/copyfile?id=' + done.out, {method: 'POST'}).then(() => toast('Copied. Paste it into Discord with Ctrl+V.'));
     const sh = $('#sShow'); if (sh) sh.onclick = () => api('/api/reveal?id=' + done.out, {method: 'POST'});
+    if (isYt) {
+      const ti = $('#ytTitle'), de = $('#ytDesc'), cr = $('#ytCred');
+      if (ti) ti.oninput = () => { ytTitle = ti.value; ytTitleEdited = true; };
+      if (de) de.oninput = () => { ytDesc = de.value; ytDescEdited = true; };
+      if (cr) cr.onchange = () => { ytCredit = cr.checked; ytDescEdited = false; ytBuildMeta(); const d2 = $('#ytDesc'); if (d2) d2.value = ytDesc; };
+      const ct = $('#ytCopyT'); if (ct) ct.onclick = () => copyPlain(ytTitle, 'Title');
+      const cd = $('#ytCopyD'); if (cd) cd.onclick = () => copyPlain(ytDesc, 'Description');
+      const rt = $('#ytReT'); if (rt) rt.onclick = () => copyPlain(ytTitle, 'Title');
+      const rd = $('#ytReD'); if (rd) rd.onclick = () => copyPlain(ytDesc, 'Description');
+      const ro = $('#ytReOpen'); if (ro) ro.onclick = () => launchYouTube(ytReadyId);
+    }
   }
-  function changed() { done = null; if (job && job.state !== 'running') job = null; render(); Timeline.render(); }
+  function changed() { done = null; ytReadyId = null; if (job && job.state !== 'running') job = null; render(); Timeline.render(); }
+
+  async function launchYouTube(targetId) {
+    if (!targetId) return;
+    ytReadyId = targetId;
+    if (ytDesc) {
+      api('/api/copytext', {method: 'POST', body: ytDesc}).catch(() => {});
+      try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ytDesc).catch(() => {}); } catch (e) {}
+    }
+    try {
+      await api('/api/youtube?id=' + targetId, {method: 'POST'});
+      toast('Opened YouTube Studio & highlighted file. Description copied (Ctrl+V).', 'Copy title', () => copyPlain(ytTitle, 'Title'));
+    } catch (e) {
+      toast('Couldn\'t open YouTube upload.');
+    }
+    if (on) render();
+  }
 
   function preview() {
     const vid = v();
@@ -2319,8 +2444,14 @@ const Shr = (() => {
   }
 
   async function start() {
-    previewing = false; v().pause(); done = null;
-    const body = {start: a, end: b, tracks, limitMB: limit, label: smartLabel(), freeze: freeze && Ink.count(a, b) > 0, height: v().videoHeight, overlays: freeze ? Ink.overlays(a, b) : []};
+    previewing = false; v().pause(); done = null; ytReadyId = null;
+    const isYt = limit === -1;
+    const nCall = Ink.count(a, b);
+    if (isYt && ytCanDirect(nCall)) {
+      await launchYouTube(cur.id);
+      return;
+    }
+    const body = {start: a, end: b, tracks, limitMB: isYt ? 0 : limit, label: isYt ? ytTitle : smartLabel(), freeze: freeze && nCall > 0, height: v().videoHeight, overlays: freeze ? Ink.overlays(a, b) : []};
     const id = await api('/api/share?id=' + cur.id, {method: 'POST', body: JSON.stringify(body)}).catch(() => 'err');
     if (id === 'err') { toast('Couldn\'t start Share. Try a shorter clip or fewer drawings.'); return; }
     if (!id) { toast('Already making a clip. Wait for it to finish.'); return; }
@@ -2342,7 +2473,11 @@ const Shr = (() => {
       }
       misses = 0;
       job = st;
-      if (st.state === 'done') { done = st; toast('Copied. Paste it into Discord with Ctrl+V.', 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'})); }
+      if (st.state === 'done') {
+        done = st;
+        if (isYt) { await launchYouTube(st.out); return; }
+        toast('Copied. Paste it into Discord with Ctrl+V.', 'Show', () => api('/api/reveal?id=' + st.out, {method: 'POST'}));
+      }
       if (on) render();
       if (st.state !== 'running') return;
     }
@@ -2364,8 +2499,15 @@ const Shr = (() => {
     set(t - 8, t + 4);
     changed();
   }
+  function openYouTube() {
+    limit = -1;
+    ytTitleEdited = false; ytDescEdited = false; ytReadyId = null;
+    open();
+    set(0, dur());
+    changed();
+  }
 
-  return {open, openAround, close, reset, dragRange, commitDrag, syncVis, syncTracks, range: () => [a, b], get on() { return on; }};
+  return {open, openAround, openYouTube, close, reset, dragRange, commitDrag, syncVis, syncTracks, range: () => [a, b], get on() { return on; }};
 })();
 
 async function refresh(force) {

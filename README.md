@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v4.0.2</a></b> &middot; Windows 10/11 (64-bit) &middot; ~590 KB single exe &middot; Steam, Native &amp; Epic</sub><br>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v4.1.0</a></b> &middot; Windows 10/11 (64-bit) &middot; ~600 KB single exe &middot; Steam, Native &amp; Epic</sub><br>
   <sub><a href="https://youtu.be/1OVthujn9Us"><b>Watch the 60s demo on YouTube</b></a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
@@ -15,7 +15,7 @@ Got tired of heavy recorders turning 50-man ZvZ claps into PowerPoints and eatin
 - **~570 KB single `.exe`:** ~4% CPU while recording 60 fps on your GPU (NVENC, Intel Quick Sync, AMD AMF). Works in Windowed, Borderless, and Exclusive Fullscreen.
 - **In-RAM replay buffer:** Keeps the rolling 2-minute buffer in RAM (~120 MB) instead of hammering your SSD. **Alt+F10** saves a clip in under a second, **Alt+F8** drops a marker.
 - **5 separate audio tracks + live Mixer:** Splits Mix, Albion, Discord, TeamSpeak, and Mic so you can turn down a loud shot-caller during playback, plus a caller waveform that flags loud engage spikes.
-- **1-click Regear Proof & Discord clips:** Export any death as a `<10 MB` clip with character, weapon, IP, and UTC time stamped in the corner + a ready-to-paste Discord card. Or press **`C`** anywhere for an instant 30s clip.
+- **1-click Discord, Regear Proof & YouTube Upload:** Export any death as a `<10 MB` Regear Proof clip, press **`C`** for an instant 30s Discord clip, or press **`Y`** for 1-click YouTube upload (auto-generates `0:00` YouTube chapters from your kills, deaths, and markers + lossless trim).
 - **Fullscreen VOD review & Multi-POV:** Smooth `Ctrl+Scroll` / pinch zoom (up to 400%), fullscreen **`D`** drawing tools (freehand pen, arrows, bomb zones, roles), `,`/`.` frame step, and **Compare** for synced side-by-side teammate POVs.
 - **100% Fair Play:** Never reads memory, touches packets, injects, or draws over Albion. Uses standard Windows capture + public killboard API after the fight.
 

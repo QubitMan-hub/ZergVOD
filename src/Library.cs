@@ -899,6 +899,15 @@ namespace ZergVOD
                     Process.Start("explorer.exe", "/select,\"" + file + "\"");
                     SendJson(s, "ok", ka);
                     return ka;
+                case "/api/youtube":
+                    if (!File.Exists(file)) { Send(s, 404, "text/plain", new byte[0], null, method, ka); return ka; }
+                    // Open YouTube Studio directly on the upload drop dialog and highlight the ready .mp4 in Explorer for 1-drag upload.
+                    try { Process.Start(new ProcessStartInfo("https://studio.youtube.com/channel/UC/videos/upload?d=ud") { UseShellExecute = true }); }
+                    catch (Exception ye) { Log.Info("youtube open: " + ye.Message); }
+                    try { Process.Start("explorer.exe", "/select,\"" + file + "\""); }
+                    catch (Exception ee) { Log.Info("youtube reveal: " + ee.Message); }
+                    SendJson(s, "ok", ka);
+                    return ka;
                 case "/api/report":
                     var html = Path.Combine(ReviewDir(file), "review.html");
                     if (File.Exists(html)) Process.Start(html);

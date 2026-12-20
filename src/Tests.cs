@@ -556,6 +556,10 @@ namespace ZergVOD
             AudioEngine.MixInto(mDst, mSrc, 4);
             short rLo = (short)(mDst[0] | (mDst[1] << 8)), rHi = (short)(mDst[2] | (mDst[3] << 8));
             Check("MixInto is bit-identical below 28000 and soft-limits peaks without clipping", rLo == 22000 && rHi > 30000 && rHi < 32767, "lo=" + rLo + ", hi=" + rHi);
+
+            // v4.1.0: Full-quality YouTube / Original plan handles long ZvZ VODs (e.g. 45 min) with no size cap
+            var ytPlan = Share.Plan(2700, 0, 1080);
+            Check("Share.Plan supports long 45-min full-quality YouTube VODs", ytPlan != null && (int)ytPlan["h"] == 1080 && (int)ytPlan["fps"] == 60);
         }
     }
 }
