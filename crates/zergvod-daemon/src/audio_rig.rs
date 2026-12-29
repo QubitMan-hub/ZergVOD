@@ -10,7 +10,7 @@ use zergvod_audio::{
 };
 use zergvod_capture::CaptureBackend;
 use zergvod_core::{AppConfig, AudioTrackConfig, EncodedPacket, MicInputMode, Peaks, TalkSpan};
-use zergvod_export::share::FULL_MIX_TRACK_NAME;
+use zergvod_core::FULL_MIX_TRACK_NAME;
 
 use crate::capture_target::pick_window;
 

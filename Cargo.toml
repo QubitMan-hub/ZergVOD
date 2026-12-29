@@ -48,6 +48,10 @@ zergvod-albion = { path = "crates/zergvod-albion" }
 zergvod-audio = { path = "crates/zergvod-audio" }
 zergvod-hotkey = { path = "crates/zergvod-hotkey" }
 
+# Scaling video in a debug build takes minutes.
+[profile.dev.package.zergvod-export]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -1,9 +1,8 @@
-//! Zero-FFmpeg Windows Media Foundation native transcoder for Discord 10/50 MB auto-fit,
-//! 9:16 vertical crop, and animated GIF89a export.
+//! Encodes with Media Foundation, so nothing has to be installed on Windows.
 
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use windows::core::{Interface, GUID, PCWSTR};
@@ -42,11 +41,10 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Variant::VARIANT;
 
+use crate::desktop::normalize_windows_shell_path;
 use crate::gif_enc::GifEncoder;
-use crate::share::{
-    audio_tracks_in_mix, normalize_windows_shell_path, TranscodeSettings, GIF_MAX_SECS,
-};
-use crate::trim::ClipInfo;
+use crate::overlay::Overlay;
+use crate::share::{frame_step, gif_size, Encode, Frame, LevelMeter, SizePlan, FREEZE_SECS};
 use crate::{ExportError, ExportJob, ExportResult};
 
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -78,30 +76,8 @@ fn wide_clean_path(p: &Path) -> Vec<u16> {
     clean.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut s = p.as_os_str().to_os_string();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
-}
-
-/// Unfinished output file. Deleted on drop unless it was moved to its final name.
-struct TempOutput(PathBuf);
-
-impl TempOutput {
-    fn commit(self, output: &Path) -> ExportResult<()> {
-        zergvod_core::config::atomic_rename_with_retry(&self.0, output)
-            .map_err(|e| ExportError::Failed(format!("finalize output failed: {e}")))
-    }
-}
-
-impl Drop for TempOutput {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn new_media_type(major: &GUID, subtype: &GUID) -> ExportResult<IMFMediaType> {
@@ -433,59 +409,43 @@ fn texture_of(sample: &IMFSample) -> ExportResult<(ID3D11Texture2D, u32)> {
     }
 }
 
-/// Decodes one clip: SDR NV12 video, plus the audio streams as 48 kHz stereo PCM.
-struct ClipReader {
+/// Reads one file, with its audio tracks as 48 kHz stereo PCM.
+struct Source {
     reader: IMFSourceReader,
-    width: usize,
-    height: usize,
-    hdr: Option<HdrToSdr>,
     audio_streams: Vec<u32>,
 }
 
-impl ClipReader {
-    fn open(
-        input: &Path,
-        is_hdr: bool,
-        audio_tracks: &[usize],
-        gpu: Option<&Gpu>,
-    ) -> ExportResult<Self> {
+/// The same with the video as SDR NV12.
+struct ClipReader {
+    source: Source,
+    width: usize,
+    height: usize,
+    hdr: Option<HdrToSdr>,
+}
+
+impl Source {
+    /// `audio_tracks` by position. Other streams are not read, because what nobody takes would
+    /// pile up in memory.
+    fn open(input: &Path, audio_tracks: &[usize], gpu: Option<&Gpu>) -> ExportResult<Self> {
         ensure_mf_started()?;
         let path_w = wide_clean_path(input);
         let mut attrs = None;
         unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(mf("MFCreateAttributes(reader)"))?;
         let attrs = attrs.ok_or_else(|| ExportError::Failed("null MF attributes".into()))?;
-        let reader = unsafe {
+        let pcm = pcm_media_type()?;
+        let mut audio_streams = Vec::new();
+        let mut audio_seen = 0usize;
+        unsafe {
             match gpu {
                 Some(gpu) => attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.manager),
                 None => attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1),
             }
             .map_err(mf("reader attributes"))?;
-            MFCreateSourceReaderFromURL(PCWSTR(path_w.as_ptr()), &attrs).map_err(mf("open clip"))?
-        };
-
-        // Decoders of 10-bit HDR clips only offer P010. Everything else decodes to NV12.
-        let format = if is_hdr {
-            &MFVideoFormat_P010
-        } else {
-            &MFVideoFormat_NV12
-        };
-        let video_type = new_media_type(&MFMediaType_Video, format)?;
-        let pcm = pcm_media_type()?;
-        let mut audio_streams = Vec::new();
-        let mut audio_seen = 0usize;
-        unsafe {
-            // Streams that nobody reads would pile up in memory, so select only what is used.
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(path_w.as_ptr()), &attrs)
+                .map_err(mf("open clip"))?;
             reader
                 .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .and_then(|()| reader.SetStreamSelection(VIDEO_STREAM, true))
                 .map_err(mf("select streams"))?;
-            reader
-                .SetCurrentMediaType(VIDEO_STREAM, None, &video_type)
-                .map_err(|e| {
-                    ExportError::Failed(format!(
-                        "Windows cannot decode this clip's video codec ({e}). For HEVC or AV1 clips, install the codec extension from the Microsoft Store."
-                    ))
-                })?;
             for idx in 0u32.. {
                 let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
                     break;
@@ -502,21 +462,11 @@ impl ClipReader {
                 }
                 audio_seen += 1;
             }
+            Ok(Self {
+                reader,
+                audio_streams,
+            })
         }
-
-        let cur = unsafe { reader.GetCurrentMediaType(VIDEO_STREAM) }.map_err(mf("video type"))?;
-        let size = unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(mf("frame size"))?;
-        let (width, height) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
-        if width < 2 || height < 2 {
-            return Err(ExportError::Failed("clip has no video size".into()));
-        }
-        Ok(Self {
-            reader,
-            width,
-            height,
-            hdr: is_hdr.then(HdrToSdr::new),
-            audio_streams,
-        })
     }
 
     /// Next decoded sample of a stream, or `None` at the end. A decode error is an error, never
@@ -543,6 +493,50 @@ impl ClipReader {
                 return Ok(None);
             }
         }
+    }
+}
+
+impl ClipReader {
+    fn open(
+        input: &Path,
+        is_hdr: bool,
+        audio_tracks: &[usize],
+        gpu: Option<&Gpu>,
+    ) -> ExportResult<Self> {
+        let source = Source::open(input, audio_tracks, gpu)?;
+        let reader = &source.reader;
+        // Decoders of 10-bit HDR clips only offer P010. Everything else decodes to NV12.
+        let format = if is_hdr {
+            &MFVideoFormat_P010
+        } else {
+            &MFVideoFormat_NV12
+        };
+        let video_type = new_media_type(&MFMediaType_Video, format)?;
+        unsafe {
+            reader
+                .SetStreamSelection(VIDEO_STREAM, true)
+                .map_err(mf("select video"))?;
+            reader
+                .SetCurrentMediaType(VIDEO_STREAM, None, &video_type)
+                .map_err(|e| {
+                    ExportError::Failed(format!(
+                        "Windows cannot decode this clip's video codec ({e}). For HEVC or AV1 clips, install the codec extension from the Microsoft Store."
+                    ))
+                })?;
+        }
+
+        let cur = unsafe { reader.GetCurrentMediaType(VIDEO_STREAM) }.map_err(mf("video type"))?;
+        let size = unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(mf("frame size"))?;
+        let (width, height) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
+        if width < 2 || height < 2 {
+            return Err(ExportError::Failed("clip has no video size".into()));
+        }
+        Ok(Self {
+            width,
+            height,
+            hdr: is_hdr.then(HdrToSdr::new),
+            source,
+        })
     }
 
     /// Runs `f` with the frame as SDR NV12: bytes, stride, and offset of the UV plane.
@@ -581,6 +575,8 @@ struct AudioMixer {
     start_frame: i64,
     /// How far each stream has been read, in frames. `i64::MAX` once it ended.
     read_to: Vec<i64>,
+    /// Sound after this frame is left out.
+    end: Option<i64>,
 }
 
 impl AudioMixer {
@@ -589,11 +585,12 @@ impl AudioMixer {
             pending: Vec::new(),
             start_frame: 0,
             read_to: vec![0; streams],
+            end: None,
         }
     }
 
-    fn add(&mut self, stream: usize, time_hns: i64, pcm: &[u8]) {
-        let at = time_hns * i64::from(AUDIO_RATE) / HNS_PER_SEC;
+    /// Adds stereo samples that begin at frame `at`.
+    fn add(&mut self, stream: usize, at: i64, frames: &[[u8; 4]]) {
         // Timestamps round to slightly less or more than the previous end. Keep it gapless.
         let expected = self.read_to[stream];
         let at = if (at - expected).abs() <= 64 {
@@ -602,7 +599,6 @@ impl AudioMixer {
             at
         };
         // Sound from before the start, or that this stream already gave, is left out.
-        let frames = pcm.as_chunks::<4>().0;
         let skip = ((expected - at).max(0) as usize).min(frames.len());
         let (at, frames) = (at + skip as i64, &frames[skip..]);
         if frames.is_empty() {
@@ -633,6 +629,7 @@ impl AudioMixer {
     fn take_ready(&mut self) -> Option<(i64, Vec<u8>)> {
         let have = self.start_frame + (self.pending.len() / 2) as i64;
         let ready = self.read_to.iter().copied().min().unwrap_or(0).min(have);
+        let ready = self.end.map_or(ready, |end| ready.min(end));
         let n = ((ready - self.start_frame) * 2) as usize;
         if ready <= self.start_frame {
             return None;
@@ -648,21 +645,26 @@ impl AudioMixer {
     }
 }
 
-/// H.264 + AAC MP4 output.
+/// An MP4 file with H.264 video, AAC sound, or both.
 struct Mp4Sink {
     writer: IMFSinkWriter,
-    video: u32,
+    video: Option<u32>,
     audio: Option<u32>,
+}
+
+/// Size, frame rate and bitrate of the video in a file.
+struct VideoFormat {
+    width: u32,
+    height: u32,
+    fps: u32,
+    kbps: u32,
 }
 
 impl Mp4Sink {
     fn create(
         path: &Path,
-        w: u32,
-        h: u32,
-        fps: u32,
-        settings: &TranscodeSettings,
-        has_audio: bool,
+        video: Option<&VideoFormat>,
+        audio_kbps: Option<u32>,
         gpu: Option<&Gpu>,
     ) -> ExportResult<Self> {
         let path_w = wide_clean_path(path);
@@ -681,10 +683,13 @@ impl Mp4Sink {
                 .map_err(mf("MFCreateSinkWriterFromURL"))?
         };
 
-        let bitrate = settings.video_kbps * 1_000;
-        let out = video_media_type(&MFVideoFormat_H264, w, h, fps)?;
-        let input = video_media_type(&MFVideoFormat_NV12, w, h, fps)?;
-        let video = unsafe {
+        let add_video = |format: &VideoFormat| unsafe {
+            let VideoFormat {
+                width, height, fps, ..
+            } = *format;
+            let bitrate = format.kbps * 1_000;
+            let out = video_media_type(&MFVideoFormat_H264, width, height, fps)?;
+            let input = video_media_type(&MFVideoFormat_NV12, width, height, fps)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
                 .and_then(|()| {
                     out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
@@ -706,18 +711,13 @@ impl Mp4Sink {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
             }
-            idx
+            Ok::<u32, ExportError>(idx)
         };
+        let video = video.map(add_video).transpose()?;
 
-        let audio = if has_audio {
-            // The Windows AAC encoder accepts 96, 128, 160 and 192 kbps.
-            let aac_bytes_per_sec = match settings.audio_kbps {
-                0..=112 => 12_000,
-                113..=144 => 16_000,
-                145..=176 => 20_000,
-                _ => 24_000,
-            };
-            let out = audio_media_type(&MFAudioFormat_AAC, aac_bytes_per_sec)?;
+        let add_audio = |kbps: u32| {
+            let bytes_per_sec = aac_kbps(kbps) * 1_000 / 8;
+            let out = audio_media_type(&MFAudioFormat_AAC, bytes_per_sec)?;
             let pcm = pcm_media_type()?;
             unsafe {
                 let _ = out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0);
@@ -725,11 +725,10 @@ impl Mp4Sink {
                 writer
                     .SetInputMediaType(idx, &pcm, None)
                     .map_err(mf("SetInputMediaType(audio)"))?;
-                Some(idx)
+                Ok::<u32, ExportError>(idx)
             }
-        } else {
-            None
         };
+        let audio = audio_kbps.map(add_audio).transpose()?;
         unsafe { writer.BeginWriting() }.map_err(mf("BeginWriting"))?;
         Ok(Self {
             writer,
@@ -751,196 +750,368 @@ impl Mp4Sink {
     }
 }
 
-/// Transcodes an MP4 via Windows Media Foundation to hit Discord file-size targets or a 9:16
-/// vertical crop with zero external FFmpeg. All audio tracks end up in one.
-pub fn transcode_mp4_native(
-    input: &Path,
-    output: &Path,
-    settings: &TranscodeSettings,
-    info: &ClipInfo,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    // The tone curve for HDR clips only exists on the CPU path.
-    if !info.is_hdr {
-        let done = Gpu::new()
-            .and_then(|gpu| transcode_pass(input, output, settings, info, job, Some(&gpu)));
-        match done {
+/// The bitrate that the AAC encoder of Windows has closest to this one.
+fn aac_kbps(kbps: u32) -> u32 {
+    match kbps {
+        0..=112 => 96,
+        113..=144 => 128,
+        145..=176 => 160,
+        _ => 192,
+    }
+}
+
+/// Encodes a part to H.264 and AAC.
+pub(crate) fn encode_video(encode: &Encode, plan: &SizePlan, job: &ExportJob) -> ExportResult<()> {
+    // The tone curve for HDR clips only exists for the CPU.
+    if !encode.info.is_hdr {
+        match Gpu::new().and_then(|gpu| encode_pass(encode, plan, job, Some(&gpu))) {
             Err(ExportError::Failed(reason)) => {
                 tracing::warn!(%reason, "Export on the GPU failed; using the CPU");
             }
             done => return done,
         }
     }
-    transcode_pass(input, output, settings, info, job, None)
+    encode_pass(encode, plan, job, None)
 }
 
-fn transcode_pass(
-    input: &Path,
-    output: &Path,
-    settings: &TranscodeSettings,
-    info: &ClipInfo,
+fn to_hns(secs: f64) -> i64 {
+    (secs * HNS_PER_SEC as f64).round() as i64
+}
+
+fn encode_pass(
+    encode: &Encode,
+    plan: &SizePlan,
     job: &ExportJob,
     gpu: Option<&Gpu>,
 ) -> ExportResult<()> {
-    let audio_tracks = audio_tracks_in_mix(&info.audio_track_names);
-    let mut clip = ClipReader::open(input, info.is_hdr, &audio_tracks, gpu)?;
-    let (src_w, src_h) = (clip.width, clip.height);
-
-    let (out_w, out_h) = if settings.vertical_9x16 {
-        (1080usize, 1920usize)
-    } else {
-        let h = settings.target_height.map_or(src_h, |h| h as usize) & !1;
-        ((src_w * h / src_h) & !1, h)
-    };
-    let (out_w, out_h) = (out_w.max(64), out_h.max(64));
-    // Center crop to 9:16. Sources that are already narrower keep their full width.
-    let crop_w = if settings.vertical_9x16 {
-        ((src_h * 9 / 16) & !1).clamp(2, src_w)
-    } else {
-        src_w
-    };
-    let crop_x = ((src_w - crop_w) / 2) & !1;
-
-    let src_fps = info.fps.clamp(15, 240);
-    let step = if settings.halve_fps && src_fps > 30 {
-        2
-    } else {
-        1
-    };
-    let fps = src_fps / step;
+    let mut clip = ClipReader::open(encode.input, encode.info.is_hdr, encode.tracks, gpu)?;
+    let source_size = (clip.width as u32, clip.height as u32);
+    let frame = Frame::new(source_size, plan.height, encode.vertical);
+    let (step, fps) = frame_step(encode.info.fps, plan.fps);
     let frame_hns = HNS_PER_SEC / i64::from(fps);
 
-    let tmp = TempOutput(with_suffix(output, ".tmp.mp4"));
-    let has_audio = !clip.audio_streams.is_empty();
-    let out_size = (out_w as u32, out_h as u32);
-    let sink = Mp4Sink::create(
-        &tmp.0, out_size.0, out_size.1, fps, settings, has_audio, gpu,
-    )?;
-    let crop = RECT {
-        left: crop_x as i32,
-        top: 0,
-        right: (crop_x + crop_w) as i32,
-        bottom: src_h as i32,
-    };
-    let gpu_scaler = gpu
-        .map(|gpu| GpuScaler::new(gpu, (src_w as u32, src_h as u32), crop, out_size, fps))
-        .transpose()?;
-    let mut scaler = Nv12Scaler::new(src_w, src_h, crop_x, crop_w, out_w, out_h);
-    let mut mixer = AudioMixer::new(clip.audio_streams.len());
-    let total_hns = info.duration_ms as f64 * 10_000.0;
+    let overlay = |png: &[u8]| Overlay::new(png, source_size, frame);
+    let stamp = encode.stamp.map(overlay).transpose()?;
+    let stops = encode.freezes.iter().map(|(t, _)| to_hns(*t)).collect();
+    let mut shots = encode.freezes.iter().copied().peekable();
 
-    let mut last_ts: Option<i64> = None;
-    let mut decoded = 0u32;
-    while let Some((ts, sample)) = clip.read(VIDEO_STREAM)? {
+    let has_audio = !clip.source.audio_streams.is_empty();
+    // Windows has no AAC below 96 kbps, so the picture gives up the difference.
+    let extra_audio = aac_kbps(plan.audio_kbps).saturating_sub(plan.audio_kbps);
+    let format = VideoFormat {
+        width: frame.width,
+        height: frame.height,
+        fps,
+        kbps: plan.video_kbps.saturating_sub(extra_audio).max(100),
+    };
+    // Pictures to draw on come back to main memory, and are small by then.
+    let draws = stamp.is_some() || !encode.freezes.is_empty();
+    let sink = Mp4Sink::create(
+        encode.output,
+        Some(&format),
+        has_audio.then_some(plan.audio_kbps),
+        gpu.filter(|_| !draws),
+    )?;
+    let video = sink.video.unwrap_or_default();
+    let mut canvas = Canvas::new(source_size, frame, fps, gpu)?;
+    let mut sound = Sound::new(clip.source.audio_streams.len(), to_hns(encode.start), stops);
+    let (start_hns, length_hns) = (to_hns(encode.start), to_hns(encode.seconds));
+    let stop_hns = to_hns(FREEZE_SECS);
+    let total_hns = length_hns + stop_hns * encode.freezes.len() as i64;
+
+    // How much the stops have added so far.
+    let mut added_hns = 0;
+    let (mut last_hns, mut last_slot) = (None, None);
+    while let Some((ts, sample)) = clip.source.read(VIDEO_STREAM)? {
         job.check_cancelled()?;
-        decoded += 1;
-        if step > 1 && decoded.is_multiple_of(step) {
+        let ts = ts - start_hns;
+        // Half a picture of tolerance: time stamps are rounded.
+        if ts < -frame_hns / 4 {
             continue;
         }
-        let ts = match last_ts {
-            Some(prev) if ts <= prev => prev + frame_hns,
-            _ => ts.max(0),
-        };
-        last_ts = Some(ts);
-        if let Some(gpu_scaler) = &gpu_scaler {
-            let frame = gpu_scaler.scale(&sample, job)?;
-            unsafe {
-                frame
-                    .SetSampleTime(ts)
-                    .and_then(|()| frame.SetSampleDuration(frame_hns))
-                    .map_err(mf("frame time"))?;
-            }
-            sink.write_sample(sink.video, &frame)?;
-        } else {
-            clip.with_nv12(&sample, |src, stride, uv| scaler.scale(src, stride, uv))?;
-            sink.write(sink.video, &scaler.out, ts, frame_hns)?;
+        if ts >= length_hns - frame_hns / 4 {
+            break;
         }
+        // Every time slot of the export takes the first picture in it.
+        let slot = (ts + frame_hns / 4) / frame_hns;
+        if step > 1 && last_slot.replace(slot) == Some(slot) {
+            continue;
+        }
+        let mut at = ts.max(0) + added_hns;
+        if let Some(last) = last_hns {
+            at = at.max(last + 1);
+        }
+        if !draws {
+            canvas.write(&mut clip, &sample, &sink, at, frame_hns, job)?;
+        } else {
+            canvas.load(&mut clip, &sample, job)?;
+            while let Some((_, png)) = shots.next_if(|(t, _)| to_hns(*t) <= ts.max(0)) {
+                let clean = canvas.picture.clone();
+                overlay(png)?.draw(&mut canvas.picture, canvas.width, canvas.height);
+                if let Some(stamp) = &stamp {
+                    stamp.draw(&mut canvas.picture, canvas.width, canvas.height);
+                }
+                for shown in 0..stop_hns / frame_hns {
+                    job.check_cancelled()?;
+                    let at = at + shown * frame_hns;
+                    sink.write(video, &canvas.picture, at, frame_hns)?;
+                    sound.pump(&clip.source, &sink, at, job)?;
+                }
+                canvas.picture = clean;
+                added_hns += stop_hns;
+                at += stop_hns;
+            }
+            if let Some(stamp) = &stamp {
+                stamp.draw(&mut canvas.picture, canvas.width, canvas.height);
+            }
+            sink.write(video, &canvas.picture, at, frame_hns)?;
+        }
+        last_hns = Some(at);
         // Audio goes in step with the video. The MP4 writer would hold all video in memory
         // while it waits for the first audio sample.
-        pump_audio(&clip, &mut mixer, &sink, ts, job)?;
-        job.set_progress(ts as f64, total_hns);
+        sound.pump(&clip.source, &sink, at, job)?;
+        job.set_progress(at as f64, total_hns as f64);
     }
-    if last_ts.is_none() {
-        return Err(ExportError::Failed("no video frames in this clip".into()));
-    }
-    pump_audio(&clip, &mut mixer, &sink, i64::MAX, job)?;
+    let Some(last) = last_hns else {
+        return Err(ExportError::Failed(
+            "There is no picture in this part".into(),
+        ));
+    };
+    sound.finish(&clip.source, &sink, last + frame_hns, job)?;
     sink.finish()?;
-    drop(clip);
-    job.check_cancelled()?;
-    tmp.commit(output)
+    job.check_cancelled()
 }
 
-/// Reads every audio track up to `until_hns` and writes the finished part of the mix.
-fn pump_audio(
-    clip: &ClipReader,
-    mixer: &mut AudioMixer,
-    sink: &Mp4Sink,
-    until_hns: i64,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    let Some(out) = sink.audio else {
-        return Ok(());
-    };
-    let until = until_hns
-        .saturating_div(HNS_PER_SEC / 1_000)
-        .saturating_mul(48);
-    for (i, &stream) in clip.audio_streams.iter().enumerate() {
-        while mixer.read_to[i] < until {
-            job.check_cancelled()?;
-            match clip.read(stream)? {
-                Some((ts, sample)) => with_sample_bytes(&sample, |pcm| mixer.add(i, ts, pcm))?,
-                None => mixer.read_to[i] = i64::MAX,
+/// Brings decoded pictures into the shape of the export.
+struct Canvas {
+    gpu: Option<GpuScaler>,
+    cpu: Nv12Scaler,
+    /// The picture as tightly packed NV12, after `load`.
+    picture: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+impl Canvas {
+    fn new(source: (u32, u32), frame: Frame, fps: u32, gpu: Option<&Gpu>) -> ExportResult<Self> {
+        let crop = RECT {
+            left: frame.crop_x as i32,
+            top: 0,
+            right: (frame.crop_x + frame.crop_w) as i32,
+            bottom: source.1 as i32,
+        };
+        let size = (frame.width, frame.height);
+        let gpu = gpu.map(|gpu| GpuScaler::new(gpu, source, crop, size, fps));
+        let [src_w, src_h, crop_x, crop_w, width, height] = [
+            source.0,
+            source.1,
+            frame.crop_x,
+            frame.crop_w,
+            size.0,
+            size.1,
+        ]
+        .map(|v| v as usize);
+        Ok(Self {
+            gpu: gpu.transpose()?,
+            cpu: Nv12Scaler::new(src_w, src_h, crop_x, crop_w, width, height),
+            picture: Vec::new(),
+            width,
+            height,
+        })
+    }
+
+    /// Writes a picture without looking at it. On the GPU it never leaves there.
+    fn write(
+        &mut self,
+        clip: &mut ClipReader,
+        sample: &IMFSample,
+        sink: &Mp4Sink,
+        time: i64,
+        duration: i64,
+        job: &ExportJob,
+    ) -> ExportResult<()> {
+        let video = sink.video.unwrap_or_default();
+        let Some(gpu) = &self.gpu else {
+            clip.with_nv12(sample, |src, stride, uv| self.cpu.scale(src, stride, uv))?;
+            return sink.write(video, &self.cpu.out, time, duration);
+        };
+        let scaled = gpu.scale(sample, job)?;
+        unsafe {
+            scaled
+                .SetSampleTime(time)
+                .and_then(|()| scaled.SetSampleDuration(duration))
+                .map_err(mf("frame time"))?;
+        }
+        sink.write_sample(video, &scaled)
+    }
+
+    /// Puts a picture into `self.picture`.
+    fn load(
+        &mut self,
+        clip: &mut ClipReader,
+        sample: &IMFSample,
+        job: &ExportJob,
+    ) -> ExportResult<()> {
+        let Some(gpu) = &self.gpu else {
+            clip.with_nv12(sample, |src, stride, uv| self.cpu.scale(src, stride, uv))?;
+            self.picture.clone_from(&self.cpu.out);
+            return Ok(());
+        };
+        let (width, height) = (self.width, self.height);
+        let scaled = gpu.scale(sample, job)?;
+        self.picture.clear();
+        with_picture_bytes(&scaled, width, |src, stride| {
+            let uv = uv_plane_offset(src.len(), stride, width, height)
+                .ok_or_else(|| ExportError::Failed("unknown frame layout".into()))?;
+            for (plane, rows) in [(&src[..uv], height), (&src[uv..], height / 2)] {
+                for row in plane.chunks(stride).take(rows) {
+                    self.picture.extend_from_slice(&row[..width]);
+                }
             }
+            Ok(())
+        })?
+    }
+}
+
+/// The mixed sound of an export.
+struct Sound {
+    mixer: AudioMixer,
+    start_hns: i64,
+    /// Where the picture stops, from the start of the part. The sound stops with it.
+    stops: Vec<i64>,
+}
+
+impl Sound {
+    fn new(streams: usize, start_hns: i64, stops: Vec<i64>) -> Self {
+        Self {
+            mixer: AudioMixer::new(streams),
+            start_hns,
+            stops,
         }
     }
-    if until_hns < i64::MAX {
-        mixer.fill_to(until);
+
+    /// Adds sound from the source, with a gap for every stop.
+    fn add(&mut self, stream: usize, time_hns: i64, pcm: &[u8]) {
+        let frames_of = |hns: i64| hns * i64::from(AUDIO_RATE) / HNS_PER_SEC;
+        let mut at = frames_of(time_hns - self.start_hns);
+        let mut rest = pcm.as_chunks::<4>().0;
+        let mut gap = 0;
+        for &stop in &self.stops {
+            let before = (frames_of(stop) - at).clamp(0, rest.len() as i64) as usize;
+            let (head, tail) = rest.split_at(before);
+            self.mixer.add(stream, at + gap, head);
+            (at, rest) = (at + before as i64, tail);
+            gap += frames_of(to_hns(FREEZE_SECS));
+        }
+        // After the last stop, but only what comes after it.
+        self.mixer.add(stream, at + gap, rest);
     }
-    if let Some((frame, pcm)) = mixer.take_ready() {
-        let hns = |frames: i64| frames * HNS_PER_SEC / i64::from(AUDIO_RATE);
-        sink.write(out, &pcm, hns(frame), hns((pcm.len() / 4) as i64))?;
+
+    /// Reads every track up to `until_hns` of the export and writes the finished part of the mix.
+    fn pump(
+        &mut self,
+        source: &Source,
+        sink: &Mp4Sink,
+        until_hns: i64,
+        job: &ExportJob,
+    ) -> ExportResult<()> {
+        let Some(out) = sink.audio else {
+            return Ok(());
+        };
+        let until = until_hns / (HNS_PER_SEC / 1_000) * 48;
+        for (i, &stream) in source.audio_streams.iter().enumerate() {
+            while self.mixer.read_to[i] < until {
+                job.check_cancelled()?;
+                match source.read(stream)? {
+                    Some((ts, sample)) => with_sample_bytes(&sample, |pcm| self.add(i, ts, pcm))?,
+                    None => self.mixer.read_to[i] = i64::MAX,
+                }
+            }
+        }
+        self.mixer.fill_to(until);
+        if let Some((frame, pcm)) = self.mixer.take_ready() {
+            let hns = |frames: i64| frames * HNS_PER_SEC / i64::from(AUDIO_RATE);
+            sink.write(out, &pcm, hns(frame), hns((pcm.len() / 4) as i64))?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The sound ends where the picture does.
+    fn finish(
+        &mut self,
+        source: &Source,
+        sink: &Mp4Sink,
+        end_hns: i64,
+        job: &ExportJob,
+    ) -> ExportResult<()> {
+        self.mixer.end = Some(end_hns / (HNS_PER_SEC / 1_000) * 48);
+        self.pump(source, sink, end_hns, job)
+    }
 }
 
-/// Exports an animated GIF89a loop via Media Foundation decode and the pure-Rust `GifEncoder`.
-pub fn export_gif_native(
+/// Mixes the tracks of a file into one AAC track.
+pub(crate) fn mix_sound(encode: &Encode, kbps: u32, job: &ExportJob) -> ExportResult<()> {
+    let source = Source::open(encode.input, encode.tracks, None)?;
+    let sink = Mp4Sink::create(encode.output, None, Some(kbps), None)?;
+    let mut sound = Sound::new(source.audio_streams.len(), 0, Vec::new());
+    let end = to_hns(encode.seconds);
+    for until in (0..end).step_by(HNS_PER_SEC as usize) {
+        sound.pump(&source, &sink, until, job)?;
+        job.set_progress(until as f64, end as f64);
+    }
+    sound.finish(&source, &sink, end, job)?;
+    sink.finish()
+}
+
+/// Loudness of one audio track, a value for every 100 ms.
+pub(crate) fn sound_levels(
     input: &Path,
-    output: &Path,
-    duration_secs: f64,
+    track: usize,
+    duration_ms: u64,
     job: &ExportJob,
-) -> ExportResult<()> {
+) -> ExportResult<Vec<f32>> {
+    let source = Source::open(input, &[track], None)?;
+    let mut meter = LevelMeter::new(AUDIO_RATE / 10 * 2);
+    let Some(&stream) = source.audio_streams.first() else {
+        return Ok(Vec::new());
+    };
+    while let Some((ts, sample)) = source.read(stream)? {
+        job.check_cancelled()?;
+        job.set_progress(ts as f64 / 10_000.0, duration_ms as f64);
+        with_sample_bytes(&sample, |pcm| meter.add(pcm))?;
+    }
+    Ok(meter.levels)
+}
+
+/// Makes a GIF and returns its size.
+pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32, u32)> {
     // 12.5 fps: 80 ms, or 8 centiseconds, per frame.
     const STEP_HNS: i64 = 800_000;
-    let end_hns = GIF_MAX_SECS as i64 * HNS_PER_SEC;
+    let mut clip = ClipReader::open(encode.input, encode.info.is_hdr, &[], None)?;
+    let size = gif_size(clip.width as u32, clip.height as u32);
+    let (out_w, out_h) = (size.0 as usize, size.1 as usize);
 
-    let info = crate::trim::probe_mp4(input)?;
-    let mut clip = ClipReader::open(input, info.is_hdr, &[], None)?;
-    // 480 px wide keeps the file small enough to post.
-    let out_w = clip.width.clamp(64, 480) & !1;
-    let out_h = (clip.height * out_w / clip.width).max(48) & !1;
-
-    let tmp = TempOutput(with_suffix(output, ".tmp"));
     let io = |e: std::io::Error| ExportError::Failed(format!("write GIF: {e}"));
-    let file = File::create(&tmp.0).map_err(io)?;
+    let file = File::create(encode.output).map_err(io)?;
     let mut enc = GifEncoder::new(BufWriter::new(file), out_w as u16, out_h as u16).map_err(io)?;
     let mut scaler = Nv12Scaler::new(clip.width, clip.height, 0, clip.width, out_w, out_h);
     let mut rgb = vec![0u8; out_w * out_h * 3];
 
-    let total_hns = duration_secs.min(GIF_MAX_SECS as f64) * HNS_PER_SEC as f64;
+    let (start_hns, length_hns) = (to_hns(encode.start), to_hns(encode.seconds));
     // Every picture stays up until the next one, whatever the frame rate of the clip.
     let centis = |hns: i64| (hns + 50_000) / 100_000;
     let delay = |from: i64, to: i64| (centis(to) - centis(from)).clamp(2, 6_000) as u16;
-    let (mut first_ts, mut next_ts) = (None, 0i64);
+    let mut next_ts = 0i64;
     // When the picture in `rgb` is shown.
     let mut shown_at: Option<i64> = None;
-    while let Some((ts, sample)) = clip.read(VIDEO_STREAM)? {
+    while let Some((ts, sample)) = clip.source.read(VIDEO_STREAM)? {
         job.check_cancelled()?;
-        let ts = ts - *first_ts.get_or_insert(ts);
-        if ts >= end_hns {
+        let ts = ts - start_hns;
+        if ts >= length_hns {
             break;
         }
-        if ts < next_ts {
+        // Time stamps are rounded, so the first picture may seem a little early.
+        if ts < next_ts.max(0) - 10_000 {
             continue;
         }
         next_ts = next_ts.max(ts - STEP_HNS / 2) + STEP_HNS;
@@ -949,15 +1120,17 @@ pub fn export_gif_native(
         }
         clip.with_nv12(&sample, |src, stride, uv| scaler.scale(src, stride, uv))?;
         nv12_to_rgb24(&scaler.out, out_w, out_h, &mut rgb);
-        job.set_progress(ts as f64, total_hns);
+        job.set_progress(ts as f64, length_hns as f64);
     }
     let Some(last) = shown_at else {
-        return Err(ExportError::Failed("no video frames in this clip".into()));
+        return Err(ExportError::Failed(
+            "There is no picture in this part".into(),
+        ));
     };
-    let end = (total_hns as i64).max(last + STEP_HNS);
+    let end = length_hns.max(last + STEP_HNS);
     enc.write_rgb_frame(&rgb, delay(last, end)).map_err(io)?;
     enc.finish().map_err(io)?;
-    tmp.commit(output)
+    Ok(size)
 }
 
 /// For one output axis: which source pixels feed each output pixel, and how much.
@@ -1223,6 +1396,7 @@ impl HdrToSdr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trim::probe_mp4;
 
     const RED: [u8; 3] = [63, 102, 240];
     const BLUE: [u8; 3] = [32, 240, 118];
@@ -1230,15 +1404,13 @@ mod tests {
     /// 30 pictures, red on the left half and blue on the right half, with a quiet tone.
     fn write_clip(path: &Path, w: usize, h: usize, frame_hns: i64) {
         ensure_mf_started().expect("MF");
-        let settings = TranscodeSettings {
-            video_kbps: 4_000,
-            audio_kbps: 128,
-            target_height: None,
-            vertical_9x16: false,
-            halve_fps: false,
+        let format = VideoFormat {
+            width: w as u32,
+            height: h as u32,
+            fps: 30,
+            kbps: 4_000,
         };
-        let sink =
-            Mp4Sink::create(path, w as u32, h as u32, 30, &settings, true, None).expect("sink");
+        let sink = Mp4Sink::create(path, Some(&format), Some(128), None).expect("sink");
         let mut frame = Vec::new();
         for y in 0..h * 3 / 2 {
             for x in 0..w {
@@ -1248,7 +1420,8 @@ mod tests {
         }
         let sound = (frame_hns * i64::from(AUDIO_RATE) + HNS_PER_SEC / 2) / HNS_PER_SEC;
         for i in 0..30i64 {
-            sink.write(sink.video, &frame, i * frame_hns, frame_hns)
+            let video = sink.video.expect("video");
+            sink.write(video, &frame, i * frame_hns, frame_hns)
                 .expect("video");
             let tone: Vec<u8> = (0..sound)
                 .flat_map(|n| {
@@ -1263,24 +1436,37 @@ mod tests {
         sink.finish().expect("finish");
     }
 
+    fn encode<'a>(input: &'a Path, output: &'a Path, info: &'a crate::ClipInfo) -> Encode<'a> {
+        Encode {
+            input,
+            output,
+            info,
+            start: 0.0,
+            seconds: info.duration_ms as f64 / 1_000.0,
+            tracks: &[0],
+            vertical: false,
+            stamp: None,
+            freezes: &[],
+        }
+    }
+
     #[test]
     fn export_keeps_colors_when_the_decoder_pads_the_frame() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (src, dst) = (dir.path().join("in.mp4"), dir.path().join("out.mp4"));
         // Neither side is a multiple of 16, so the decoder adds padding on both.
         write_clip(&src, 854, 360, 333_333);
-        let info = crate::trim::probe_mp4(&src).expect("probe");
+        let info = probe_mp4(&src).expect("probe");
         assert_eq!((info.width, info.height), (854, 360));
-        let settings = TranscodeSettings {
+        let plan = SizePlan {
             video_kbps: 1_500,
             audio_kbps: 96,
-            target_height: Some(240),
-            vertical_9x16: false,
-            halve_fps: false,
+            height: 240,
+            fps: 60,
         };
         for gpu in [None, Gpu::new().ok()] {
             let job = ExportJob::default();
-            let done = transcode_pass(&src, &dst, &settings, &info, &job, gpu.as_ref());
+            let done = encode_pass(&encode(&src, &dst, &info), &plan, &job, gpu.as_ref());
             // CI machines have a display adapter that can do nothing with video.
             if gpu.is_some() && std::env::var_os("CI").is_some() && done.is_err() {
                 continue;
@@ -1290,15 +1476,12 @@ mod tests {
             check_exported_clip(&dst);
         }
 
-        // A cancelled export leaves nothing behind.
         let job = ExportJob::default();
         job.cancel();
-        let again = dir.path().join("cancelled.mp4");
         assert!(matches!(
-            transcode_mp4_native(&src, &again, &settings, &info, &job),
+            encode_video(&encode(&src, &dst, &info), &plan, &job),
             Err(ExportError::Cancelled)
         ));
-        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
     }
 
     #[test]
@@ -1307,21 +1490,268 @@ mod tests {
         let (src, dst) = (dir.path().join("in.mp4"), dir.path().join("out.gif"));
         for frame_hns in [333_333i64, 2_000_000] {
             write_clip(&src, 320, 180, frame_hns);
-            let secs = frame_hns as f64 * 30.0 / HNS_PER_SEC as f64;
-            export_gif_native(&src, &dst, secs, &ExportJob::default()).expect("gif");
+            let info = probe_mp4(&src).expect("probe");
+            let mut part = encode(&src, &dst, &info);
+            part.seconds = frame_hns as f64 * 30.0 / HNS_PER_SEC as f64;
+            let size = encode_gif(&part, &ExportJob::default()).expect("gif");
+            assert_eq!(size, (320, 180));
             let gif = std::fs::read(&dst).expect("read");
             let shown_cs: u32 = gif
                 .windows(13)
                 .filter(|w| w[..4] == [0x21, 0xF9, 4, 4] && w[6..] == [0, 0, 0x2C, 0, 0, 0, 0])
                 .map(|w| u32::from(u16::from_le_bytes([w[4], w[5]])))
                 .sum();
-            let want = (secs * 100.0).round() as u32;
+            let want = (part.seconds * 100.0).round() as u32;
             assert!(shown_cs.abs_diff(want) <= 8, "{shown_cs} instead of {want}");
         }
     }
 
+    /// 12 seconds that get brighter every second, with a tone on two tracks.
+    fn write_steps(dir: &Path) -> std::path::PathBuf {
+        let (plain, path) = (dir.join("plain.mp4"), dir.join("steps.mp4"));
+        ensure_mf_started().expect("MF");
+        let format = VideoFormat {
+            width: 640,
+            height: 360,
+            fps: 60,
+            kbps: 3_000,
+        };
+        let sink = Mp4Sink::create(&plain, Some(&format), Some(128), None).expect("sink");
+        let (video, audio) = (sink.video.expect("video"), sink.audio.expect("audio"));
+        for i in 0..720i64 {
+            let mut picture = vec![(40 + i / 60 * 12) as u8; 640 * 360];
+            picture.resize(640 * 540, 128);
+            // Something that needs data, in the lower half.
+            let mut noise = i as u32 + 1;
+            for px in &mut picture[640 * 200..640 * 360] {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *px = 100 + (noise >> 27) as u8;
+            }
+            let (at, len) = (i * 166_667, 166_667);
+            sink.write(video, &picture, at, len).expect("picture");
+            let tone: Vec<u8> = (i * 800..(i + 1) * 800)
+                .flat_map(|n| {
+                    let t = n as f32 / AUDIO_RATE as f32;
+                    let s = ((t * 330.0 * std::f32::consts::TAU).sin() * 6_000.0) as i16;
+                    [s.to_le_bytes(), s.to_le_bytes()].concat()
+                })
+                .collect();
+            sink.write(audio, &tone, at, len).expect("sound");
+        }
+        sink.finish().expect("finish");
+
+        // The same sound as a second track.
+        let source = crate::trim::SourceClip::open(&plain).expect("plain");
+        let plan = crate::trim::CopyPlan {
+            sound: crate::trim::Sound::Tracks(&[0, 0]),
+            ..Default::default()
+        };
+        source
+            .copy(&path, plan, &ExportJob::default())
+            .expect("steps");
+        path
+    }
+
+    /// A PNG without compression, with a rectangle of one colour on nothing.
+    fn png(w: u32, h: u32, color: [u8; 4], area: std::ops::Range<u32>) -> Vec<u8> {
+        let crc = |data: &[u8]| {
+            !data.iter().fold(u32::MAX, |crc, &byte| {
+                (0..8).fold(crc ^ u32::from(byte), |c, _| {
+                    c >> 1 ^ if c & 1 == 1 { 0xEDB8_8320 } else { 0 }
+                })
+            })
+        };
+        let mut raw = Vec::new();
+        for y in 0..h {
+            raw.push(0);
+            for x in 0..w {
+                let inside = area.contains(&x) && y < h / 4;
+                raw.extend(if inside { color } else { [0; 4] });
+            }
+        }
+        let mut zlib = vec![0x78, 0x01];
+        for (i, block) in raw.chunks(65_535).enumerate() {
+            zlib.push(u8::from((i + 1) * 65_535 >= raw.len()));
+            zlib.extend((block.len() as u16).to_le_bytes());
+            zlib.extend((!(block.len() as u16)).to_le_bytes());
+            zlib.extend(block);
+        }
+        let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &v| {
+            let a = (a + u32::from(v)) % 65_521;
+            (a, (b + a) % 65_521)
+        });
+        zlib.extend((b << 16 | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let head = [&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 6, 0, 0, 0]].concat();
+        for (name, data) in [(b"IHDR", head), (b"IDAT", zlib), (b"IEND", Vec::new())] {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body = [&name[..], &data].concat();
+            out.extend(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        out
+    }
+
+    /// Brightness of two spots in every picture: top left and top right.
+    fn brightness(path: &Path) -> Vec<(f64, u8, u8)> {
+        let mut clip = ClipReader::open(path, false, &[], None).expect("open");
+        let (w, h) = (clip.width, clip.height);
+        let mut seen = Vec::new();
+        while let Some((ts, sample)) = clip.source.read(VIDEO_STREAM).expect("read") {
+            let spots = clip.with_nv12(&sample, |px, stride, _| {
+                let row = h / 8 * stride;
+                (px[row + w / 8], px[row + w * 7 / 8])
+            });
+            let (left, right) = spots.expect("picture");
+            seen.push((ts as f64 / 1e7, left, right));
+        }
+        seen
+    }
+
+    /// From 3.5 s to 9.5 s, with a stop at 6.2 s, a drawing on the left and a stamp on the right.
+    fn check_drawings(path: &Path, fps: usize) {
+        let info = probe_mp4(path).expect("probe");
+        assert!((8_950..=9_080).contains(&info.duration_ms), "{info:?}");
+        let seen = brightness(path);
+        assert!(seen.len().abs_diff(9 * fps) <= 2, "{} pictures", seen.len());
+        for &(t, left, right) in &seen {
+            assert!(right.abs_diff(235) <= 4, "stamp at {t}: {right}");
+            let stopped = (2.7..5.7).contains(&t);
+            let source = 3.5 + if t < 2.7 { t } else { (t - 3.0).max(2.7) };
+            // Not right on a change.
+            let edge = |at: f64, of: f64| (at - of).abs() < 0.06;
+            if edge(t, 2.7) || edge(t, 5.7) || edge(source, source.round()) {
+                continue;
+            }
+            let want = if stopped { 16 } else { 40 + source as u8 * 12 };
+            assert!(left.abs_diff(want) <= 5, "at {t}: {left} instead of {want}");
+        }
+        let job = ExportJob::default();
+        let levels = sound_levels(path, 0, info.duration_ms, &job).expect("sound");
+        assert!((88..=92).contains(&levels.len()), "{}", levels.len());
+        for (i, level) in levels.iter().enumerate() {
+            // AAC smears a change over some milliseconds.
+            match i {
+                0 | 25..=28 | 55..=58 | 88.. => {}
+                29..=54 => assert!(*level < 0.01, "stop at {i}: {level}"),
+                _ => assert!((0.2..0.32).contains(level), "tone at {i}: {level}"),
+            }
+        }
+    }
+
+    #[test]
+    fn drawings_stop_the_picture_and_the_sound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = write_steps(dir.path());
+        let info = probe_mp4(&steps).expect("probe");
+        assert_eq!(info.audio_track_names.len(), 2);
+        let stamp = png(640, 360, [255; 4], 480..640);
+        let black = png(640, 360, [0, 0, 0, 255], 0..160);
+        let output = dir.path().join("out.mp4");
+        let part = Encode {
+            start: 3.5,
+            seconds: 6.0,
+            // Twice the same tone is twice as loud.
+            tracks: &[0, 1],
+            stamp: Some(&stamp),
+            freezes: &[(2.7, &black)],
+            ..encode(&steps, &output, &info)
+        };
+        let plan = crate::plan_size(9.0, 10.0, 360).expect("plan");
+        let job = ExportJob::default();
+        for gpu in [None, Gpu::new().ok()] {
+            let done = encode_pass(&part, &plan, &job, gpu.as_ref());
+            if gpu.is_some() && std::env::var_os("CI").is_some() && done.is_err() {
+                continue;
+            }
+            done.expect("encode");
+            check_drawings(&output, 60);
+        }
+        // Linux and macOS leave this to FFmpeg, and the result has to be the same.
+        let installed = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output();
+        if installed.is_ok() {
+            crate::ffmpeg::encode_video(&part, &plan, &job).expect("ffmpeg");
+            check_drawings(&output, 60);
+            let size = crate::ffmpeg::encode_gif(&part, &job).expect("gif");
+            assert_eq!(size, (480, 270));
+            crate::ffmpeg::mix_sound(&part, 160, &job).expect("mix");
+            let native = sound_levels(&output, 0, 1, &job).expect("levels");
+            let other = crate::ffmpeg::sound_levels(&output, 0, 1, &job).expect("levels");
+            assert!(native.len().abs_diff(other.len()) <= 1);
+            assert!((native[20] - other[20]).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn shared_clips_are_cut_or_encoded_and_stay_below_the_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = write_steps(dir.path());
+        let out_dir = dir.path().join("Shared");
+        let job = ExportJob::default();
+        let mut req = crate::ShareRequest {
+            input: steps,
+            out_dir: out_dir.clone(),
+            start: 3.0,
+            end: 11.0,
+            limit_mb: 10.0,
+            tracks: vec![1, 0, 7],
+            label: "Regear QubitMan".into(),
+            ..Default::default()
+        };
+        let made = crate::share(&req, &job).expect("cut");
+        assert_eq!(
+            made.path.file_name().and_then(|n| n.to_str()),
+            Some("Regear_QubitMan_00m03-00m11.mp4")
+        );
+        // Small enough already, so the pictures are the ones of the recording.
+        assert_eq!((made.width, made.height, made.fps), (640, 360, 60));
+        let info = probe_mp4(&made.path).expect("probe");
+        assert_eq!(info.audio_track_names, ["Mix"]);
+        assert!((8_000..13_000).contains(&info.duration_ms), "{info:?}");
+        let levels = sound_levels(&made.path, 0, 1, &job).expect("sound");
+        assert!((0.2..0.32).contains(&levels[20]), "{}", levels[20]);
+
+        // The same name again replaces the file.
+        req.limit_mb = 0.6;
+        let made = crate::share(&req, &job).expect("small");
+        assert!(made.bytes <= (0.6 * 1_048_576.0) as u64, "{made:?}");
+        assert!(made.fps <= 30, "{made:?}");
+        let bytes = std::fs::read(&made.path).expect("read");
+        let file = zergvod_core::inspect_mp4(&bytes).expect("inspect");
+        assert!(file.fast_start);
+
+        req.limit_mb = 50.0;
+        req.format = crate::ShareFormat::Vertical;
+        let made = crate::share(&req, &job).expect("vertical");
+        assert_eq!((made.width, made.height), (1_080, 1_920));
+        req.format = crate::ShareFormat::Gif;
+        req.end = 5.0;
+        let made = crate::share(&req, &job).expect("gif");
+        assert_eq!((made.width, made.height), (480, 270));
+
+        req.end = 3.5;
+        let error = crate::share(&req, &job).expect_err("too short");
+        assert_eq!(error.to_string(), "Pick at least one second.");
+        // Nothing but the results is left.
+        let mut names: Vec<_> = std::fs::read_dir(&out_dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Regear_QubitMan_00m03-00m05.gif",
+                "Regear_QubitMan_00m03-00m11.mp4",
+                "Regear_QubitMan_00m03-00m11_9x16.mp4"
+            ]
+        );
+    }
+
     fn check_exported_clip(dst: &Path) {
-        let out = crate::trim::probe_mp4(dst).expect("probe out");
+        let out = probe_mp4(dst).expect("probe out");
         assert_eq!(out.height, 240);
         assert_eq!(out.audio_track_names.len(), 1);
         assert!((950..=1_100).contains(&out.duration_ms), "{out:?}");
@@ -1329,7 +1759,7 @@ mod tests {
         let mut clip = ClipReader::open(dst, false, &[], None).expect("open");
         let (w, h) = (clip.width, clip.height);
         let mut frames = 0;
-        while let Some((_, sample)) = clip.read(VIDEO_STREAM).expect("read") {
+        while let Some((_, sample)) = clip.source.read(VIDEO_STREAM).expect("read") {
             frames += 1;
             clip.with_nv12(&sample, |px, stride, uv| {
                 for y in [8, h / 2, h - 8] {
@@ -1364,11 +1794,20 @@ mod tests {
     #[test]
     fn mixer_adds_tracks_by_time_and_clips_instead_of_wrapping() {
         let pcm = |v: i16, frames: usize| v.to_le_bytes().repeat(frames * 2);
+        let frames = |v: i16, n: usize| {
+            vec![
+                [v.to_le_bytes(), v.to_le_bytes()]
+                    .concat()
+                    .try_into()
+                    .expect("4 bytes");
+                n
+            ]
+        };
         let mut mixer = AudioMixer::new(2);
-        mixer.add(0, 0, &pcm(30_000, 480));
+        mixer.add(0, 0, &frames(30_000, 480));
         assert!(mixer.take_ready().is_none(), "track 2 has not arrived yet");
         // The second track starts 5 ms later.
-        mixer.add(1, 50_000, &pcm(10_000, 480));
+        mixer.add(1, 240, &frames(10_000, 480));
         let (at, out) = mixer.take_ready().expect("mix");
         let sample = |frame: usize| i16::from_le_bytes([out[frame * 4], out[frame * 4 + 1]]);
         assert_eq!((at, out.len()), (0, 480 * 4));
@@ -1384,9 +1823,9 @@ mod tests {
 
         // Sound from before the start, and sound that comes twice, is not added on top.
         let mut mixer = AudioMixer::new(1);
-        mixer.add(0, -100_000, &pcm(9, 480));
-        mixer.add(0, -50_000, &pcm(100, 480));
-        mixer.add(0, 0, &pcm(100, 480));
+        mixer.add(0, -480, &frames(9, 480));
+        mixer.add(0, -240, &frames(100, 480));
+        mixer.add(0, 0, &frames(100, 480));
         let (at, out) = mixer.take_ready().expect("mix");
         assert_eq!((at, out), (0, pcm(100, 480)));
     }

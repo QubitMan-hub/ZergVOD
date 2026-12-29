@@ -100,6 +100,9 @@ impl VideoTrackConfig {
 }
 
 /// Codec-specific metadata needed to write an MP4 audio track header.
+/// Name of the first audio track: everything there is to hear, in one.
+pub const FULL_MIX_TRACK_NAME: &str = "Full Mix";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioTrackConfig {
     pub track_id: u8,

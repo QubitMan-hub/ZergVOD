@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::codec::{AudioCodec, AudioTrackConfig, ColorSpace, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
+use crate::review::Chapter;
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const MOVIE_TIMESCALE: u32 = 90_000;
@@ -212,7 +213,16 @@ pub fn write_fast_start_mp4_to_path(
     audio_cfgs: &[AudioTrackConfig],
     packets: &[EncodedPacket],
 ) -> CoreResult<MuxReport> {
-    save_to_path(path, video_cfg, audio_cfgs, packets, None)
+    save_mp4(
+        path,
+        &Mp4Content {
+            video: Some(video_cfg),
+            audio: audio_cfgs,
+            packets,
+            source: None,
+            chapters: &[],
+        },
+    )
 }
 
 /// Where packets without data have it.
@@ -224,27 +234,24 @@ pub struct SourceFile<'a> {
     pub cancelled: &'a dyn Fn() -> bool,
 }
 
-/// Like `write_fast_start_mp4_to_path`, for packets without data.
-pub fn copy_to_fast_start_mp4(
-    path: &Path,
-    video_cfg: &VideoTrackConfig,
-    audio_cfgs: &[AudioTrackConfig],
-    packets: &[EncodedPacket],
-    source: &SourceFile,
-) -> CoreResult<MuxReport> {
-    if source.parts.len() != packets.len() {
-        return Err(CoreError::Mux("every packet needs its place".into()));
-    }
-    save_to_path(path, video_cfg, audio_cfgs, packets, Some(source))
+/// What goes into an MP4 file.
+pub struct Mp4Content<'a> {
+    /// `None` for a file with sound only.
+    pub video: Option<&'a VideoTrackConfig>,
+    pub audio: &'a [AudioTrackConfig],
+    pub packets: &'a [EncodedPacket],
+    pub source: Option<&'a SourceFile<'a>>,
+    pub chapters: &'a [Chapter],
 }
 
-fn save_to_path(
-    path: &Path,
-    video_cfg: &VideoTrackConfig,
-    audio_cfgs: &[AudioTrackConfig],
-    packets: &[EncodedPacket],
-    source: Option<&SourceFile>,
-) -> CoreResult<MuxReport> {
+/// Writes a fast-start MP4 file, never a half one: it gets its name when it is complete.
+pub fn save_mp4(path: &Path, content: &Mp4Content) -> CoreResult<MuxReport> {
+    let parts = content
+        .source
+        .map_or(content.packets.len(), |s| s.parts.len());
+    if parts != content.packets.len() {
+        return Err(CoreError::Mux("every packet needs its place".into()));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -259,7 +266,7 @@ fn save_to_path(
     let write = || {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        let report = mux_fast_start(&mut writer, video_cfg, audio_cfgs, packets, source)?;
+        let report = mux_fast_start(&mut writer, content)?;
         writer.flush()?;
         Ok(report)
     };
@@ -281,20 +288,34 @@ pub fn write_fast_start_mp4<W: Write>(
     audio_cfgs: &[AudioTrackConfig],
     packets: &[EncodedPacket],
 ) -> CoreResult<MuxReport> {
-    mux_fast_start(writer, video_cfg, audio_cfgs, packets, None)
+    mux_fast_start(
+        writer,
+        &Mp4Content {
+            video: Some(video_cfg),
+            audio: audio_cfgs,
+            packets,
+            source: None,
+            chapters: &[],
+        },
+    )
 }
 
-fn mux_fast_start<W: Write>(
-    writer: &mut W,
-    video_cfg: &VideoTrackConfig,
-    audio_cfgs: &[AudioTrackConfig],
-    packets: &[EncodedPacket],
-    source: Option<&SourceFile>,
-) -> CoreResult<MuxReport> {
-    let mut effective_video = video_cfg.clone();
+fn mux_fast_start<W: Write>(writer: &mut W, content: &Mp4Content) -> CoreResult<MuxReport> {
+    let Mp4Content {
+        audio: audio_cfgs,
+        packets,
+        source,
+        chapters,
+        ..
+    } = *content;
+    let mut effective_video = content
+        .video
+        .cloned()
+        .unwrap_or_else(|| VideoTrackConfig::new_h264(0, 0, 0, 1));
     let in_file = |index: usize| {
         let source = source?;
-        Some(SampleData::InFile(source, *source.parts.get(index)?))
+        let part = *source.parts.get(index)?;
+        (part.len > 0).then_some(SampleData::InFile(source, part))
     };
 
     let (video_at, raw_video): (Vec<usize>, Vec<&EncodedPacket>) = packets
@@ -302,13 +323,13 @@ fn mux_fast_start<W: Write>(
         .enumerate()
         .filter(|(_, p)| p.media == MediaKind::Video)
         .unzip();
-    if raw_video.is_empty() {
+    if raw_video.is_empty() == content.video.is_some() {
         return Err(CoreError::Mux(
             "cannot mux MP4 with zero video packets".into(),
         ));
     }
 
-    let first_video_sample_is_keyframe = raw_video[0].is_keyframe;
+    let first_video_sample_is_keyframe = raw_video.first().is_some_and(|p| p.is_keyframe);
     let default_v_dur_ticks = if effective_video.fps_num > 0 {
         ((u64::from(VIDEO_TIMESCALE) * u64::from(effective_video.fps_den.max(1)))
             / u64::from(effective_video.fps_num))
@@ -353,9 +374,11 @@ fn mux_fast_start<W: Write>(
         });
     }
 
-    fill_av1_config(&mut effective_video, &raw_video[0].data);
+    if let Some(first) = raw_video.first() {
+        fill_av1_config(&mut effective_video, &first.data);
+    }
 
-    if video_samples.is_empty() {
+    if video_samples.is_empty() && content.video.is_some() {
         return Err(CoreError::Mux(
             "all video packets produced empty payloads after NAL normalization".into(),
         ));
@@ -419,8 +442,19 @@ fn mux_fast_start<W: Write>(
         });
     }
 
-    let movie_duration_ticks = video_total_ticks.max(1);
-    let ftyp = build_ftyp(effective_video.codec);
+    let movie_duration_ticks = if content.video.is_some() {
+        video_total_ticks
+    } else {
+        let to_movie = |t: &PreparedAudioTrack| {
+            t.total_ticks * u64::from(MOVIE_TIMESCALE) / u64::from(t.config.sample_rate.max(8_000))
+        };
+        prepared_audio.iter().map(to_movie).max().unwrap_or(0)
+    }
+    .max(1);
+    let ftyp = match content.video {
+        Some(video) => build_ftyp(video.codec),
+        None => wrap_box(b"ftyp", b"M4A \0\0\x02\0M4A isommp42"),
+    };
 
     // Pass 1: build moov with zero offsets to determine exact moov byte size.
     let placeholder_moov = build_moov(
@@ -429,6 +463,7 @@ fn mux_fast_start<W: Write>(
         video_total_ticks,
         &prepared_audio,
         movie_duration_ticks,
+        chapters,
     )?;
 
     let mdat_header_size: u64 = 16; // 64-bit extended size mdat box (`size=1`, `mdat`, `u64 largesize`)
@@ -455,6 +490,7 @@ fn mux_fast_start<W: Write>(
         video_total_ticks,
         &prepared_audio,
         movie_duration_ticks,
+        chapters,
     )?;
     if final_moov.len() != placeholder_moov.len() {
         return Err(CoreError::Mux(
@@ -547,24 +583,84 @@ fn build_moov(
     video_total_ticks: u64,
     audio_tracks: &[PreparedAudioTrack],
     movie_duration_ticks: u64,
+    chapters: &[Chapter],
 ) -> CoreResult<Vec<u8>> {
     let mut payload = Vec::new();
     let next_track_id = (2 + audio_tracks.len()) as u32;
     payload.extend_from_slice(&build_mvhd(movie_duration_ticks, next_track_id));
-    payload.extend_from_slice(&build_video_trak(
-        1,
-        video_cfg,
-        video_samples,
-        video_total_ticks,
-        movie_duration_ticks,
-    )?);
+    if !video_samples.is_empty() {
+        payload.extend_from_slice(&build_video_trak(
+            1,
+            video_cfg,
+            video_samples,
+            video_total_ticks,
+            movie_duration_ticks,
+        )?);
+    }
 
     for (idx, atrack) in audio_tracks.iter().enumerate() {
         let track_id = (2 + idx) as u32;
         payload.extend_from_slice(&build_audio_trak(track_id, atrack, movie_duration_ticks));
     }
 
+    if !chapters.is_empty() {
+        payload.extend_from_slice(&wrap_box(b"udta", &build_chpl(chapters)));
+    }
     Ok(wrap_box(b"moov", &payload))
+}
+
+/// The chapter list that players such as VLC and mpv show.
+fn build_chpl(chapters: &[Chapter]) -> Vec<u8> {
+    let chapters = &chapters[..chapters.len().min(255)];
+    let mut p = vec![0, 0, 0, 0, chapters.len() as u8];
+    for chapter in chapters {
+        let mut end = chapter.title.len().min(255);
+        while !chapter.title.is_char_boundary(end) {
+            end -= 1;
+        }
+        // In units of 100 ns.
+        p.extend_from_slice(&((chapter.t.max(0.0) * 1e7) as u64).to_be_bytes());
+        p.push(end as u8);
+        p.extend_from_slice(&chapter.title.as_bytes()[..end]);
+    }
+    wrap_full_box(b"chpl", 1, 0, &p)
+}
+
+/// Reads the `chpl` box of a `moov` payload.
+pub fn chapters_in_moov(moov: &[u8]) -> Vec<Chapter> {
+    let find = |boxes: &[u8], name: &[u8; 4]| -> Option<std::ops::Range<usize>> {
+        let mut at = 0;
+        while let Some(head) = boxes.get(at..at + 8) {
+            let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            if len < 8 || at + len > boxes.len() {
+                return None;
+            }
+            if &head[4..8] == name {
+                return Some(at + 8..at + len);
+            }
+            at += len;
+        }
+        None
+    };
+    let udta = find(moov, b"udta").map_or(&[][..], |range| &moov[range]);
+    let mut rest = find(udta, b"chpl").map_or(&[][..], |range| &udta[range]);
+    // Version 1 has four more bytes before the count.
+    rest = rest
+        .get(if rest.first() == Some(&1) { 9 } else { 5 }..)
+        .unwrap_or_default();
+    let mut chapters = Vec::new();
+    while let Some((head, tail)) = rest.split_first_chunk::<9>() {
+        let [time @ .., len] = *head;
+        let Some((title, tail)) = tail.split_at_checked(usize::from(len)) else {
+            break;
+        };
+        chapters.push(Chapter {
+            t: u64::from_be_bytes(time) as f64 / 1e7,
+            title: String::from_utf8_lossy(title).into_owned(),
+        });
+        rest = tail;
+    }
+    chapters
 }
 
 fn build_mvhd(duration_ticks: u64, next_track_id: u32) -> Vec<u8> {
@@ -1422,6 +1518,69 @@ mod tests {
         .into()
     }
 
+    fn copy(path: &Path, packets: &[EncodedPacket], source: &SourceFile) -> CoreResult<MuxReport> {
+        let (video, audio) = small_config();
+        save_mp4(
+            path,
+            &Mp4Content {
+                video: Some(&video),
+                audio: &audio,
+                packets,
+                source: Some(source),
+                chapters: &[],
+            },
+        )
+    }
+
+    #[test]
+    fn chapters_and_files_with_sound_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (video, audio) = small_config();
+        let packets = small_packets();
+        let chapter = |t, title: &str| Chapter {
+            t,
+            title: title.into(),
+        };
+        let chapters = [
+            chapter(0.0, "Start"),
+            chapter(12.5, "Kill: Zoë"),
+            chapter(20.0, &"ä".repeat(200)),
+        ];
+        let path = dir.path().join("clip.mp4");
+        let mut content = Mp4Content {
+            video: Some(&video),
+            audio: &audio,
+            packets: &packets,
+            source: None,
+            chapters: &chapters,
+        };
+        save_mp4(&path, &content).expect("saved");
+        let bytes = std::fs::read(&path).expect("read");
+        let at = bytes.windows(4).position(|w| w == b"moov").expect("moov");
+        let len = u32::from_be_bytes(bytes[at - 4..at].try_into().expect("4 bytes")) as usize;
+        let read = chapters_in_moov(&bytes[at + 4..at - 4 + len]);
+        assert_eq!(read[..2], chapters[..2]);
+        assert_eq!(read[2].title.chars().count(), 127, "cut between letters");
+        assert!(chapters_in_moov(&bytes[at + 4..at + 40]).is_empty());
+
+        let sound: Vec<_> = packets
+            .iter()
+            .filter(|p| p.media == MediaKind::Audio)
+            .cloned()
+            .collect();
+        content.video = None;
+        assert!(
+            save_mp4(&path, &content).is_err(),
+            "pictures without a format"
+        );
+        content.packets = &sound;
+        let report = save_mp4(&path, &content).expect("sound only");
+        assert_eq!((report.video_samples, report.audio_tracks), (0, 1));
+        let bytes = std::fs::read(&path).expect("read");
+        assert_eq!(&bytes[4..12], b"ftypM4A ");
+        assert_eq!(inspect_mp4(&bytes).expect("inspect").track_count, 1);
+    }
+
     fn small_config() -> (VideoTrackConfig, [AudioTrackConfig; 1]) {
         let mut video = VideoTrackConfig::new_h264(1920, 1080, 60, 1);
         video.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
@@ -1456,11 +1615,9 @@ mod tests {
             parts: &parts,
             cancelled,
         };
-        copy_to_fast_start_mp4(&from_file, &video, &audio, &packets, &source(&|| false))
-            .expect("file");
+        copy(&from_file, &packets, &source(&|| false)).expect("file");
         let stopped = dir.path().join("stopped.mp4");
-        copy_to_fast_start_mp4(&stopped, &video, &audio, &packets, &source(&|| true))
-            .expect_err("cancelled");
+        copy(&stopped, &packets, &source(&|| true)).expect_err("cancelled");
         assert!(!stopped.exists());
 
         let read = |path| std::fs::read(path).expect("read");
@@ -1470,7 +1627,6 @@ mod tests {
     #[test]
     fn a_failed_save_leaves_no_file_behind() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (video, audio) = small_config();
         let packets = small_packets();
         let source = SourceFile {
             file: &tempfile::tempfile().expect("empty source"),
@@ -1478,8 +1634,7 @@ mod tests {
             cancelled: &|| false,
         };
         let out = dir.path().join("clip.mp4");
-        copy_to_fast_start_mp4(&out, &video, &audio, &packets, &source)
-            .expect_err("the source is too short");
+        copy(&out, &packets, &source).expect_err("the source is too short");
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
     }
 

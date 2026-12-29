@@ -5,9 +5,9 @@ use std::path::Path;
 
 use bytes::Bytes;
 use zergvod_core::{
-    copy_to_fast_start_mp4, sidecar_path_for_clip, AudioCodec, AudioTrackConfig, BitstreamFormat,
-    CaptureModeKind, ClipSidecar, ColorSpace, EncodedPacket, FilePart, MediaKind, MuxReport,
-    SourceFile, VideoCodec, VideoTrackConfig,
+    chapters_in_moov, save_mp4, sidecar_path_for_clip, AudioCodec, AudioTrackConfig,
+    BitstreamFormat, CaptureModeKind, Chapter, ClipSidecar, ColorSpace, EncodedPacket, FilePart,
+    MediaKind, Mp4Content, MuxReport, SourceFile, VideoCodec, VideoTrackConfig,
 };
 
 use crate::{ExportError, ExportJob, ExportResult};
@@ -29,24 +29,12 @@ pub struct ClipInfo {
 
 /// Reads duration, size, frame rate, HDR flag and track names from an MP4 or fMP4.
 pub fn probe_mp4(path: &Path) -> ExportResult<ClipInfo> {
-    let (_, _, parsed) = open_and_parse(path)?;
-    let video = parsed
-        .video
-        .ok_or_else(|| ExportError::Failed("no supported video track".into()))?;
-    let ends = video.samples.iter();
-    let end_us = ends
-        .map(|s| s.pts_us + i64::from(s.duration_us))
-        .max()
-        .unwrap_or(0);
-    Ok(ClipInfo {
-        duration_ms: (end_us / 1_000).max(0) as u64,
-        width: video.config.width,
-        height: video.config.height,
-        fps: video.config.fps_num,
-        codec: video.config.codec,
-        is_hdr: video.config.color_space.is_hdr(),
-        audio_track_names: parsed.audio.into_iter().map(|a| a.config.name).collect(),
-    })
+    Ok(SourceClip::open(path)?.info())
+}
+
+/// Chapters stored in the file itself, as v4 wrote them.
+pub fn read_chapters(path: &Path) -> ExportResult<Vec<Chapter>> {
+    Ok(SourceClip::open(path)?.chapters)
 }
 
 /// Loads the clip's sidecar, or builds one from the file itself when the sidecar is missing.
@@ -78,50 +66,398 @@ pub fn load_or_probe_sidecar(clip: &Path) -> ExportResult<ClipSidecar> {
     Ok(sc)
 }
 
-/// Lossless trim that also writes the new clip's sidecar with its markers moved to match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimmedClip {
+    /// Where the copy begins in the source: a keyframe at or before the wanted start.
+    pub start_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Copies a part without loss, together with everything its sidecar says about it. `start` and
+/// `end` are in seconds.
 pub fn trim_clip(
     input: &Path,
     output: &Path,
-    start_ms: u64,
-    end_ms: u64,
+    start: f64,
+    end: f64,
     job: &ExportJob,
-) -> ExportResult<(MuxReport, ClipSidecar)> {
-    let (report, actual_start_ms, kept) = lossless_trim_mp4(input, output, start_ms, end_ms, job)?;
-    let mut sc = load_or_probe_sidecar(input)?;
-    sc.clip_file = output
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("clip.mp4")
-        .to_string();
-    sc.duration_ms = report.duration_ms;
+) -> ExportResult<TrimmedClip> {
+    let source = SourceClip::open(input)?;
+    let sidecar = load_or_probe_sidecar(input)?;
+    let from_us = source.keyframe_before(secs_to_us(start));
+    let start_ms = (from_us / 1_000).max(0) as u64;
+    let end_us = secs_to_us(end);
+    let name = file_name(output);
+    let mut part = sidecar.part(name.as_str(), start_ms, (end_us / 1_000).max(0) as u64);
+    let plan = CopyPlan {
+        parts: &[(from_us, end_us)],
+        chapters: &part.chapters(),
+        ..CopyPlan::default()
+    };
+    let (report, tracks) = source.copy(output, plan, job)?;
+    part.duration_ms = report.duration_ms;
     // A track without sound in this part, such as a microphone that was off, is not in the copy.
-    if kept.len() != usize::from(sc.audio_tracks) {
-        sc.audio_tracks = kept.len().min(255) as u8;
-        sc.audio_track_names = kept;
-    }
-    // The cut lands on a keyframe at or before the requested start, so markers follow that point.
-    sc.markers
-        .retain(|m| m.t_ms >= actual_start_ms && m.t_ms <= end_ms);
-    for m in &mut sc.markers {
-        m.t_ms -= actual_start_ms;
-    }
-    sc.save_atomic(&sidecar_path_for_clip(output))
+    part.audio_tracks = tracks.len().min(255) as u8;
+    part.audio_track_names = tracks;
+    part.save_atomic(&sidecar_path_for_clip(output))
         .map_err(|e| ExportError::Failed(format!("write trim sidecar: {e}")))?;
-    Ok((report, sc))
+    Ok(TrimmedClip {
+        start_ms,
+        duration_ms: report.duration_ms,
+    })
 }
 
-fn open_and_parse(path: &Path) -> ExportResult<(File, u64, ParsedMp4)> {
-    let mut file = File::open(path)
-        .map_err(|e| ExportError::Failed(format!("failed to open {}: {e}", path.display())))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| ExportError::Failed(format!("metadata failed: {e}")))?
-        .len();
-    let mut parsed = parse_mp4_tracks_streaming(&mut file, file_len)?;
-    if let Some(v) = parsed.video.as_mut() {
-        v.config.fps_num = median_fps(&v.samples);
+/// Copies several parts, given in seconds, one after the other into one file.
+pub fn cut_parts(
+    input: &Path,
+    output: &Path,
+    parts: &[(f64, f64)],
+    job: &ExportJob,
+) -> ExportResult<()> {
+    let source = SourceClip::open(input)?;
+    let parts: Vec<(i64, i64)> = parts
+        .iter()
+        .map(|&(start, end)| (source.keyframe_before(secs_to_us(start)), secs_to_us(end)))
+        .collect();
+    let plan = CopyPlan {
+        parts: &parts,
+        ..CopyPlan::default()
+    };
+    source.copy(output, plan, job).map(|_| ())
+}
+
+/// Copies one audio track into an `.m4a` that a browser can play.
+pub fn extract_audio_track(
+    input: &Path,
+    index: usize,
+    output: &Path,
+    job: &ExportJob,
+) -> ExportResult<()> {
+    let plan = CopyPlan {
+        without_video: true,
+        sound: Sound::Tracks(&[index]),
+        ..CopyPlan::default()
+    };
+    SourceClip::open(input)?.copy(output, plan, job).map(|_| ())
+}
+
+/// The first audio track of a small file, in memory.
+pub(crate) fn read_sound(path: &Path) -> ExportResult<(AudioTrackConfig, Vec<EncodedPacket>)> {
+    let failed = |e: std::io::Error| ExportError::Failed(format!("Cannot read the sound: {e}"));
+    let mut file = File::open(path).map_err(failed)?;
+    let len = file.metadata().map_err(failed)?.len();
+    let track = parse_mp4_tracks_streaming(&mut file, len)?
+        .audio
+        .into_iter()
+        .next()
+        .ok_or_else(|| ExportError::Failed("The mixed sound is empty".into()))?;
+    let mut packets = Vec::with_capacity(track.samples.len());
+    for s in &track.samples {
+        let mut data = vec![0; s.size as usize];
+        file.seek(SeekFrom::Start(s.offset)).map_err(failed)?;
+        file.read_exact(&mut data).map_err(failed)?;
+        packets.push(EncodedPacket {
+            track_id: 1,
+            media: MediaKind::Audio,
+            pts_us: s.pts_us,
+            dts_us: s.pts_us,
+            duration_us: s.duration_us,
+            is_keyframe: true,
+            format: BitstreamFormat::Raw,
+            data: data.into(),
+        });
     }
-    Ok((file, file_len, parsed))
+    let config = AudioTrackConfig {
+        track_id: 1,
+        name: "Mix".into(),
+        ..track.config
+    };
+    Ok((config, packets))
+}
+
+pub(crate) fn secs_to_us(secs: f64) -> i64 {
+    (secs * 1e6).round() as i64
+}
+
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+pub(crate) enum Sound<'a> {
+    #[default]
+    AllTracks,
+    /// By position in the file.
+    Tracks(&'a [usize]),
+    /// One new track in place of the ones in the file. Its time 0 is the start of the copy.
+    New(AudioTrackConfig, Vec<EncodedPacket>),
+}
+
+pub(crate) struct CopyPlan<'a> {
+    /// Start and end in microseconds. Parts with video have to start on a keyframe.
+    pub parts: &'a [(i64, i64)],
+    pub without_video: bool,
+    pub sound: Sound<'a>,
+    pub chapters: &'a [Chapter],
+}
+
+impl Default for CopyPlan<'_> {
+    fn default() -> Self {
+        Self {
+            parts: &[(0, i64::MAX)],
+            without_video: false,
+            sound: Sound::AllTracks,
+            chapters: &[],
+        }
+    }
+}
+
+/// An MP4 or fMP4 whose samples are known. Copies go from file to file, because a recording can be
+/// larger than the memory.
+pub(crate) struct SourceClip {
+    file: File,
+    len: u64,
+    video: ParsedVideoTrack,
+    audio: Vec<ParsedAudioTrack>,
+    chapters: Vec<Chapter>,
+}
+
+impl SourceClip {
+    pub(crate) fn open(path: &Path) -> ExportResult<Self> {
+        let mut file = File::open(path)
+            .map_err(|e| ExportError::Failed(format!("Cannot open {}: {e}", path.display())))?;
+        let len = file
+            .metadata()
+            .map_err(|e| ExportError::Failed(format!("metadata failed: {e}")))?
+            .len();
+        let parsed = parse_mp4_tracks_streaming(&mut file, len)?;
+        let mut video = parsed
+            .video
+            .filter(|v| !v.samples.is_empty())
+            .ok_or_else(|| ExportError::Failed("This file has no video ZergVOD can read".into()))?;
+        video.config.fps_num = median_fps(&video.samples);
+        Ok(Self {
+            file,
+            len,
+            video,
+            audio: parsed.audio,
+            chapters: parsed.chapters,
+        })
+    }
+
+    pub(crate) fn info(&self) -> ClipInfo {
+        let config = &self.video.config;
+        let ends = self.video.samples.iter();
+        let end_us = ends
+            .map(|s| s.pts_us + i64::from(s.duration_us))
+            .max()
+            .unwrap_or(0);
+        ClipInfo {
+            duration_ms: (end_us / 1_000).max(0) as u64,
+            width: config.width,
+            height: config.height,
+            fps: config.fps_num,
+            codec: config.codec,
+            is_hdr: config.color_space.is_hdr(),
+            audio_track_names: self.audio.iter().map(|a| a.config.name.clone()).collect(),
+        }
+    }
+
+    /// Where a copy that should begin at `us` has to begin.
+    pub(crate) fn keyframe_before(&self, us: i64) -> i64 {
+        let keyframes = self.video.samples.iter().filter(|s| s.is_keyframe);
+        let first = self.video.samples.first();
+        keyframes
+            .take_while(|s| s.pts_us <= us)
+            .last()
+            .or(first)
+            .map_or(0, |s| s.pts_us)
+    }
+
+    /// About how large a copy of a part gets.
+    pub(crate) fn bytes_in(&self, (from_us, to_us): (i64, i64), tracks: &[usize]) -> u64 {
+        // Every sample has an entry in the tables of the file.
+        let sum = |samples: &[ParsedSample]| -> u64 {
+            let inside = samples
+                .iter()
+                .filter(|s| s.pts_us >= from_us && s.pts_us < to_us);
+            inside.map(|s| u64::from(s.size) + 20).sum()
+        };
+        let sound = tracks.iter().filter_map(|&t| self.audio.get(t));
+        sum(&self.video.samples) + sound.map(|t| sum(&t.samples)).sum::<u64>()
+    }
+
+    /// Leaves out the end of a file that was cut off while it was written.
+    pub(crate) fn drop_unfinished(&mut self) {
+        let len = self.len;
+        let whole = |s: &ParsedSample| s.offset.saturating_add(u64::from(s.size)) <= len;
+        let samples = &mut self.video.samples;
+        let count = samples
+            .iter()
+            .position(|s| !whole(s))
+            .unwrap_or(samples.len());
+        samples.truncate(count);
+    }
+
+    /// Returns the names of the audio tracks in the copy too.
+    pub(crate) fn copy(
+        &self,
+        output: &Path,
+        plan: CopyPlan,
+        job: &ExportJob,
+    ) -> ExportResult<(MuxReport, Vec<String>)> {
+        let mut out = Copied::default();
+        let mut part_starts = Vec::new();
+        for &(from_us, to_us) in plan.parts {
+            if to_us <= from_us {
+                return Err(ExportError::Failed(
+                    "The end has to be after the start".into(),
+                ));
+            }
+            part_starts.push(out.video_end_us);
+            if !plan.without_video {
+                self.add_pictures(&mut out, from_us, to_us)?;
+            }
+        }
+        let tracks: Vec<usize> = match plan.sound {
+            Sound::AllTracks => (0..self.audio.len()).collect(),
+            Sound::Tracks(tracks) => tracks.to_vec(),
+            Sound::New(..) => Vec::new(),
+        };
+        let mut configs = Vec::new();
+        for (position, index) in tracks.into_iter().enumerate() {
+            let track = self
+                .audio
+                .get(index)
+                .ok_or_else(|| ExportError::Failed("This audio track is not in the file".into()))?;
+            let track_id = 1 + position as u8;
+            let mut written_us = 0;
+            let count = out.packets.len();
+            for (&(from_us, to_us), &start_us) in plan.parts.iter().zip(&part_starts) {
+                // Sound comes in packets of 21 ms. What is over or missing after one part is made up
+                // for in the next, so it never drifts away from the picture.
+                let from_us = from_us + (written_us - start_us).max(-21_333);
+                written_us += self.add_sound(&mut out, track, track_id, from_us, to_us);
+            }
+            if out.packets.len() > count {
+                configs.push(AudioTrackConfig {
+                    track_id,
+                    ..track.config.clone()
+                });
+            }
+        }
+        if let Sound::New(config, packets) = plan.sound {
+            let empty = FilePart { offset: 0, len: 0 };
+            out.places.extend(packets.iter().map(|_| empty));
+            out.packets.extend(packets);
+            configs.push(config);
+        }
+
+        let source = SourceFile {
+            file: &self.file,
+            parts: &out.places,
+            cancelled: &|| job.check_cancelled().is_err(),
+        };
+        let content = Mp4Content {
+            video: (!plan.without_video).then_some(&self.video.config),
+            audio: &configs,
+            packets: &out.packets,
+            source: Some(&source),
+            chapters: plan.chapters,
+        };
+        let report = save_mp4(output, &content).map_err(|e| match job.check_cancelled() {
+            Err(cancelled) => cancelled,
+            Ok(()) => ExportError::Failed(format!("Cannot write the copy: {e}")),
+        })?;
+        Ok((report, configs.into_iter().map(|a| a.name).collect()))
+    }
+
+    fn add_pictures(&self, out: &mut Copied, from_us: i64, to_us: i64) -> ExportResult<()> {
+        let samples = &self.video.samples;
+        let first = samples
+            .iter()
+            .rposition(|s| s.is_keyframe && s.pts_us <= from_us)
+            .unwrap_or(0);
+        let (origin_pts, origin_dts) = (samples[first].pts_us, samples[first].dts_us);
+        let base_us = out.video_end_us;
+        // Pictures are stored in decode order, which is not the order they are shown in.
+        for s in &samples[first..] {
+            let dts_us = s.dts_us - origin_dts;
+            if dts_us >= to_us.saturating_sub(origin_pts) && out.video_end_us > base_us {
+                break;
+            }
+            // Shown before the keyframe, so it needs pictures that are cut off.
+            if s.pts_us < origin_pts {
+                continue;
+            }
+            if s.offset.saturating_add(u64::from(s.size)) > self.len {
+                return Err(ExportError::Failed(
+                    "The file is damaged: it ends before its last picture".into(),
+                ));
+            }
+            out.places.push(s.part());
+            out.packets.push(EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: base_us + s.pts_us - origin_pts,
+                dts_us: base_us + dts_us,
+                duration_us: s.duration_us,
+                is_keyframe: s.is_keyframe,
+                format: match self.video.config.codec {
+                    VideoCodec::Av1 => BitstreamFormat::Raw,
+                    VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::LengthPrefixed4,
+                },
+                data: Bytes::new(),
+            });
+            out.video_end_us = base_us + dts_us + i64::from(s.duration_us);
+        }
+        Ok(())
+    }
+
+    /// Returns how much sound was added, in microseconds.
+    fn add_sound(
+        &self,
+        out: &mut Copied,
+        track: &ParsedAudioTrack,
+        track_id: u8,
+        from_us: i64,
+        to_us: i64,
+    ) -> i64 {
+        // A packet belongs to the side that has most of it.
+        let samples = track
+            .samples
+            .iter()
+            .skip_while(|s| s.pts_us + i64::from(s.duration_us / 2) < from_us)
+            .take_while(|s| s.pts_us < to_us)
+            .filter(|s| s.offset.saturating_add(u64::from(s.size)) <= self.len);
+        let mut added_us = 0;
+        for s in samples {
+            let pts_us = s.pts_us.saturating_sub(from_us).max(0);
+            out.places.push(s.part());
+            out.packets.push(EncodedPacket {
+                track_id,
+                media: MediaKind::Audio,
+                pts_us,
+                dts_us: pts_us,
+                duration_us: s.duration_us,
+                is_keyframe: true,
+                format: BitstreamFormat::Raw,
+                data: Bytes::new(),
+            });
+            added_us += i64::from(s.duration_us);
+        }
+        added_us
+    }
+}
+
+/// Packets of a copy and where their bytes are.
+#[derive(Default)]
+struct Copied {
+    packets: Vec<EncodedPacket>,
+    places: Vec<FilePart>,
+    video_end_us: i64,
 }
 
 /// Frame rate from the median sample duration.
@@ -133,143 +469,6 @@ fn median_fps(samples: &[ParsedSample]) -> u32 {
     let mid = d.len() / 2;
     let median = *d.select_nth_unstable(mid).1;
     ((1_000_000 + median / 2) / median.max(1)).clamp(1, 240)
-}
-
-/// Pure-Rust, zero-dependency, streaming keyframe-accurate lossless MP4 & fMP4 trimmer.
-///
-/// Copies from file to file (a recording can be larger than the memory) and supports BOTH standard Fast-Start MP4s (`stsz`/`stco`/`co64`) and fragmented fMP4s (`moof`/`traf`/`trun`),
-/// anchoring the cut cleanly on the nearest video IDR keyframe at or before `start_ms`.
-/// Returns the mux report, the source time, in ms, where the new clip really starts, and the names
-/// of the audio tracks it has.
-pub fn lossless_trim_mp4(
-    input_path: &Path,
-    output_path: &Path,
-    start_ms: u64,
-    end_ms: u64,
-    job: &ExportJob,
-) -> ExportResult<(MuxReport, u64, Vec<String>)> {
-    if end_ms <= start_ms {
-        return Err(ExportError::Failed(
-            "trim end_ms must be greater than start_ms".into(),
-        ));
-    }
-
-    let (file, file_len, parsed) = open_and_parse(input_path)?;
-
-    let video = parsed
-        .video
-        .ok_or_else(|| ExportError::Failed("input MP4 contains no supported video track".into()))?;
-    if video.samples.is_empty() {
-        return Err(ExportError::Failed("video track has zero samples".into()));
-    }
-
-    let start_us = (start_ms as i64) * 1_000;
-    let end_us = (end_ms as i64) * 1_000;
-
-    // Anchor on the latest IDR keyframe at or before start_us (fallback: sample 0).
-    let mut start_sample_idx = 0usize;
-    for (idx, s) in video.samples.iter().enumerate() {
-        if s.is_keyframe && s.pts_us <= start_us {
-            start_sample_idx = idx;
-        }
-    }
-
-    let origin_pts_us = video.samples[start_sample_idx].pts_us;
-    let origin_dts_us = video.samples[start_sample_idx].dts_us;
-    let most = video.samples.len() - start_sample_idx
-        + parsed.audio.iter().map(|a| a.samples.len()).sum::<usize>();
-    let mut packets: Vec<EncodedPacket> = Vec::with_capacity(most);
-    let mut parts: Vec<FilePart> = Vec::with_capacity(most);
-
-    // Pictures are stored in decode order, which is not the order they are shown in.
-    for s in video.samples.iter().skip(start_sample_idx) {
-        let rebased_dts = s.dts_us.saturating_sub(origin_dts_us);
-        if rebased_dts > end_us.saturating_sub(origin_pts_us) && !packets.is_empty() {
-            break;
-        }
-        // Shown before the keyframe, so it needs pictures that are cut off.
-        if s.pts_us < origin_pts_us {
-            continue;
-        }
-        let end = s.offset.saturating_add(u64::from(s.size));
-        if end > file_len {
-            return Err(ExportError::Failed(
-                "MP4 sample offset out of bounds".into(),
-            ));
-        }
-        parts.push(s.part());
-        packets.push(EncodedPacket {
-            track_id: 0,
-            media: MediaKind::Video,
-            pts_us: s.pts_us.saturating_sub(origin_pts_us),
-            dts_us: rebased_dts,
-            duration_us: s.duration_us,
-            is_keyframe: s.is_keyframe,
-            format: match video.config.codec {
-                VideoCodec::Av1 => BitstreamFormat::Raw,
-                VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::LengthPrefixed4,
-            },
-            data: Bytes::new(),
-        });
-    }
-
-    if packets.is_empty() {
-        return Err(ExportError::Failed(
-            "selected trim range contains zero video samples".into(),
-        ));
-    }
-
-    let mut audio_cfgs = Vec::new();
-    for (a_idx, atrack) in parsed.audio.into_iter().enumerate() {
-        let track_id = (1 + a_idx) as u8;
-        let mut cfg = atrack.config;
-        cfg.track_id = track_id;
-        let mut added = false;
-
-        for s in &atrack.samples {
-            // A packet belongs to the side that has most of it.
-            if s.pts_us + i64::from(s.duration_us / 2) < origin_pts_us {
-                continue;
-            }
-            if s.pts_us > end_us {
-                break;
-            }
-            let end = s.offset.saturating_add(u64::from(s.size));
-            if end > file_len {
-                continue;
-            }
-            parts.push(s.part());
-            let rebased_pts = s.pts_us.saturating_sub(origin_pts_us).max(0);
-            packets.push(EncodedPacket {
-                track_id,
-                media: MediaKind::Audio,
-                pts_us: rebased_pts,
-                dts_us: rebased_pts,
-                duration_us: s.duration_us,
-                is_keyframe: true,
-                format: BitstreamFormat::Raw,
-                data: Bytes::new(),
-            });
-            added = true;
-        }
-        if added {
-            audio_cfgs.push(cfg);
-        }
-    }
-
-    drop(video.samples);
-    let source = SourceFile {
-        file: &file,
-        parts: &parts,
-        cancelled: &|| job.check_cancelled().is_err(),
-    };
-    let report = copy_to_fast_start_mp4(output_path, &video.config, &audio_cfgs, &packets, &source)
-        .map_err(|e| match job.check_cancelled() {
-            Err(cancelled) => cancelled,
-            Ok(()) => ExportError::Failed(format!("lossless trim mux failed: {e}")),
-        })?;
-    let names = audio_cfgs.into_iter().map(|a| a.name).collect();
-    Ok((report, (origin_pts_us / 1_000).max(0) as u64, names))
 }
 
 struct ParsedSample {
@@ -318,6 +517,7 @@ fn ticks_to_us(ticks: i64, timescale: u32) -> i64 {
 }
 
 struct ParsedMp4 {
+    chapters: Vec<Chapter>,
     video: Option<ParsedVideoTrack>,
     audio: Vec<ParsedAudioTrack>,
 }
@@ -424,7 +624,11 @@ fn parse_mp4_tracks_streaming(file: &mut File, file_len: u64) -> ExportResult<Pa
         }
     }
 
-    Ok(ParsedMp4 { video, audio })
+    Ok(ParsedMp4 {
+        video,
+        audio,
+        chapters: chapters_in_moov(&moov),
+    })
 }
 
 fn parse_mvex_defaults(mvex: &[u8], out: &mut HashMap<u32, (u32, u32, u32)>) {
@@ -1203,8 +1407,10 @@ mod tests {
     use tempfile::tempdir;
     use zergvod_core::{inspect_mp4, write_fast_start_mp4_to_path};
 
-    fn job() -> ExportJob {
-        ExportJob::default()
+    fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> (TrimmedClip, ClipSidecar) {
+        let trimmed = trim_clip(src, dst, start, end, &ExportJob::default()).expect("trim");
+        let sidecar = ClipSidecar::load(&sidecar_path_for_clip(dst)).expect("sidecar");
+        (trimmed, sidecar)
     }
 
     #[test]
@@ -1264,10 +1470,8 @@ mod tests {
         write_fast_start_mp4_to_path(&src, &vcfg, &acfg, &pkts).expect("write src");
 
         // Trim [1500 ms, 4000 ms] -> anchors cleanly on 1000 ms IDR keyframe!
-        let (rep, start_ms, _) = lossless_trim_mp4(&src, &dst, 1_500, 4_000, &job()).expect("trim");
-        assert_eq!(start_ms, 1_000);
-        assert!(rep.first_video_sample_is_keyframe);
-        assert_eq!(rep.audio_tracks, 1);
+        let (rep, _) = trim(&src, &dst, 1.5, 4.0);
+        assert_eq!(rep.start_ms, 1_000);
         assert!((2900..=3200).contains(&rep.duration_ms));
 
         let trimmed_bytes = std::fs::read(&dst).expect("read trimmed");
@@ -1320,12 +1524,11 @@ mod tests {
         }
         fw.finalize().expect("finalize fmp4");
 
-        let (rep, ..) = lossless_trim_mp4(&src, &dst, 1_100, 2_900, &job()).expect("trim fmp4");
-        assert!(rep.first_video_sample_is_keyframe);
-        assert_eq!(rep.audio_tracks, 1);
+        trim(&src, &dst, 1.1, 2.9);
         let info = inspect_mp4(&std::fs::read(&dst).expect("read dst")).expect("inspect dst");
         assert!(info.fast_start);
         assert_eq!(info.track_count, 2);
+        assert_eq!(info.first_video_sync_sample, Some(1));
     }
 
     #[test]
@@ -1360,8 +1563,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
         write_silent_clip(&src, 30, 120, ColorSpace::SdrRec709);
-        let (_, _, parsed) = open_and_parse(&src).expect("parse");
-        let video = parsed.video.expect("video").config;
+        let video = SourceClip::open(&src).expect("parse").video.config;
         // Many programs write 2 channels in the old field, whatever the track holds.
         let mut game = AudioTrackConfig::new_aac(1, "Game", 48_000, 2);
         game.audio_specific_config = vec![0x11, 0xB0];
@@ -1389,12 +1591,12 @@ mod tests {
         packets.extend((0..40).map(|i| packet(2, i * 21_333)));
         write_fast_start_mp4_to_path(&src, &video, &[game, mic], &packets).expect("clip");
 
-        let (_, sc) = trim_clip(&src, &dst, 2_000, 3_000, &job()).expect("trim");
+        let (_, sc) = trim(&src, &dst, 2.0, 3.0);
         assert_eq!(
             (sc.audio_tracks, sc.audio_track_names),
             (1, vec!["Game".into()])
         );
-        let (_, _, parsed) = open_and_parse(&dst).expect("parse");
+        let parsed = SourceClip::open(&dst).expect("parse");
         assert_eq!(parsed.audio[0].config.audio_specific_config, [0x11, 0xB0]);
     }
 
@@ -1430,7 +1632,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
         write_silent_clip(&src, 120, 480, ColorSpace::Hdr10PqRec2020);
-        lossless_trim_mp4(&src, &dst, 1_000, 3_000, &job()).expect("trim");
+        trim(&src, &dst, 1.0, 3.0);
         let info = probe_mp4(&dst).expect("probe");
         assert_eq!(info.fps, 120);
         assert!((1_950..=2_050).contains(&info.duration_ms), "{info:?}");
@@ -1471,11 +1673,10 @@ mod tests {
         let cfg = VideoTrackConfig::new_h264(1280, 720, 30, 1);
         write_fast_start_mp4_to_path(&src, &cfg, &[], &pkts).expect("clip");
 
-        lossless_trim_mp4(&src, &dst, 1_100, 3_000, &job()).expect("trim");
-        let (_, _, parsed) = open_and_parse(&dst).expect("parse");
-        let shown: Vec<i64> = parsed
+        trim(&src, &dst, 1.1, 3.0);
+        let shown: Vec<i64> = SourceClip::open(&dst)
+            .expect("parse")
             .video
-            .expect("video")
             .samples
             .iter()
             .map(|s| (s.pts_us * 30 + 500_000) / 1_000_000)
@@ -1496,7 +1697,68 @@ mod tests {
         sc.add_marker(2_500, zergvod_core::MarkerKind::Bookmark, None);
         sc.save_atomic(&sidecar_path_for_clip(&src)).expect("save");
         // Asked for 1.9 s, the cut lands on the keyframe at 1.0 s.
-        let (_, out) = trim_clip(&src, &dst, 1_900, 4_000, &job()).expect("trim");
+        let (_, out) = trim(&src, &dst, 1.9, 4.0);
         assert_eq!(out.markers[0].t_ms, 1_500);
+        // The file says it too, for other players.
+        let chapters = read_chapters(&dst).expect("chapters");
+        assert_eq!((chapters[0].t, chapters[1].t), (0.0, 1.5));
+    }
+
+    #[test]
+    fn several_parts_and_single_tracks_keep_picture_and_sound_together() {
+        let dir = tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
+        write_silent_clip(&src, 60, 60 * 60, ColorSpace::SdrRec709);
+        let source = SourceClip::open(&src).expect("source");
+        let sound = |track_id, count: i64| {
+            (0..count).map(move |i| EncodedPacket {
+                track_id,
+                media: MediaKind::Audio,
+                pts_us: i * 64_000 / 3,
+                dts_us: i * 64_000 / 3,
+                duration_us: 21_333,
+                is_keyframe: true,
+                format: BitstreamFormat::Raw,
+                data: vec![track_id; 8].into(),
+            })
+        };
+        let mixed: Vec<_> = sound(1, 2_812).chain(sound(2, 2_812)).collect();
+        // Puts the sound in with the first copy, then cuts that one.
+        let config = |id, name: &str| AudioTrackConfig::new_aac(id, name, 48_000, 2);
+        let pictures: Vec<_> = (0..3_600i64)
+            .map(|i| EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: i * 1_000_000 / 60,
+                dts_us: i * 1_000_000 / 60,
+                duration_us: 16_666,
+                is_keyframe: i % 60 == 0,
+                format: BitstreamFormat::LengthPrefixed4,
+                data: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+            })
+            .chain(mixed)
+            .collect();
+        let tracks = [config(1, "Full Mix"), config(2, "Discord")];
+        write_fast_start_mp4_to_path(&src, &source.video.config, &tracks, &pictures).expect("src");
+
+        let job = ExportJob::default();
+        let starts = (0..20).map(|i| f64::from(i) * 2.5);
+        let parts: Vec<_> = starts.map(|start| (start, start + 1.7)).collect();
+        cut_parts(&src, &dst, &parts, &job).expect("highlights");
+        let cut = SourceClip::open(&dst).expect("parse");
+        let video_ms = cut.info().duration_ms as i64;
+        assert!((38_500..=39_500).contains(&video_ms), "{video_ms}");
+        for track in &cut.audio {
+            let last = track.samples.last().expect("sound");
+            let end_ms = (last.pts_us + i64::from(last.duration_us)) / 1_000;
+            assert!((end_ms - video_ms).abs() < 40, "{end_ms} and {video_ms}");
+        }
+
+        let m4a = dir.path().join("discord.m4a");
+        extract_audio_track(&src, 1, &m4a, &job).expect("track");
+        let bytes = std::fs::read(&m4a).expect("read");
+        assert_eq!(inspect_mp4(&bytes).expect("inspect").track_count, 1);
+        assert!(bytes.ends_with(&[2; 8]));
+        assert!(extract_audio_track(&src, 2, &m4a, &job).is_err());
     }
 }

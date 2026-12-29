@@ -1,989 +1,628 @@
+//! Clips to send: cut without loss when that fits, otherwise encoded to the size asked for.
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use zergvod_core::{sidecar_path_for_clip, ClipSidecar};
+use zergvod_core::{Peaks, VideoCodec};
 
-use crate::trim::{load_or_probe_sidecar, probe_mp4, trim_clip};
-use crate::{plan_export, ExportError, ExportJob, ExportPlan, ExportPreset, ExportResult};
+#[cfg(not(target_os = "windows"))]
+use crate::ffmpeg as encoder;
+use crate::trim::{secs_to_us, ClipInfo, CopyPlan, Sound, SourceClip};
+#[cfg(target_os = "windows")]
+use crate::win_transcode as encoder;
+use crate::{ExportError, ExportJob, ExportResult};
 
-/// Name of the first audio track when ZergVOD records a mix of all sources into it.
-pub const FULL_MIX_TRACK_NAME: &str = "Full Mix";
+/// How long the picture stops for a drawing.
+pub const FREEZE_SECS: f64 = 3.0;
 
-/// How long a GIF export may run. GIF files get very large after that.
-pub(crate) const GIF_MAX_SECS: u64 = 15;
+/// GIF files get very large after that.
+pub const GIF_MAX_SECS: f64 = 15.0;
 
-/// Extended 10-second Share targets matching DESIGN.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The part of the size limit that a file may use.
+const FULL: f64 = 0.98;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ShareTarget {
-    Discord10Mb,
-    Discord50Mb,
-    Original,
-    YouTube,
-    Vertical916,
-    GifLoop,
+pub enum ShareFormat {
+    #[default]
+    Video,
+    /// The middle of the picture as 9:16.
+    Vertical,
+    Gif,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The picture stops here with a drawing on it.
+#[derive(Debug, Clone)]
+pub struct Freeze {
+    /// Seconds in the recording.
+    pub t: f64,
+    /// As large as the picture, and transparent where nothing is drawn.
+    pub png: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ShareRequest {
-    pub input_path: PathBuf,
-    pub target: ShareTarget,
-    pub trim_start_ms: Option<u64>,
-    pub trim_end_ms: Option<u64>,
-    pub sdr_tonemap_for_web: bool,
-    pub copy_to_clipboard: bool,
+    pub input: PathBuf,
+    pub out_dir: PathBuf,
+    /// In seconds.
+    pub start: f64,
+    pub end: f64,
+    /// 0 for no limit.
+    pub limit_mb: f64,
+    /// Audio tracks to mix, by position. Empty for the first one.
+    pub tracks: Vec<usize>,
+    /// Becomes the name of the file. Empty for the name of the recording.
+    pub label: String,
+    pub format: ShareFormat,
+    /// Shown on the whole clip. As large as the picture, and transparent where nothing is.
+    pub stamp_png: Option<Vec<u8>>,
+    pub freezes: Vec<Freeze>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareOutcome {
-    pub output_path: PathBuf,
-    pub copied_to_clipboard: bool,
-    pub chapters_copied: Option<String>,
-    pub summary: String,
-    pub output_bytes: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
 }
 
-fn configure_silent_command(cmd: &mut Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = cmd;
-    }
-}
-
-/// First free `<stem><suffix>.<ext>` path in `parent`, numbered when the name is taken.
-pub fn unique_sibling_path(parent: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
-    let first = parent.join(format!("{stem}{suffix}.{ext}"));
-    if !first.exists() {
-        return first;
-    }
-    for n in 2..1000u32 {
-        let cand = parent.join(format!("{stem}{suffix}_{n}.{ext}"));
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    parent.join(format!("{stem}{suffix}_{}.{ext}", std::process::id()))
-}
-
-fn paste_shortcut() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Cmd+V"
-    } else {
-        "Ctrl+V"
-    }
-}
-
-/// Writes the sidecar of a re-encoded copy: same markers, new name, size and single audio track.
-fn write_export_sidecar(out_path: &Path, base: &ClipSidecar) {
-    let mut sc = base.clone();
-    sc.clip_file = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("clip.mp4")
-        .to_string();
-    if let Ok(info) = probe_mp4(out_path) {
-        sc.duration_ms = info.duration_ms;
-        sc.width = info.width;
-        sc.height = info.height;
-        sc.fps_num = info.fps;
-        sc.fps_den = 1;
-        sc.codec = info.codec;
-        sc.audio_tracks = info.audio_track_names.len().min(255) as u8;
-        sc.audio_track_names = Vec::new();
-    }
-    let _ = sc.save_atomic(&sidecar_path_for_clip(out_path));
-}
-
-/// Deletes the intermediate trimmed clip once the re-encoded copy exists or the export failed.
-struct TempTrim(Option<PathBuf>);
-
-impl Drop for TempTrim {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(sidecar_path_for_clip(&p));
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-/// Executes a 1-click Share workflow (lossless-first, clipboard copy with valid Win32 owner HWND
-/// & retry loop, YouTube upload launch + rebased `0:00` chapters from `<clip>.zergvod.json` markers).
-pub fn execute_share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareOutcome> {
-    if !req.input_path.exists() {
-        return Err(ExportError::Failed(format!(
-            "clip not found: {}",
-            req.input_path.display()
-        )));
-    }
-
-    let parent = req.input_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = req
-        .input_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-
-    // Step 1: If user trimmed, produce an instant lossless stream-copy trim first (0 quality loss).
-    let mut temp_trim = TempTrim(None);
-    let (working_path, sidecar) = match (req.trim_start_ms, req.trim_end_ms) {
-        (Some(s), Some(e)) if e > s => {
-            let trimmed = unique_sibling_path(parent, stem, "_trim", "mp4");
-            temp_trim.0 = Some(trimmed.clone());
-            // A GIF needs only its first seconds, and one more shows that the selection was longer.
-            let e = match req.target {
-                ShareTarget::GifLoop => e.min(s + (GIF_MAX_SECS + 1) * 1_000),
-                _ => e,
-            };
-            let (_, sc) = trim_clip(&req.input_path, &trimmed, s, e, job)?;
-            (trimmed, sc)
-        }
-        _ => (
-            req.input_path.clone(),
-            load_or_probe_sidecar(&req.input_path)?,
-        ),
-    };
-    job.check_cancelled()?;
-    let working_path = working_path.as_path();
-    let working_bytes = std::fs::metadata(working_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let duration_secs = sidecar.duration_ms as f64 / 1000.0;
-    let paste = paste_shortcut();
-
-    match req.target {
-        ShareTarget::Original => {
-            temp_trim.0 = None; // the trimmed clip is the result
-            let copied = if req.copy_to_clipboard {
-                copy_file_to_clipboard(working_path).is_ok()
-            } else {
-                false
-            };
-            let mb = working_bytes as f64 / (1024.0 * 1024.0);
-            let summary = if copied {
-                format!("Copied original {mb:.1} MB clip (lossless). Press {paste}.")
-            } else {
-                format!("Prepared original {mb:.1} MB clip (clipboard unavailable).")
-            };
-            Ok(ShareOutcome {
-                output_path: working_path.to_path_buf(),
-                copied_to_clipboard: copied,
-                chapters_copied: None,
-                summary,
-                output_bytes: working_bytes,
-            })
-        }
-        ShareTarget::YouTube => {
-            temp_trim.0 = None; // the trimmed clip is the result
-            let marker_count = sidecar.markers.len();
-            let chapters = (marker_count > 0).then(|| sidecar.to_youtube_chapters());
-            let chapters_copied_ok = if let Some(ref ch) = chapters {
-                copy_text_to_clipboard(ch).is_ok()
-            } else {
-                false
-            };
-            let _ = reveal_in_file_manager(working_path);
-            let _ = open_url("https://www.youtube.com/upload");
-            Ok(ShareOutcome {
-                output_path: working_path.to_path_buf(),
-                copied_to_clipboard: chapters_copied_ok,
-                chapters_copied: chapters,
-                summary: if marker_count > 0 && chapters_copied_ok {
-                    format!(
-                        "Opened YouTube upload with {marker_count} chapters copied to clipboard."
-                    )
-                } else if marker_count > 0 {
-                    format!(
-                        "Opened YouTube upload ({marker_count} chapters prepared; clipboard busy)."
-                    )
-                } else {
-                    "Opened YouTube upload and highlighted lossless clip in folder.".to_string()
-                },
-                output_bytes: working_bytes,
-            })
-        }
-        ShareTarget::Discord10Mb | ShareTarget::Discord50Mb => {
-            let (preset, limit) = match req.target {
-                ShareTarget::Discord10Mb => (ExportPreset::Discord10Mb, "10 MB"),
-                _ => (ExportPreset::Discord50Mb, "50 MB"),
-            };
-            let plan = plan_export(preset, working_bytes, duration_secs, sidecar.height)?;
-            let info = probe_mp4(working_path)?;
-            let settings = match plan {
-                ExportPlan::LosslessStreamCopy if !(req.sdr_tonemap_for_web && info.is_hdr) => None,
-                // Small enough already, but HDR looks washed out in Discord.
-                ExportPlan::LosslessStreamCopy => Some(TranscodeSettings {
-                    video_kbps: ((working_bytes * 8) as f64 / duration_secs.max(0.5) / 1_000.0)
-                        .clamp(300.0, 10_000.0) as u32,
-                    audio_kbps: 128,
-                    target_height: None,
-                    vertical_9x16: false,
-                    halve_fps: false,
-                }),
-                ExportPlan::HardwareTranscode {
-                    video_bitrate_kbps,
-                    audio_bitrate_kbps,
-                    target_height,
-                } => Some(TranscodeSettings {
-                    video_kbps: video_bitrate_kbps,
-                    audio_kbps: audio_bitrate_kbps,
-                    target_height,
-                    vertical_9x16: false,
-                    halve_fps: false,
-                }),
-            };
-            let final_path = match settings {
-                None => {
-                    temp_trim.0 = None; // the trimmed clip is the result
-                    working_path.to_path_buf()
-                }
-                Some(settings) => {
-                    let out = unique_sibling_path(parent, stem, "_discord", "mp4");
-                    let max_bytes = preset.target_max_bytes();
-                    transcode_to_fit(working_path, &out, settings, max_bytes, job)?;
-                    write_export_sidecar(&out, &sidecar);
-                    out
-                }
-            };
-            let final_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-            let copied = if req.copy_to_clipboard {
-                copy_file_to_clipboard(&final_path).is_ok()
-            } else {
-                false
-            };
-            let mb = final_bytes as f64 / (1024.0 * 1024.0);
-            let summary = if copied {
-                format!("Copied {mb:.1} MB clip (Discord {limit}). Press {paste}.")
-            } else {
-                format!("Saved {mb:.1} MB clip (Discord {limit}, clipboard unavailable).")
-            };
-            Ok(ShareOutcome {
-                output_path: final_path,
-                copied_to_clipboard: copied,
-                chapters_copied: None,
-                summary,
-                output_bytes: final_bytes,
-            })
-        }
-        ShareTarget::Vertical916 => {
-            let out = unique_sibling_path(parent, stem, "_9x16", "mp4");
-            transcode(
-                working_path,
-                &out,
-                &TranscodeSettings {
-                    video_kbps: 8_000,
-                    audio_kbps: 128,
-                    target_height: None,
-                    vertical_9x16: true,
-                    halve_fps: false,
-                },
-                job,
-            )?;
-            write_export_sidecar(&out, &sidecar);
-            let final_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            let copied = if req.copy_to_clipboard {
-                copy_file_to_clipboard(&out).is_ok()
-            } else {
-                false
-            };
-            let mb = final_bytes as f64 / (1024.0 * 1024.0);
-            let summary = if copied {
-                format!("Exported 9:16 vertical clip ({mb:.1} MB) and copied. Press {paste}.")
-            } else {
-                format!("Exported 9:16 vertical clip ({mb:.1} MB).")
-            };
-            Ok(ShareOutcome {
-                output_path: out,
-                copied_to_clipboard: copied,
-                chapters_copied: None,
-                summary,
-                output_bytes: final_bytes,
-            })
-        }
-        ShareTarget::GifLoop => {
-            let out = unique_sibling_path(parent, stem, "", "gif");
-            export_gif(working_path, &out, duration_secs, job)?;
-            let final_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            let copied = if req.copy_to_clipboard {
-                copy_file_to_clipboard(&out).is_ok()
-            } else {
-                false
-            };
-            let mb = final_bytes as f64 / (1024.0 * 1024.0);
-            let mut summary = if copied {
-                format!("Exported {mb:.1} MB GIF loop and copied. Press {paste}.")
-            } else {
-                format!("Exported {mb:.1} MB GIF loop.")
-            };
-            if duration_secs > GIF_MAX_SECS as f64 + 0.5 {
-                summary.push_str(&format!(" It covers the first {GIF_MAX_SECS} seconds."));
-            }
-            Ok(ShareOutcome {
-                output_path: out,
-                copied_to_clipboard: copied,
-                chapters_copied: None,
-                summary,
-                output_bytes: final_bytes,
-            })
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct TranscodeSettings {
+/// What an encode has to aim at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizePlan {
     pub video_kbps: u32,
     pub audio_kbps: u32,
-    pub target_height: Option<u32>,
-    pub vertical_9x16: bool,
-    /// Drops every second frame, so each remaining frame gets twice the data.
-    pub halve_fps: bool,
+    /// Of the shorter side of the picture.
+    pub height: u32,
+    /// The most pictures per second.
+    pub fps: u32,
 }
 
-/// Bitrate that makes the whole file `ratio` of its size. The sound keeps its share.
-fn smaller_video_kbps(settings: &TranscodeSettings, ratio: f64) -> u32 {
-    let total = f64::from(settings.video_kbps + settings.audio_kbps) * ratio * 0.95;
-    (total as u32).saturating_sub(settings.audio_kbps).max(100)
-}
-
-/// Transcodes, checks the real file size, and tries again with less data when it is too big.
-fn transcode_to_fit(
-    input: &Path,
-    output: &Path,
-    mut settings: TranscodeSettings,
-    max_bytes: u64,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    for attempt in 0..3 {
-        if let Err(e) = transcode(input, output, &settings, job) {
-            // The result of the attempt before is still there, and too big.
-            let _ = std::fs::remove_file(output);
-            return Err(e);
-        }
-        let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-        if bytes <= max_bytes {
-            return Ok(());
-        }
-        let ratio = max_bytes as f64 / bytes as f64;
-        settings.video_kbps = smaller_video_kbps(&settings, ratio);
-        // Slightly too big: a bit less bitrate is enough. Otherwise the picture is too busy.
-        settings.halve_fps |= ratio < 0.85 || attempt == 1;
-        if attempt == 1 {
-            settings.target_height = Some(settings.target_height.unwrap_or(480).min(480));
-        }
-    }
-    let _ = std::fs::remove_file(output);
-    Err(ExportError::Failed(format!(
-        "This clip has too much motion to fit {} MB. Trim it shorter first.",
-        max_bytes.div_ceil(5_000_000) * 5
-    )))
-}
-
-/// Which audio tracks make up everything the viewer should hear, by position.
-///
-/// The recorder uses this to build its "Full Mix" track, and exports use it for clips that have
-/// none. System audio already contains the voice chat app, so adding that track would double it.
-pub fn audio_tracks_in_mix(names: &[String]) -> Vec<usize> {
-    let first = names.first().map_or("", String::as_str);
-    if first == FULL_MIX_TRACK_NAME {
-        return vec![0];
-    }
-    (0..names.len())
-        .filter(|&i| match names[i].strip_prefix("Comms: ") {
-            Some(app) => {
-                !first.starts_with("System Audio") || first.ends_with(&format!("(excl. {app})"))
-            }
-            None => true,
-        })
-        .collect()
-}
-
-fn transcode(
-    input: &Path,
-    output: &Path,
-    settings: &TranscodeSettings,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    let info = probe_mp4(input)?;
-
-    // On Windows, Media Foundation does the whole job with nothing to install.
-    #[cfg(target_os = "windows")]
-    let native_err =
-        match crate::win_transcode::transcode_mp4_native(input, output, settings, &info, job) {
-            Err(e) if !matches!(e, ExportError::Cancelled) => Some(e),
-            done => return done,
-        };
-    #[cfg(not(target_os = "windows"))]
-    let native_err: Option<ExportError> = None;
-
-    let mut filters = Vec::new();
-    if settings.vertical_9x16 {
-        filters.push("crop=min(iw\\,ih*9/16):ih,scale=1080:1920".to_string());
-    } else if let Some(h) = settings.target_height {
-        filters.push(format!("scale=-2:{h}"));
-    }
-    let tonemap = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
-    if info.is_hdr {
-        filters.push(tonemap.to_string());
-    }
-    filters.push("format=yuv420p".to_string());
-
-    let audio_tracks = audio_tracks_in_mix(&info.audio_track_names);
-    let run = |vf: &[String]| {
-        let mut cmd = ffmpeg_command();
-        cmd.arg("-i").arg(input);
-        cmd.arg("-vf").arg(vf.join(","));
-        cmd.args(["-map", "0:v:0"]);
-        if audio_tracks.len() > 1 {
-            let inputs: String = audio_tracks.iter().map(|i| format!("[0:a:{i}]")).collect();
-            cmd.arg("-filter_complex")
-                .arg(format!(
-                    "{inputs}amix=inputs={}:normalize=0[a]",
-                    audio_tracks.len()
-                ))
-                .args(["-map", "[a]"]);
-        } else {
-            cmd.args(["-map", "0:a:0?"]);
-        }
-        if settings.halve_fps {
-            cmd.arg("-r").arg((info.fps / 2).max(15).to_string());
-        }
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-b:v",
-            &format!("{}k", settings.video_kbps),
-            "-maxrate",
-            &format!("{}k", settings.video_kbps),
-            "-bufsize",
-            &format!("{}k", settings.video_kbps * 2),
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{}k", settings.audio_kbps),
-            "-movflags",
-            "+faststart",
-        ]);
-        run_ffmpeg(cmd, output, native_err.as_ref(), job)
+/// Picture size and frame rate that look good at a bitrate.
+fn picture_for(video_kbps: u32) -> (u32, u32) {
+    let height = match video_kbps {
+        3_000.. => 1_080,
+        1_100.. => 720,
+        550.. => 540,
+        _ => 480,
     };
-
-    match run(&filters) {
-        // Some FFmpeg builds have no zscale filter. Retry without tone mapping.
-        Err(ExportError::Failed(_)) if info.is_hdr => {
-            filters.retain(|f| f != tonemap);
-            run(&filters)
-        }
-        done => done,
-    }
+    (height, if video_kbps >= 4_500 { 60 } else { 30 })
 }
 
-fn ffmpeg_command() -> Command {
-    let mut cmd = Command::new("ffmpeg");
-    configure_silent_command(&mut cmd);
-    cmd.args(["-y", "-loglevel", "error", "-nostats"]);
-    cmd
-}
-
-/// Runs FFmpeg into `output`, stops it when the user cancels, and leaves no partial file behind.
-fn run_ffmpeg(
-    mut cmd: Command,
-    output: &Path,
-    native_err: Option<&ExportError>,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    let mut child = cmd
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| {
-            ExportError::Failed(match native_err {
-                Some(e) => e.to_string(),
-                None => {
-                    "This export needs FFmpeg on PATH. Lossless Trim and Original work without it."
-                        .to_string()
-                }
-            })
-        })?;
-    // A damaged clip gives many error lines. FFmpeg would wait for ever if nobody read them.
-    let errors = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut text);
-            String::from_utf8_lossy(&text).into_owned()
-        })
-    });
-    let status = loop {
-        if let Err(cancelled) = job.check_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(output);
-            return Err(cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(e) => return Err(ExportError::Failed(format!("ffmpeg wait failed: {e}"))),
-        }
+/// How to get a clip of this length under a limit. `None` if it is too long for that.
+pub fn plan_size(seconds: f64, limit_mb: f64, source_height: u32) -> Option<SizePlan> {
+    let fit = |height: u32| match source_height {
+        0 => height,
+        source => height.min(source) & !1,
     };
-    if status.success() {
-        return Ok(());
+    if limit_mb <= 0.0 {
+        return Some(SizePlan {
+            video_kbps: 10_000,
+            audio_kbps: 160,
+            height: if source_height == 0 {
+                1_080
+            } else {
+                source_height & !1
+            },
+            fps: 60,
+        });
     }
-    let _ = std::fs::remove_file(output);
-    let stderr = errors.and_then(|t| t.join().ok()).unwrap_or_default();
-    let last_line = stderr.lines().rev().find(|l| !l.trim().is_empty());
-    Err(ExportError::Failed(format!(
-        "ffmpeg failed: {}",
-        last_line.unwrap_or("unknown error")
-    )))
-}
-
-fn export_gif(
-    input: &Path,
-    output: &Path,
-    duration_secs: f64,
-    job: &ExportJob,
-) -> ExportResult<()> {
-    #[cfg(target_os = "windows")]
-    let native_err =
-        match crate::win_transcode::export_gif_native(input, output, duration_secs, job) {
-            Err(e) if !matches!(e, ExportError::Cancelled) => Some(e),
-            done => return done,
-        };
-    #[cfg(not(target_os = "windows"))]
-    let native_err: Option<ExportError> = None;
-    #[cfg(not(target_os = "windows"))]
-    let _ = duration_secs;
-
-    let mut cmd = ffmpeg_command();
-    cmd.arg("-t")
-        .arg(GIF_MAX_SECS.to_string())
-        .arg("-i")
-        .arg(input)
-        .args([
-            "-vf",
-            "fps=15,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            "-loop",
-            "0",
-        ]);
-    run_ffmpeg(cmd, output, native_err.as_ref(), job)
-}
-
-/// Normalizes Windows verbatim paths (`\\?\C:\...` and `\\?\UNC\server\share\...`) for
-/// Shell/Explorer invocation without mangling UNC network shares.
-pub fn normalize_windows_shell_path(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
-        local.to_string()
+    let total = limit_mb * 8.0 * 1_024.0 * 0.92 / seconds.max(1.0);
+    let audio_kbps = if total < 1_100.0 {
+        64
+    } else if limit_mb <= 10.0 {
+        96
     } else {
-        raw.to_string()
-    }
-}
-
-/// Reveals a file in the native OS file manager (`explorer /select,`, `open -R`, `xdg-open`).
-pub fn reveal_in_file_manager(path: &Path) -> ExportResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let clean = normalize_windows_shell_path(&path.to_string_lossy());
-        // Pass `/select,"<path>"` via `raw_arg` so paths with spaces (e.g. OneDrive folders)
-        // highlight the exact clip in Explorer instead of opening Documents.
-        let mut cmd = Command::new("explorer.exe");
-        cmd.raw_arg(format!("/select,\"{clean}\""));
-        let _ = cmd.spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg("-R").arg(path).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(parent) = path.parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
-        }
-    }
-    Ok(())
-}
-
-/// Opens a URL in the user's default browser without flashing a console window.
-pub fn open_url(url: &str) -> ExportResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("cmd");
-        configure_silent_command(&mut cmd);
-        let _ = cmd.args(["/C", "start", "", url]).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(url).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
-    }
-    Ok(())
-}
-
-/// Copies a file path to the OS clipboard as a native file drop (`CF_HDROP` on Windows)
-/// with a valid Win32 clipboard owner window and retry loop for transient clipboard locks.
-pub fn copy_file_to_clipboard(path: &Path) -> ExportResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        win_clipboard::copy_file_hdrop(path)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac_clipboard::copy_file_url(path)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_clipboard::copy_file_uri(path)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = path;
-        Err(ExportError::Failed(
-            "file clipboard copy is not supported on this OS".into(),
-        ))
-    }
-}
-
-/// Copies UTF-8 text (e.g. YouTube `0:00` chapters) to the OS clipboard with retry loop.
-pub fn copy_text_to_clipboard(text: &str) -> ExportResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        win_clipboard::copy_unicode_text(text)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac_clipboard::copy_utf8_text(text)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_clipboard::copy_utf8_text(text)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = text;
-        Err(ExportError::Failed(
-            "text clipboard copy is not supported on this OS".into(),
-        ))
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod mac_clipboard {
-    use std::ffi::{c_char, CString};
-    use std::path::Path;
-
-    use crate::{ExportError, ExportResult};
-
-    extern "C" {
-        fn zergvod_mac_copy_file_to_pasteboard(path_utf8: *const c_char) -> bool;
-        fn zergvod_mac_copy_text_to_pasteboard(text_utf8: *const c_char) -> bool;
-    }
-
-    pub fn copy_file_url(path: &Path) -> ExportResult<()> {
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let c_path = CString::new(abs.to_string_lossy().as_bytes())
-            .map_err(|_| ExportError::Failed("clip path contains NUL byte".into()))?;
-        let ok = unsafe { zergvod_mac_copy_file_to_pasteboard(c_path.as_ptr()) };
-        if ok {
-            Ok(())
-        } else {
-            Err(ExportError::Failed(
-                "NSPasteboard writeObjects(fileURL) failed".into(),
-            ))
-        }
-    }
-
-    pub fn copy_utf8_text(text: &str) -> ExportResult<()> {
-        let c_text = CString::new(text.as_bytes())
-            .map_err(|_| ExportError::Failed("clipboard text contains NUL byte".into()))?;
-        let ok = unsafe { zergvod_mac_copy_text_to_pasteboard(c_text.as_ptr()) };
-        if ok {
-            Ok(())
-        } else {
-            Err(ExportError::Failed("NSPasteboard setString failed".into()))
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux_clipboard {
-    use std::io::Write;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    use crate::{ExportError, ExportResult};
-
-    fn percent_encode_file_uri(path: &Path) -> String {
-        let raw = path.to_string_lossy();
-        let mut out = String::from("file://");
-        for b in raw.as_bytes() {
-            match *b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                    out.push(*b as char);
-                }
-                byte => {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut out, "%{byte:02X}");
-                }
-            }
-        }
-        out.push_str("\r\n");
-        out
-    }
-
-    fn pipe_to_cmd(program: &str, args: &[&str], payload: &[u8]) -> Result<(), String> {
-        // Redirect BOTH stdout and stderr to null: wl-copy and xclip fork a background clipboard
-        // owner that inherits open pipes, so `wait_with_output()` would hang indefinitely!
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{program} not available: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(payload)
-                .map_err(|e| format!("{program} stdin write failed: {e}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("{program} wait failed: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{program} exited with {status}"))
-        }
-    }
-
-    pub fn copy_file_uri(path: &Path) -> ExportResult<()> {
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let uri_list = percent_encode_file_uri(&abs);
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-
-        if is_wayland
-            && pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok()
-        {
-            return Ok(());
-        }
-        if pipe_to_cmd(
-            "xclip",
-            &["-selection", "clipboard", "-t", "text/uri-list", "-i"],
-            uri_list.as_bytes(),
-        )
-        .is_ok()
-        {
-            return Ok(());
-        }
-        if !is_wayland
-            && pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok()
-        {
-            return Ok(());
-        }
-
-        Err(ExportError::Failed(
-            "Could not copy clip file to clipboard (install wl-clipboard on Wayland or xclip on X11)."
-                .into(),
-        ))
-    }
-
-    pub fn copy_utf8_text(text: &str) -> ExportResult<()> {
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if is_wayland && pipe_to_cmd("wl-copy", &[], text.as_bytes()).is_ok() {
-            return Ok(());
-        }
-        if pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], text.as_bytes()).is_ok() {
-            return Ok(());
-        }
-        if pipe_to_cmd("xsel", &["--clipboard", "--input"], text.as_bytes()).is_ok() {
-            return Ok(());
-        }
-        if !is_wayland && pipe_to_cmd("wl-copy", &[], text.as_bytes()).is_ok() {
-            return Ok(());
-        }
-        Err(ExportError::Failed(
-            "Could not copy text to clipboard (install wl-clipboard on Wayland or xclip/xsel on X11)."
-                .into(),
-        ))
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod win_clipboard {
-    use std::path::Path;
-    use std::thread;
-    use std::time::Duration;
-
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        128
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT};
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+    let video_kbps = (total - f64::from(audio_kbps)).clamp(0.0, 14_000.0) as u32;
+    if video_kbps < 250 {
+        return None;
+    }
+    let (height, fps) = picture_for(video_kbps);
+    Some(SizePlan {
+        video_kbps,
+        audio_kbps,
+        height: fit(height),
+        fps,
+    })
+}
 
-    use crate::{ExportError, ExportResult};
+/// One encode, without the size to aim at.
+#[derive(Clone, Copy)]
+pub(crate) struct Encode<'a> {
+    pub input: &'a Path,
+    pub output: &'a Path,
+    pub info: &'a ClipInfo,
+    /// Where the part begins in `input`, and how long it is, in seconds.
+    pub start: f64,
+    pub seconds: f64,
+    /// Audio tracks to mix, by position.
+    pub tracks: &'a [usize],
+    pub vertical: bool,
+    pub stamp: Option<&'a [u8]>,
+    /// Seconds from the start of the part, in order, with the picture to show.
+    pub freezes: &'a [(f64, &'a [u8])],
+}
 
-    fn with_open_clipboard<F: FnOnce() -> ExportResult<()>>(f: F) -> ExportResult<()> {
-        // Per Win32 docs, `EmptyClipboard()` requires a valid non-null owner HWND passed to `OpenClipboard`.
-        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let owner: Option<HWND> = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR::null(),
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-            .ok()
+/// The part of the source that is in the picture, and the size it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub crop_x: u32,
+    pub crop_w: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Frame {
+    /// `short_side` is the height of a wide picture and the width of a 9:16 one.
+    pub(crate) fn new(source: (u32, u32), short_side: u32, vertical: bool) -> Self {
+        let (src_w, src_h) = (source.0.max(2), source.1.max(2));
+        if !vertical {
+            let height = short_side.max(64) & !1;
+            let width = u64::from(src_w) * u64::from(height) / u64::from(src_h);
+            return Self {
+                crop_x: 0,
+                crop_w: src_w,
+                width: (width as u32).max(64) & !1,
+                height,
+            };
+        }
+        // Pictures that are already narrower keep their full width.
+        let crop_w = ((src_h * 9 / 16) & !1).clamp(2, src_w);
+        let width = short_side.clamp(64, 1_080) & !1;
+        Self {
+            crop_x: ((src_w - crop_w) / 2) & !1,
+            crop_w,
+            width,
+            height: (width * 16 / 9) & !1,
+        }
+    }
+}
+
+/// Every how many pictures one is kept, and the frame rate that gives.
+pub(crate) fn frame_step(source_fps: u32, most: u32) -> (u32, u32) {
+    let source = source_fps.clamp(10, 240);
+    // Some tolerance, so that 61 pictures per second do not become 30.
+    let step = (f64::from(source) / f64::from(most) - 0.1).ceil().max(1.0) as u32;
+    (step, (source / step).max(1))
+}
+
+/// 480 pixels wide at most, which keeps the file small enough to post.
+pub(crate) fn gif_size(width: u32, height: u32) -> (u32, u32) {
+    let out_w = width.clamp(64, 480) & !1;
+    let out_h = u64::from(height) * u64::from(out_w) / u64::from(width.max(1));
+    (out_w, (out_h as u32).max(48) & !1)
+}
+
+/// Loudness of a recording, one value for every 100 ms.
+pub(crate) struct LevelMeter {
+    samples_per_level: u32,
+    count: u32,
+    power: f64,
+    pub levels: Vec<f32>,
+}
+
+impl LevelMeter {
+    pub(crate) fn new(samples_per_level: u32) -> Self {
+        Self {
+            samples_per_level,
+            count: 0,
+            power: 0.0,
+            levels: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add(&mut self, pcm: &[u8]) {
+        for sample in pcm.as_chunks::<2>().0 {
+            let sample = f64::from(i16::from_le_bytes(*sample)) / 32_768.0;
+            self.power += sample * sample;
+            self.count += 1;
+            if self.count == self.samples_per_level {
+                let level = (self.power / f64::from(self.count)).sqrt();
+                self.levels.push(level as f32);
+                (self.count, self.power) = (0, 0.0);
+            }
+        }
+    }
+}
+
+/// How loud the callers are over the whole recording: Discord, else TeamSpeak, else the first
+/// track. `None` if there is nothing to hear.
+pub fn measure_peaks(input: &Path, job: &ExportJob) -> ExportResult<Option<Peaks>> {
+    /// Quieter than this is noise.
+    const LOUD: f32 = 260.0 / 32_768.0;
+    let info = SourceClip::open(input)?.info();
+    let names = &info.audio_track_names;
+    let voice = |name: &str| names.iter().position(|n| n == name);
+    let first = (!names.is_empty()).then_some(0);
+    let tracks = [voice("Discord"), voice("TeamSpeak"), first];
+    for track in tracks.into_iter().flatten() {
+        let levels = encoder::sound_levels(input, track, info.duration_ms, job)?;
+        if track == 0 || levels.iter().any(|&level| level > LOUD) {
+            let secs = levels.len() as f64 / 10.0;
+            return Ok(Peaks::from_levels(&levels, secs, &names[track]));
+        }
+    }
+    Ok(None)
+}
+
+/// A file that is deleted when the work with it is over.
+pub(crate) struct TempFile(pub PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Makes a clip to send. The result is never larger than the limit.
+pub fn share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareOutcome> {
+    let source = SourceClip::open(&req.input)?;
+    let info = source.info();
+    let start = req.start.max(0.0);
+    let end = req.end.min(info.duration_ms as f64 / 1_000.0);
+    let seconds = end - start;
+    if seconds.is_nan() || seconds < 1.0 {
+        return Err(ExportError::Failed("Pick at least one second.".into()));
+    }
+    std::fs::create_dir_all(&req.out_dir)
+        .map_err(|e| ExportError::Failed(format!("Cannot create the folder: {e}")))?;
+
+    let mut name = slug(&req.label);
+    if name.is_empty() {
+        let stem = req.input.file_stem().unwrap_or_default();
+        name = stem.to_string_lossy().into_owned();
+    }
+    name = format!("{name}_{}-{}", clock(start), clock(end));
+    if req.format == ShareFormat::Vertical {
+        name.push_str("_9x16");
+    }
+    // The daemon removes files with these endings if a crash leaves them behind.
+    let temp = |ending: &str| TempFile(req.out_dir.join(format!("{name}{ending}")));
+
+    if req.format == ShareFormat::Gif {
+        let made = temp(".gif.tmp");
+        let encode = Encode {
+            input: &req.input,
+            output: &made.0,
+            info: &info,
+            start,
+            seconds: seconds.min(GIF_MAX_SECS),
+            tracks: &[],
+            vertical: false,
+            stamp: None,
+            freezes: &[],
         };
+        // Reading begins at the start of a file, so a long recording is cut first.
+        let part = cut_for_encode(&source, &encode, temp(".cut.mp4.tmp.mp4"), job)?;
+        let encode = match &part {
+            Some((file, start)) => Encode {
+                input: &file.0,
+                start: *start,
+                ..encode
+            },
+            None => encode,
+        };
+        let (width, height) = encoder::encode_gif(&encode, job)?;
+        let (path, bytes) = publish(&made, &req.out_dir, &name, "gif")?;
+        return Ok(ShareOutcome {
+            path,
+            bytes,
+            width,
+            height,
+            fps: 12,
+        });
+    }
 
-        let mut last_res = Err(ExportError::Failed(
-            "failed to open OS clipboard after 5 retries".into(),
-        ));
-        for attempt in 0..5u32 {
-            if unsafe { OpenClipboard(owner).is_ok() } {
-                let _ = unsafe { EmptyClipboard() };
-                last_res = f();
-                let _ = unsafe { CloseClipboard() };
-                break;
-            }
-            thread::sleep(Duration::from_millis(40 * u64::from(attempt + 1)));
+    let mut tracks: Vec<usize> = req.tracks.clone();
+    tracks.retain(|&t| t < info.audio_track_names.len());
+    tracks.sort_unstable();
+    tracks.dedup();
+    if tracks.is_empty() && !info.audio_track_names.is_empty() {
+        tracks.push(0);
+    }
+    let freezes = freeze_moments(&req.freezes, start, seconds);
+    let max_bytes = (req.limit_mb > 0.0).then_some(req.limit_mb * 1_024.0 * 1_024.0 * FULL);
+    let fits = |bytes: u64| max_bytes.is_none_or(|max| bytes as f64 <= max);
+    let made = temp(".mp4.tmp");
+
+    let part = (source.keyframe_before(secs_to_us(start)), secs_to_us(end));
+    let unchanged =
+        req.format == ShareFormat::Video && req.stamp_png.is_none() && freezes.is_empty();
+    // Chat apps play H.264 everywhere, and other formats only on some systems.
+    let plays = max_bytes.is_none() || info.codec == VideoCodec::H264;
+    let mut done = false;
+    if unchanged && plays && fits(source.bytes_in(part, &tracks)) {
+        let sound = match tracks.len() {
+            0 | 1 => Sound::Tracks(&tracks),
+            _ => mix_for_copy(&source, &info, part, &tracks, &temp, job)?,
+        };
+        let plan = CopyPlan {
+            parts: &[part],
+            sound,
+            ..CopyPlan::default()
+        };
+        done = fits(source.copy(&made.0, plan, job)?.0.bytes_written);
+    }
+    if !done {
+        let encoded = temp(".new.mp4.tmp.mp4");
+        let encode = Encode {
+            input: &req.input,
+            output: &encoded.0,
+            info: &info,
+            start,
+            seconds,
+            tracks: &tracks,
+            vertical: req.format == ShareFormat::Vertical,
+            stamp: req.stamp_png.as_deref(),
+            freezes: &freezes,
+        };
+        let part = cut_for_encode(&source, &encode, temp(".cut.mp4.tmp.mp4"), job)?;
+        let all: Vec<usize> = (0..tracks.len()).collect();
+        let encode = match &part {
+            Some((file, start)) => Encode {
+                input: &file.0,
+                start: *start,
+                tracks: &all,
+                ..encode
+            },
+            None => encode,
+        };
+        encode_to_fit(&encode, &made.0, req.limit_mb, fits, job)?;
+    }
+    let (path, bytes) = publish(&made, &req.out_dir, &name, "mp4")?;
+    let info = SourceClip::open(&path)?.info();
+    Ok(ShareOutcome {
+        path,
+        bytes,
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+    })
+}
+
+/// Encodes, looks at the real size, and tries again with less data if it is too large.
+fn encode_to_fit(
+    encode: &Encode,
+    output: &Path,
+    limit_mb: f64,
+    fits: impl Fn(u64) -> bool,
+    job: &ExportJob,
+) -> ExportResult<()> {
+    let length = encode.seconds + FREEZE_SECS * encode.freezes.len() as f64;
+    let mut plan = plan_size(length, limit_mb, encode.info.height).ok_or_else(|| {
+        ExportError::Failed(format!(
+            "Too long for {limit_mb} MB. Shorten it or pick a bigger size."
+        ))
+    })?;
+    if encode.vertical {
+        // Upscaled, because phones expect this size.
+        plan.height = picture_for(plan.video_kbps).0;
+    }
+    for attempt in 0..4 {
+        encoder::encode_video(encode, &plan, job)?;
+        // Written again by our own muxer: ready to stream, with the right colours and names.
+        let made = SourceClip::open(encode.output)?;
+        let bytes = made.copy(output, CopyPlan::default(), job)?.0.bytes_written;
+        if fits(bytes) {
+            return Ok(());
         }
+        let total = f64::from(plan.video_kbps + plan.audio_kbps);
+        let ratio = limit_mb * 1_024.0 * 1_024.0 * 0.88 / bytes as f64;
+        plan.video_kbps = ((total * ratio) as u32)
+            .saturating_sub(plan.audio_kbps)
+            .max(100);
+        // The encoder gave more than it was asked for, so the picture is too busy for this size.
+        let (height, fps) = match attempt {
+            0 => picture_for(plan.video_kbps),
+            _ => (480, 30),
+        };
+        plan.height = plan.height.min(height);
+        plan.fps = plan.fps.min(fps);
+    }
+    Err(ExportError::Failed(format!(
+        "Couldn't get it under {limit_mb} MB. Try a shorter part."
+    )))
+}
 
-        if let Some(hwnd) = owner {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+/// Copies the part to encode into a file of its own, with the chosen tracks only, and says where
+/// the part begins in there. `None` if the encode needs the whole file.
+fn cut_for_encode(
+    source: &SourceClip,
+    encode: &Encode,
+    file: TempFile,
+    job: &ExportJob,
+) -> ExportResult<Option<(TempFile, f64)>> {
+    let from_us = source.keyframe_before(secs_to_us(encode.start));
+    let to_us = secs_to_us(encode.start + encode.seconds);
+    let total_us = encode.info.duration_ms as i64 * 1_000;
+    if from_us <= 0 && to_us >= total_us - 1_000_000 {
+        return Ok(None);
+    }
+    let plan = CopyPlan {
+        // A little more, so that the last picture and its sound are there.
+        parts: &[(from_us, to_us + 200_000)],
+        sound: Sound::Tracks(encode.tracks),
+        ..CopyPlan::default()
+    };
+    source.copy(&file.0, plan, job)?;
+    Ok(Some((file, encode.start - from_us as f64 / 1e6)))
+}
+
+/// Several tracks as one, for a copy of the pictures between `part`.
+fn mix_for_copy(
+    source: &SourceClip,
+    info: &ClipInfo,
+    part: (i64, i64),
+    tracks: &[usize],
+    temp: &impl Fn(&str) -> TempFile,
+    job: &ExportJob,
+) -> ExportResult<Sound<'static>> {
+    let (cut, mixed) = (temp(".cut.mp4.tmp.mp4"), temp(".mix.mp4.tmp.mp4"));
+    let plan = CopyPlan {
+        parts: &[part],
+        without_video: true,
+        sound: Sound::Tracks(tracks),
+        ..CopyPlan::default()
+    };
+    source.copy(&cut.0, plan, job)?;
+    let all: Vec<usize> = (0..tracks.len()).collect();
+    let encode = Encode {
+        input: &cut.0,
+        output: &mixed.0,
+        info,
+        start: 0.0,
+        seconds: (part.1 - part.0) as f64 / 1e6,
+        tracks: &all,
+        vertical: false,
+        stamp: None,
+        freezes: &[],
+    };
+    encoder::mix_sound(&encode, 160, job)?;
+    let (config, packets) = crate::trim::read_sound(&mixed.0)?;
+    Ok(Sound::New(config, packets))
+}
+
+/// Gives a finished file its name. One from an earlier export of the same part is replaced.
+fn publish(made: &TempFile, dir: &Path, name: &str, ext: &str) -> ExportResult<(PathBuf, u64)> {
+    let failed = |e: String| ExportError::Failed(format!("Cannot save the file: {e}"));
+    let bytes = std::fs::metadata(&made.0)
+        .map_err(|e| failed(e.to_string()))?
+        .len();
+    let mut path = dir.join(format!("{name}.{ext}"));
+    // It stays if another program has it open.
+    let _ = std::fs::remove_file(&path);
+    if path.exists() {
+        path = unique_sibling_path(dir, name, "", ext);
+    }
+    zergvod_core::config::atomic_rename_with_retry(&made.0, &path)
+        .map_err(|e| failed(e.to_string()))?;
+    Ok((path, bytes))
+}
+
+/// When the picture stops, in seconds from `start`. Two drawings on one moment give one stop.
+fn freeze_moments(freezes: &[Freeze], start: f64, seconds: f64) -> Vec<(f64, &[u8])> {
+    let mut moments: Vec<(f64, &[u8])> = Vec::new();
+    for freeze in freezes {
+        if freeze.t < start || freeze.t >= start + seconds {
+            continue;
         }
-        last_res
+        let t = (freeze.t - start).min(seconds - 0.1).max(0.05);
+        if moments.iter().all(|(other, _)| (other - t).abs() >= 0.08) {
+            moments.push((t, &freeze.png));
+        }
     }
+    moments.sort_by(|a, b| a.0.total_cmp(&b.0));
+    moments
+}
 
-    fn put(format: CLIPBOARD_FORMAT, bytes: &[u8]) -> ExportResult<()> {
-        with_open_clipboard(|| unsafe {
-            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
-                .map_err(|e| ExportError::Failed(format!("GlobalAlloc: {e}")))?;
-            let ptr = GlobalLock(mem).cast::<u8>();
-            let mut done = Err(ExportError::Failed("GlobalLock returned null".into()));
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                let _ = GlobalUnlock(mem);
-                done = SetClipboardData(u32::from(format.0), Some(HANDLE(mem.0)))
-                    .map(|_| ())
-                    .map_err(|e| ExportError::Failed(format!("SetClipboardData: {e}")));
-            }
-            if done.is_err() {
-                // Only a successful call hands the memory over to Windows.
-                let _ = GlobalFree(Some(mem));
-            }
-            done
-        })
-    }
+/// First free `<stem><suffix>.<ext>` in `parent`, numbered when the name is taken.
+pub fn unique_sibling_path(parent: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
+    let numbered = (2..1_000u32).map(|n| format!("_{n}"));
+    let last = format!("_{}", std::process::id());
+    std::iter::once(String::new())
+        .chain(numbered)
+        .map(|number| parent.join(format!("{stem}{suffix}{number}.{ext}")))
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| parent.join(format!("{stem}{suffix}{last}.{ext}")))
+}
 
-    pub fn copy_file_hdrop(path: &Path) -> ExportResult<()> {
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let path_str = super::normalize_windows_shell_path(&abs.to_string_lossy());
-        // DROPFILES: offset of the list, x, y, non-client area, wide characters.
-        let header = [20u32, 0, 0, 0, 1];
-        let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
-        // One path with its end, then the end of the list.
-        let list = path_str.encode_utf16().chain([0, 0]);
-        bytes.extend(list.flat_map(u16::to_le_bytes));
-        put(CF_HDROP, &bytes)
+/// Letters and digits of a title, with one `_` for what is between the words.
+fn slug(label: &str) -> String {
+    const MOST: usize = 42;
+    let mut out = String::new();
+    for c in label.trim().chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if matches!(c, ' ' | '-' | '_') && !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.chars().count() >= MOST {
+            break;
+        }
     }
+    out.trim_matches('_').to_string()
+}
 
-    pub fn copy_unicode_text(text: &str) -> ExportResult<()> {
-        let wide = text.encode_utf16().chain([0]);
-        put(
-            CF_UNICODETEXT,
-            &wide.flat_map(u16::to_le_bytes).collect::<Vec<u8>>(),
-        )
-    }
+/// `05m09` for a file name.
+fn clock(secs: f64) -> String {
+    let secs = secs.max(0.0) as u64;
+    format!("{:02}m{:02}", secs / 60, secs % 60)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn many_error_lines_do_not_block_ffmpeg() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut noisy = Command::new("cmd");
-        noisy.args([
-            "/C",
-            "(for /L %i in (1,1,2000) do @echo bad data 1>&2) & exit 1 &",
-        ]);
-        let job = ExportJob::default();
-        let done = std::thread::scope(|s| {
-            let run = s.spawn(|| run_ffmpeg(noisy, &dir.path().join("out.mp4"), None, &job));
-            for _ in 0..200 {
-                if run.is_finished() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            job.cancel();
-            run.join().expect("thread")
-        });
-        let err = done.expect_err("exit code 1").to_string();
-        assert!(err.contains("bad data"), "{err}");
+    fn sizes_are_the_ones_of_version_4() {
+        let plan = |secs, mb| {
+            let p = plan_size(secs, mb, 1_080)?;
+            Some((p.video_kbps, p.audio_kbps, p.height, p.fps))
+        };
+        assert_eq!(plan(25.0, 10.0), Some((2_918, 96, 720, 30)));
+        assert_eq!(plan(60.0, 10.0), Some((1_160, 96, 720, 30)));
+        assert_eq!(plan(240.0, 10.0), Some((250, 64, 480, 30)));
+        assert_eq!(plan(241.0, 10.0), None);
+        assert_eq!(plan(60.0, 50.0), Some((6_152, 128, 1_080, 60)));
+        assert_eq!(plan(9_000.0, 0.0), Some((10_000, 160, 1_080, 60)));
+        // Never larger than the recording.
+        assert_eq!(plan_size(60.0, 50.0, 719).map(|p| p.height), Some(718));
+        assert_eq!(
+            plan_size(0.0, 50.0, 1_440).map(|p| p.video_kbps),
+            Some(14_000)
+        );
     }
 
     #[test]
-    fn a_second_try_counts_the_sound_that_cannot_shrink() {
-        let settings = TranscodeSettings {
-            video_kbps: 200,
-            audio_kbps: 96,
-            target_height: None,
-            vertical_9x16: false,
-            halve_fps: false,
-        };
-        let total = smaller_video_kbps(&settings, 0.9) + 96;
-        assert!((250..=266).contains(&total), "{total}");
-        assert_eq!(smaller_video_kbps(&settings, 0.1), 100);
+    fn names_of_shared_clips() {
+        assert_eq!(
+            slug("  Kill: Zoë the 2nd - big_ fight!"),
+            "Kill_Zoë_the_2nd_big_fight"
+        );
+        assert_eq!(slug("???"), "");
+        assert_eq!(slug(&"ab ".repeat(40)).chars().count(), 41);
+        assert_eq!(
+            (clock(309.9), clock(7_503.0)),
+            ("05m09".into(), "125m03".into())
+        );
     }
 
     #[test]
-    fn a_mix_never_holds_the_voice_chat_twice() {
-        let mix = |names: &[&str]| {
-            audio_tracks_in_mix(&names.iter().map(ToString::to_string).collect::<Vec<_>>())
+    fn drawings_stop_the_picture_once_per_moment() {
+        let at = |t| Freeze { t, png: vec![] };
+        let freezes = [
+            at(19.0),
+            at(12.0),
+            at(12.05),
+            at(10.0),
+            at(9.9),
+            at(20.0),
+            at(19.99),
+        ];
+        let moments: Vec<f64> = freeze_moments(&freezes, 10.0, 10.0)
+            .iter()
+            .map(|m| (m.0 * 100.0).round() / 100.0)
+            .collect();
+        assert_eq!(moments, [0.05, 2.0, 9.0, 9.9]);
+    }
+
+    #[test]
+    fn frames_keep_their_shape() {
+        let frame = |src, short, vertical| {
+            let f = Frame::new(src, short, vertical);
+            (f.crop_x, f.crop_w, f.width, f.height)
         };
-        assert_eq!(mix(&[FULL_MIX_TRACK_NAME, "Game", "Microphone"]), [0]);
-        assert_eq!(
-            mix(&["System Audio", "Comms: Discord", "Microphone"]),
-            [0, 2]
-        );
-        assert_eq!(
-            mix(&[
-                "System Audio (excl. Discord)",
-                "Comms: Discord",
-                "Microphone"
-            ]),
-            [0, 1, 2]
-        );
-        assert_eq!(mix(&["Comms: Discord", "Microphone"]), [0, 1]);
-        assert!(mix(&[]).is_empty());
+        assert_eq!(frame((1_920, 1_080), 720, false), (0, 1_920, 1_280, 720));
+        assert_eq!(frame((3_440, 1_440), 480, false), (0, 3_440, 1_146, 480));
+        assert_eq!(frame((1_920, 1_080), 1_080, true), (656, 606, 1_080, 1_920));
+        assert_eq!(frame((400, 1_080), 720, true), (0, 400, 720, 1_280));
+        assert_eq!(frame_step(60, 30), (2, 30));
+        assert_eq!(frame_step(61, 60), (1, 61));
+        assert_eq!(frame_step(144, 60), (3, 48));
+        assert_eq!(frame_step(30, 60), (1, 30));
+        assert_eq!(frame_step(120, 30), (4, 30));
     }
 }

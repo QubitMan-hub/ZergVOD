@@ -19,6 +19,7 @@ pub mod updater;
 pub use clock::shared_monotonic_us;
 pub use codec::{
     AudioCodec, AudioTrackConfig, ColorSpace, HdrMode, PixelFormat, VideoCodec, VideoTrackConfig,
+    FULL_MIX_TRACK_NAME,
 };
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
@@ -32,8 +33,8 @@ pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};
 #[cfg(target_os = "windows")]
 pub use media_parts::check_media_parts;
 pub use mp4::{
-    copy_to_fast_start_mp4, inspect_mp4, split_annex_b_nals, write_fast_start_mp4,
-    write_fast_start_mp4_to_path, FilePart, Mp4Inspection, MuxReport, SourceFile,
+    chapters_in_moov, inspect_mp4, save_mp4, split_annex_b_nals, write_fast_start_mp4,
+    write_fast_start_mp4_to_path, FilePart, Mp4Content, Mp4Inspection, MuxReport, SourceFile,
 };
 pub use net::{https_get, https_post_multipart, Attachment, HttpResponse, Limits, NetError};
 pub use packet::{BitstreamFormat, EncodedPacket, MediaKind};
