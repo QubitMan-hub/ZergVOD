@@ -3,12 +3,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zergvod_capture::win::WinGpuFrame;
-use zergvod_capture::{CapturedFrame, FrameSurface};
-use zergvod_core::{
-    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec,
-    VideoTrackConfig,
-};
 use tracing::{debug, warn};
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Foundation::E_UNEXPECTED;
@@ -38,6 +32,12 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
+use zergvod_capture::win::WinGpuFrame;
+use zergvod_capture::{CapturedFrame, FrameSurface};
+use zergvod_core::{
+    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec,
+    VideoTrackConfig,
+};
 
 use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter};
 use super::probe::{
@@ -1413,8 +1413,6 @@ fn mf_err(ctx: &'static str) -> impl FnOnce(windows::core::Error) -> EncodeError
 mod tests {
     use std::sync::Arc;
 
-    use zergvod_capture::win::WinGpuFrame;
-    use zergvod_core::{inspect_mp4, write_fast_start_mp4, PixelFormat};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -1424,6 +1422,8 @@ mod tests {
         D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use zergvod_capture::win::WinGpuFrame;
+    use zergvod_core::{inspect_mp4, write_fast_start_mp4, PixelFormat};
 
     use super::*;
 

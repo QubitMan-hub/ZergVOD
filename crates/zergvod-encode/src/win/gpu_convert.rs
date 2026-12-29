@@ -1,4 +1,3 @@
-use zergvod_core::{ColorSpace, HdrMode};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -26,6 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_UNORM,
     DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
+use zergvod_core::{ColorSpace, HdrMode};
 
 use crate::{fit_picture, EncodeError, EncodeResult};
 

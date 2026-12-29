@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tracing::{info, warn};
 use zergvod_core::{
     check_github_release, cleanup_stale_old_binary, default_clips_dir, default_config_path,
     download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, RecorderState,
@@ -23,7 +24,6 @@ use zergvod_hotkey::win::WinHotkeyService as HotkeyService;
 use zergvod_hotkey::{
     plan_combat_tolerant_registrations, HotkeyAction, KeyCombo, PlannedRegistration,
 };
-use tracing::{info, warn};
 
 use crate::http::LoopbackHttpServer;
 #[cfg(target_os = "linux")]
@@ -722,7 +722,8 @@ pub fn desktop_shortcut_path() -> Option<PathBuf> {
                 }
             }
         }
-        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Desktop").join("ZergVOD.lnk"))
+        std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Desktop").join("ZergVOD.lnk"))
     }
     #[cfg(target_os = "linux")]
     {

@@ -2,7 +2,6 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use zergvod_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 use tracing::{debug, warn};
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -23,6 +22,7 @@ use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULT
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use zergvod_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 
 use super::d3d::{create_shared_d3d11_device_for_monitor, SharedD3d11};
 use super::monitors::enumerate_monitors_with_handles;

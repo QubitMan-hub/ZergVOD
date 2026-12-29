@@ -38,6 +38,60 @@ pub struct Peaks {
     pub spikes: Vec<Spike>,
 }
 
+impl Peaks {
+    /// `levels` are loudness values (RMS, 0 to 1) at an even distance over the whole recording. `None`
+    /// if there is nothing to show.
+    pub fn from_levels(levels: &[f32], duration_secs: f64, source: &str) -> Option<Self> {
+        const BARS: usize = 160;
+        /// Two spikes closer than this are one engage.
+        const SPIKE_GAP_SECS: f64 = 12.0;
+        const MAX_SPIKES: usize = 12;
+        if levels.is_empty() || duration_secs < 2.0 {
+            return None;
+        }
+        let count = BARS.min(levels.len());
+        let mut bars: Vec<f64> = (0..count)
+            .map(|i| {
+                let part = &levels[i * levels.len() / count..(i + 1) * levels.len() / count];
+                let power: f64 = part.iter().map(|&l| f64::from(l) * f64::from(l)).sum();
+                (power / part.len() as f64).sqrt()
+            })
+            .collect();
+        let loudest = bars.iter().copied().fold(1e-6, f64::max);
+        for bar in &mut bars {
+            *bar = (*bar / loudest * 1_000.0).round() / 1_000.0;
+        }
+
+        let mut spikes: Vec<Spike> = Vec::new();
+        if loudest > 0.015 {
+            let mut sorted = bars.clone();
+            sorted.sort_by(f64::total_cmp);
+            let threshold = (sorted[count / 2].max(0.08) * 1.65).clamp(0.68, 0.92);
+            let is_top = |i: &usize| {
+                bars[*i] >= threshold && bars[*i] >= bars[i - 1] && bars[*i] >= bars[i + 1]
+            };
+            let mut tops: Vec<usize> = (1..count.saturating_sub(1)).filter(is_top).collect();
+            tops.sort_by(|a, b| bars[*b].total_cmp(&bars[*a]));
+            for i in tops {
+                let t = (i as f64 + 0.5) * duration_secs / count as f64;
+                let near = |s: &Spike| (s.t - t).abs() < SPIKE_GAP_SECS;
+                if spikes.len() < MAX_SPIKES && !spikes.iter().any(near) {
+                    spikes.push(Spike {
+                        t: (t * 10.0).round() / 10.0,
+                        v: bars[i] as f32,
+                    });
+                }
+            }
+            spikes.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        Some(Self {
+            source: source.to_string(),
+            bars: bars.into_iter().map(|bar| bar as f32).collect(),
+            spikes,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spike {
@@ -214,5 +268,23 @@ mod tests {
         assert_eq!(battles[0].deaths[0].by_guild, "Them");
         let talk: Vec<TalkSpan> = serde_json::from_str(r#"[[1.2,3.4,"You"]]"#).expect("talk");
         assert_eq!(talk[0], TalkSpan(1.2, 3.4, "You".into()));
+    }
+
+    #[test]
+    fn loud_calls_become_engage_spikes() {
+        // One minute at 10 values per second, with two bursts.
+        let mut levels = vec![0.027_f32; 600];
+        levels[145..155].fill(0.85);
+        levels[445..455].fill(0.79);
+        let peaks = Peaks::from_levels(&levels, 60.0, "Discord").expect("has sound");
+        assert_eq!((peaks.bars.len(), peaks.source.as_str()), (160, "Discord"));
+        assert_eq!(peaks.bars.iter().copied().fold(0.0, f32::max), 1.0);
+        let at: Vec<f64> = peaks.spikes.iter().map(|s| s.t).collect();
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!((at[0] - 15.0).abs() < 1.5 && (at[1] - 45.0).abs() < 1.5);
+
+        let quiet = Peaks::from_levels(&[0.001; 600], 60.0, "Mic").expect("bars");
+        assert!(quiet.spikes.is_empty());
+        assert!(Peaks::from_levels(&[], 60.0, "Mic").is_none());
     }
 }

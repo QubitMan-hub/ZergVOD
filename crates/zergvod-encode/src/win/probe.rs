@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use zergvod_core::VideoCodec;
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MFMediaType_Video, MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute,
@@ -9,6 +8,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
+use zergvod_core::VideoCodec;
 
 use crate::{EncodeError, EncodeResult, EncoderCapability};
 

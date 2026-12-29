@@ -74,8 +74,6 @@ fn config_from_v4(json: &Value) -> AppConfig {
     storage.limit_gb = small("StorageLimitGB").unwrap_or(storage.limit_gb);
     storage.session_keep_days = small("SessionKeepDays").unwrap_or(storage.session_keep_days);
     storage.min_free_gb = small("MinFreeGB").unwrap_or(storage.min_free_gb);
-    storage.shrink_old_sessions = flag("ShrinkOldSessions", false);
-    storage.shrink_after_days = small("ShrinkAfterDays").unwrap_or(storage.shrink_after_days);
 
     let audio = &mut cfg.audio;
     // Up to version 6 there was no choice, and every track was recorded.
@@ -321,7 +319,7 @@ mod tests {
                 "SystemGainDb":-3,"TrackGame":true,"TrackDiscord":false,"TrackTeamSpeak":true,
                 "TrackMic":false,"ClipSound":false,"ShowHud":false,"HudPosition":"bottom-left",
                 "PlayerName":"QubitMan","Server":"asia","StorageLimitGB":200,"SessionKeepDays":0,
-                "MinFreeGB":10,"ShrinkOldSessions":true,"FeatReview":false,"FeatSilver":true,
+                "MinFreeGB":10,"FeatReview":false,"FeatSilver":true,
                 "FeatWebhook":true,"WebhookUrl":"https://discord.com/api/webhooks/1/x",
                 "WebhookDeaths":false,"Activity":"mists","FirstRunDone":true,"ConfigVersion":11}"#,
         );
@@ -341,7 +339,7 @@ mod tests {
         assert!(!audio.mic_in_mix && !audio.track_discord && audio.track_teamspeak);
         assert_eq!(cfg.storage.limit_gb, 200);
         assert_eq!(cfg.storage.session_keep_days, 0);
-        assert!(cfg.storage.shrink_old_sessions && cfg.first_run_done);
+        assert!(cfg.first_run_done);
         let albion = &cfg.albion;
         assert_eq!(albion.player_name, "QubitMan");
         assert_eq!(albion.server, AlbionServer::Asia);

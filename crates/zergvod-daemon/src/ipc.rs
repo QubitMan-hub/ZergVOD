@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 use zergvod_core::{
     atomic_write_json, default_local_data_dir, repair_fmp4_in_place, sidecar_path_for_clip,
     AppConfig, RecorderState,
 };
 use zergvod_export::load_or_probe_sidecar;
 use zergvod_hotkey::HotkeyAction;
-use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
 
 use crate::engine::{generate_unique_media_path, LiveCaptureEngine, LiveEngineStatus};
 

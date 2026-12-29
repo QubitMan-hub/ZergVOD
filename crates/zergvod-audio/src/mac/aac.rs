@@ -127,7 +127,11 @@ extern "C" fn feed_pcm_frame(
             (*io_data).buffer.data_byte_size = 0;
             (*io_data).buffer.data = ptr::null_mut();
         }
-        return if state.is_eof { 0 } else { K_ZERGVOD_NO_MORE_DATA };
+        return if state.is_eof {
+            0
+        } else {
+            K_ZERGVOD_NO_MORE_DATA
+        };
     }
     state.consumed = true;
     let frames = (state.pcm.len() / AAC_CHANNELS) as u32;

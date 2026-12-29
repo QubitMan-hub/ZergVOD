@@ -1,7 +1,6 @@
 use std::sync::OnceLock;
 
 use bytes::Bytes;
-use zergvod_core::{AudioTrackConfig, BitstreamFormat, EncodedPacket, MediaKind};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFStartup, MFTEnumEx,
@@ -16,6 +15,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_VERSION,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use zergvod_core::{AudioTrackConfig, BitstreamFormat, EncodedPacket, MediaKind};
 
 use super::devices::ensure_com_mta;
 use crate::{AudioEncoder, AudioError, AudioResult};

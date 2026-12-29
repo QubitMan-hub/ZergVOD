@@ -41,8 +41,8 @@ pub use review::{
 };
 pub use ring::{EncodedPacketRing, ReplaySnapshot, RingStats};
 pub use sidecar::{
-    sidecar_path_for_clip, update_sidecar, CaptureModeKind, ClipKind, ClipSidecar, MarkerKind,
-    TimelineMarker, CURRENT_SIDECAR_VERSION,
+    recording_journal_path, sidecar_path_for_clip, update_sidecar, CaptureModeKind, ClipKind,
+    ClipSidecar, MarkerKind, TimelineMarker, CURRENT_SIDECAR_VERSION,
 };
 pub use state::RecorderState;
 pub use updater::{

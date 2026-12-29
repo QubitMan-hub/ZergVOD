@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use zergvod_core::{sidecar_path_for_clip, ClipSidecar};
 use serde::{Deserialize, Serialize};
+use zergvod_core::{sidecar_path_for_clip, ClipSidecar};
 
 use crate::trim::{load_or_probe_sidecar, probe_mp4, trim_clip};
 use crate::{plan_export, ExportError, ExportJob, ExportPlan, ExportPreset, ExportResult};

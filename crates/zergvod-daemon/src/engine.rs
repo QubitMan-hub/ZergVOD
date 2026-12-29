@@ -9,6 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 use zergvod_audio::{
     default_backend as default_audio_backend, AudioBackend, AudioCaptureStream, AudioEncoder,
     AudioSourceSpec, SoftKneeLimiter, TARGET_SAMPLE_RATE,
@@ -25,8 +27,6 @@ use zergvod_core::{
 };
 use zergvod_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 use zergvod_export::share::{audio_tracks_in_mix, unique_sibling_path, FULL_MIX_TRACK_NAME};
-use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
 
 /// Result returned when a real `.mp4` recording or replay clip has been written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -914,9 +914,9 @@ impl AudioRig {
             };
 
         // Game audio when a window is captured, otherwise everything the PC plays.
-        if cfg.audio.capture_system_mix || cfg.audio.capture_game_track {
+        {
             let excluded = app_hint(cap_backend, cfg.audio.excluded_app_hint.as_deref());
-            let per_app = if let Some(pid) = target_pid.filter(|_| cfg.audio.capture_game_track) {
+            let per_app = if let Some(pid) = target_pid.filter(|_| cfg.audio.track_game) {
                 Some((
                     AudioSourceSpec::ProcessLoopback {
                         pid,
@@ -956,8 +956,8 @@ impl AudioRig {
         }
 
         // Optional voice chat app on its own track (e.g. Discord / TeamSpeak).
-        if cfg.audio.capture_comms_track {
-            if let Some((app, pid)) = app_hint(cap_backend, cfg.audio.comms_app_hint.as_deref()) {
+        if cfg.audio.track_discord {
+            if let Some((app, pid)) = app_hint(cap_backend, Some("Discord")) {
                 if let Some(spec) = app_loopback_spec(&app, pid, true)
                     .filter(|_| target_pid.is_none() || target_pid != pid)
                 {
@@ -1480,65 +1480,63 @@ fn run_capture_session(
 
                     // Offload disk muxing + atomic rename + sidecar write onto a dedicated worker
                     // thread so the 60 fps capture loop NEVER freezes on slow HDDs or OneDrive sync.
-                    let spawn_res =
-                        thread::Builder::new()
-                            .name("zergvod-replay-mux".into())
-                            .spawn(move || {
-                                let mux = match write_fast_start_mp4_to_path(
-                                    &out_path,
-                                    &vcfg,
-                                    &acfgs,
-                                    &snap.packets,
-                                ) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        let _ = reply
-                                            .send(Err(format!("Cannot save the replay clip: {e}")));
-                                        return;
-                                    }
-                                };
-                                let size_bytes =
-                                    fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                                if size_bytes == 0 {
-                                    let _ = reply.send(Err("muxed replay file was empty".into()));
+                    let spawn_res = thread::Builder::new()
+                        .name("zergvod-replay-mux".into())
+                        .spawn(move || {
+                            let mux = match write_fast_start_mp4_to_path(
+                                &out_path,
+                                &vcfg,
+                                &acfgs,
+                                &snap.packets,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let _ = reply
+                                        .send(Err(format!("Cannot save the replay clip: {e}")));
                                     return;
                                 }
+                            };
+                            let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                            if size_bytes == 0 {
+                                let _ = reply.send(Err("muxed replay file was empty".into()));
+                                return;
+                            }
 
-                                let clip_start_us = snap.origin_pts_us;
-                                let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
-                                let clip_markers: Vec<TimelineMarker> = recent_markers
-                                    .iter()
-                                    .filter(|(abs_us, _)| {
-                                        *abs_us >= clip_start_us && *abs_us <= clip_end_us
-                                    })
-                                    .map(|(abs_us, m)| TimelineMarker {
-                                        t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
-                                        kind: m.kind,
-                                        label: m.label.clone(),
-                                    })
-                                    .collect();
-                                write_sidecar_for_output(
-                                    &out_path,
-                                    mux.duration_ms,
-                                    &vcfg,
-                                    &session_info,
-                                    &clip_markers,
-                                );
-                                info!(
-                                    path = %out_path.display(),
-                                    duration_ms = mux.duration_ms,
-                                    size_bytes,
-                                    "Saved Instant Replay clip from RAM ring"
-                                );
-                                let _ = reply.send(Ok(SavedMediaInfo {
-                                    file_name: file_name_of(&out_path),
-                                    path: out_path,
-                                    duration_ms: mux.duration_ms,
-                                    size_bytes,
-                                    markers_count: clip_markers.len(),
-                                    is_clip: true,
-                                }));
-                            });
+                            let clip_start_us = snap.origin_pts_us;
+                            let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
+                            let clip_markers: Vec<TimelineMarker> = recent_markers
+                                .iter()
+                                .filter(|(abs_us, _)| {
+                                    *abs_us >= clip_start_us && *abs_us <= clip_end_us
+                                })
+                                .map(|(abs_us, m)| TimelineMarker {
+                                    t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
+                                    kind: m.kind,
+                                    label: m.label.clone(),
+                                })
+                                .collect();
+                            write_sidecar_for_output(
+                                &out_path,
+                                mux.duration_ms,
+                                &vcfg,
+                                &session_info,
+                                &clip_markers,
+                            );
+                            info!(
+                                path = %out_path.display(),
+                                duration_ms = mux.duration_ms,
+                                size_bytes,
+                                "Saved Instant Replay clip from RAM ring"
+                            );
+                            let _ = reply.send(Ok(SavedMediaInfo {
+                                file_name: file_name_of(&out_path),
+                                path: out_path,
+                                duration_ms: mux.duration_ms,
+                                size_bytes,
+                                markers_count: clip_markers.len(),
+                                is_clip: true,
+                            }));
+                        });
                     // The reply channel went into the closure, so the caller gets an error too.
                     match spawn_res {
                         Ok(writer) => ctx.add_writer(writer),
@@ -1812,6 +1810,12 @@ fn resolve_capture_target(
             None,
             None,
         ),
+        CaptureTargetConfig::AutoAlbion => {
+            let window = CaptureTargetConfig::Window {
+                title_hint: "Albion-Online.exe".into(),
+            };
+            return resolve_capture_target(cap_backend, &window);
+        }
         CaptureTargetConfig::Window { title_hint } => {
             // Never record the whole screen instead: it can show things meant to stay private.
             let windows = cap_backend.enumerate_windows().map_err(|e| e.to_string())?;

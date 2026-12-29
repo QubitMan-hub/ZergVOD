@@ -9,6 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 use zergvod_audio::default_backend as default_audio_backend;
 use zergvod_capture::default_backend as default_capture_backend;
 use zergvod_core::{
@@ -21,8 +23,6 @@ use zergvod_export::{
     execute_share, load_or_probe_sidecar, reveal_in_file_manager, share::unique_sibling_path,
     trim_clip, ExportJob, ShareRequest, ShareTarget,
 };
-use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 use crate::engine::{free_disk_bytes, release_unused_memory};
 use crate::ipc::{constant_time_eq, DaemonRuntime, IpcCommand};
@@ -512,7 +512,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 &mut state.library.lock(),
             );
             let total_bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
-            let max_gb = state.config.lock().retention_max_gb;
+            let max_gb = state.config.lock().storage.limit_gb;
             write_json_response(
                 &mut stream,
                 200,
@@ -1593,10 +1593,10 @@ fn percent_decode(s: &str) -> String {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use tempfile::tempdir;
     use zergvod_core::{
         write_fast_start_mp4_to_path, BitstreamFormat, EncodedPacket, MediaKind, VideoTrackConfig,
     };
-    use tempfile::tempdir;
 
     fn http_get(port: u16, req: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect http");

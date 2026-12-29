@@ -29,7 +29,10 @@ fn main() {
             res.set_icon(icon_path);
         }
         res.set("ProductName", "ZergVOD");
-        res.set("FileDescription", "ZergVOD Zero-Copy Screen & Game Recorder");
+        res.set(
+            "FileDescription",
+            "ZergVOD Zero-Copy Screen & Game Recorder",
+        );
         let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="@VERSION@.0" processorArchitecture="*" name="ZergVOD" type="win32"/>

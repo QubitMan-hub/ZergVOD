@@ -20,7 +20,7 @@ const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
 const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
 const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
-const ZERGVOD_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"ZERGVOD");
+const ZERGVOD_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"ZVOD");
 
 // Carbon modifier masks
 const CMD_KEY: u32 = 1 << 8;

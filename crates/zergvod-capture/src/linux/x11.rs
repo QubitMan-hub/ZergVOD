@@ -3,7 +3,6 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zergvod_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
@@ -12,6 +11,7 @@ use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, MapState};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use zergvod_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 
 use super::displays::enumerate_linux_monitors;
 use crate::{

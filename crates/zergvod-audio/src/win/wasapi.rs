@@ -5,7 +5,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use zergvod_core::shared_monotonic_us;
 use tracing::{debug, warn};
 use windows::core::{implement, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -28,6 +27,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use zergvod_core::shared_monotonic_us;
 
 use super::devices::{ensure_com_mta, extensible, extract_channel_mask};
 use crate::dsp::{

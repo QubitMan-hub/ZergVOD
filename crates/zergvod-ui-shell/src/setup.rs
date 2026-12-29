@@ -9,13 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use zergvod_core::updater::download_webview2_setup;
-use zergvod_core::{
-    check_media_parts, default_local_data_dir, load_or_init_config, save_config_atomic,
-};
-use zergvod_daemon::runner::{
-    default_data_paths, hand_over_to_installed, set_desktop_shortcut, wants_desktop_shortcut,
-};
 use windows::core::{s, w, BOOL, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -30,6 +23,13 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, LoadIconW, SendMessageW, SetForegroundWindow, IDCANCEL, SW_HIDE, SW_SHOWNORMAL,
+};
+use zergvod_core::updater::download_webview2_setup;
+use zergvod_core::{
+    check_media_parts, default_local_data_dir, load_or_init_config, save_config_atomic,
+};
+use zergvod_daemon::runner::{
+    default_data_paths, hand_over_to_installed, set_desktop_shortcut, wants_desktop_shortcut,
 };
 
 // The WebView2 part needs it. Test programs do not get it from anywhere else.

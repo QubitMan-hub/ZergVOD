@@ -1,0 +1,19 @@
+[package]
+name = "zergvod-albion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zergvod-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

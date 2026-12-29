@@ -22,10 +22,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use tracing_subscriber::filter::LevelFilter;
 use zergvod_core::cleanup_stale_old_binary;
 use zergvod_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit};
 use zergvod_ui_shell::{assemble_embedded_html, assert_ui_invariants, run_ui_window};
-use tracing_subscriber::filter::LevelFilter;
 
 fn main() -> ExitCode {
     enable_per_monitor_v2_dpi();

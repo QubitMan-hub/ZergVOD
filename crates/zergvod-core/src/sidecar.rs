@@ -271,6 +271,12 @@ impl ClipSidecar {
     }
 }
 
+/// Written next to a recording while it runs: a sidecar with everything known so far. A leftover one
+/// marks a recording that a crash cut off.
+pub fn recording_journal_path(clip: &Path) -> PathBuf {
+    clip.with_extension("recording.json")
+}
+
 /// Changes the sidecar of `clip` on disk. Titles come from the window while a review is still being
 /// written by another thread, so all changes go through here, one at a time.
 pub fn update_sidecar(

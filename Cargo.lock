@@ -3526,6 +3526,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zergvod-albion"
+version = "5.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "zergvod-core",
+]
+
+[[package]]
 name = "zergvod-app"
 version = "5.0.0"
 dependencies = [
@@ -3599,6 +3611,7 @@ dependencies = [
  "tracing",
  "windows 0.61.3",
  "zbus",
+ "zergvod-albion",
  "zergvod-audio",
  "zergvod-capture",
  "zergvod-core",

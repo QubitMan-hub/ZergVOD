@@ -7,6 +7,7 @@ members = [
     "crates/zergvod-audio",
     "crates/zergvod-hotkey",
     "crates/zergvod-export",
+    "crates/zergvod-albion",
     "crates/zergvod-daemon",
     "crates/zergvod-ui-shell",
     "crates/zergvod-app",
@@ -43,6 +44,7 @@ zergvod-core = { path = "crates/zergvod-core" }
 zergvod-capture = { path = "crates/zergvod-capture" }
 zergvod-encode = { path = "crates/zergvod-encode" }
 zergvod-export = { path = "crates/zergvod-export" }
+zergvod-albion = { path = "crates/zergvod-albion" }
 zergvod-audio = { path = "crates/zergvod-audio" }
 zergvod-hotkey = { path = "crates/zergvod-hotkey" }
 

@@ -9,6 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::{Fullscreen, Icon, WindowBuilder};
+use wry::{WebContext, WebViewBuilder};
 use zergvod_core::{default_local_data_dir, load_or_init_config};
 pub use zergvod_daemon::http::assemble_embedded_html;
 use zergvod_daemon::http::LoopbackHttpServer;
@@ -17,11 +22,6 @@ use zergvod_daemon::runner::{
     default_data_paths, focus_existing_ui_window, register_ui_window_hwnd, show_in_open_window,
     UiSingleInstanceGuard,
 };
-use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Fullscreen, Icon, WindowBuilder};
-use wry::{WebContext, WebViewBuilder};
 
 #[cfg(target_os = "windows")]
 pub mod setup;
@@ -138,7 +138,10 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
             } else {
                 "ZergVOD needs WebKit (package libwebkit2gtk-4.1). Install it and start ZergVOD again."
             };
-            show_fatal_error("ZergVOD cannot open its window", &format!("{err}\n\n{help}"));
+            show_fatal_error(
+                "ZergVOD cannot open its window",
+                &format!("{err}\n\n{help}"),
+            );
             return ExitCode::FAILURE;
         }
     };

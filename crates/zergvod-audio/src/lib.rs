@@ -6,9 +6,9 @@ pub mod mac;
 #[cfg(target_os = "windows")]
 pub mod win;
 
-use zergvod_core::{AudioTrackConfig, EncodedPacket};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zergvod_core::{AudioTrackConfig, EncodedPacket};
 
 pub use dsp::{
     classify_speaker_layout, AdaptiveMicGate, BurstJitterTracker, ChannelDownmixer,

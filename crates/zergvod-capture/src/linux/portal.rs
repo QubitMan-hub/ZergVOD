@@ -4,11 +4,11 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zergvod_core::atomic_write_json;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zergvod_core::atomic_write_json;
 
 use crate::{CaptureError, CaptureResult};
 

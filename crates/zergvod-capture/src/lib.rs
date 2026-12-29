@@ -8,8 +8,8 @@ pub mod win;
 use std::any::Any;
 use std::sync::Arc;
 
-use zergvod_core::{ColorSpace, PixelFormat};
 use thiserror::Error;
+use zergvod_core::{ColorSpace, PixelFormat};
 
 /// Capture backend errors.
 #[derive(Debug, Error)]

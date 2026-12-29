@@ -1200,8 +1200,8 @@ fn expand_sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zergvod_core::{inspect_mp4, write_fast_start_mp4_to_path};
     use tempfile::tempdir;
+    use zergvod_core::{inspect_mp4, write_fast_start_mp4_to_path};
 
     fn job() -> ExportJob {
         ExportJob::default()

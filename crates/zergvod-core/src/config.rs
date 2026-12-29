@@ -235,9 +235,6 @@ pub struct StorageConfig {
     pub session_keep_days: u32,
     /// A session stops below this much free space, in units of 1024^3 bytes.
     pub min_free_gb: u32,
-    /// Makes old sessions smaller while the PC is idle.
-    pub shrink_old_sessions: bool,
-    pub shrink_after_days: u32,
 }
 
 impl Default for StorageConfig {
@@ -246,8 +243,6 @@ impl Default for StorageConfig {
             limit_gb: 0,
             session_keep_days: 14,
             min_free_gb: 5,
-            shrink_old_sessions: false,
-            shrink_after_days: 7,
         }
     }
 }
