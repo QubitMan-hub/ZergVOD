@@ -157,11 +157,7 @@ impl ClipSidecar {
         });
         let fights = self.review.iter().flat_map(|r| &r.fights).map(|f| Chapter {
             t: f.t.max(0.0),
-            title: if f.kill {
-                format!("Kill: {}", f.who)
-            } else {
-                format!("Death: {}", f.who)
-            },
+            title: f.title(),
         });
         let mut chapters: Vec<Chapter> = markers.chain(fights).collect();
         chapters.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -393,13 +389,7 @@ mod tests {
         let titles: Vec<String> = sc.chapters().into_iter().map(|c| c.title).collect();
         assert_eq!(
             titles,
-            [
-                "Start",
-                "Marker 1",
-                "Kill: Bob",
-                "Engage",
-                "Death: Killed by Al"
-            ]
+            ["Start", "Marker 1", "Kill: Bob", "Engage", "Death: by Al"]
         );
 
         let part = sc.part("part.mp4", 30_000, 60_000);

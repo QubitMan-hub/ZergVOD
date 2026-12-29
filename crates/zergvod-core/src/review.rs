@@ -169,6 +169,22 @@ pub struct Fight {
     pub comms: Vec<String>,
 }
 
+impl Fight {
+    /// `Kill: Solo (12,345 fame)` or `Death: by Gank +5`.
+    pub fn title(&self) -> String {
+        if !self.kill {
+            let who = self.who.strip_prefix("Killed ").unwrap_or(&self.who);
+            return format!("Death: {who}");
+        }
+        let last = self.sub.rsplit(" \u{b7} ").next().unwrap_or_default();
+        let fame = last.strip_suffix(" fame");
+        match fame.filter(|n| n.chars().all(|c| c.is_ascii_digit() || c == ',')) {
+            Some(n) => format!("Kill: {} ({n} fame)", self.who),
+            None => format!("Kill: {}", self.who),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fighter {

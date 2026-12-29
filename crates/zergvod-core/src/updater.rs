@@ -1,9 +1,8 @@
-//! Zero-dependency pure-Rust SHA-256 + GitHub Releases atomic auto-updater.
+//! SHA-256 and the updater for GitHub Releases.
 //!
-//! Security & reliability guarantees:
-//! - Enforces HTTPS TLS 1.2+ (`--proto =https --tlsv1.2`) against GitHub Releases.
-//! - Verifies the downloaded artifact against the exact SHA-256 digest published in
-//!   `SHA256SUMS.txt` before touching the installed binary.
+//! - Only HTTPS with TLS 1.2 or later, and only GitHub's own hosts.
+//! - `SHA256SUMS.txt` has to be signed with ZergVOD's key (`signature`), and the download has to
+//!   match it, before the installed program is touched.
 //! - Uses atomic swap + rollback without requiring the user to manually kill the app:
 //!   - Windows: renames running `ZergVOD.exe` -> `ZergVOD.exe.old`, moves verified `ZergVOD.exe.new` ->
 //!     `ZergVOD.exe`, spawns the updated binary (which deletes `ZergVOD.exe.old` on startup), and
@@ -19,8 +18,11 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::signature::verify_bytes;
+
 pub const DEFAULT_GITHUB_REPO: &str = "QubitMan-hub/ZergVOD";
 pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
@@ -39,6 +41,9 @@ pub enum UpdateError {
 
     #[error("SHA-256 digest missing for asset '{0}' in SHA256SUMS.txt")]
     MissingDigest(String),
+
+    #[error("this release is not signed by ZergVOD, so it was not installed")]
+    NotSigned,
 
     #[error("SHA-256 verification failed for '{asset}': expected {expected}, got {actual}")]
     DigestMismatch {
@@ -82,6 +87,7 @@ pub struct UpdateCheckReport {
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
     pub checksums_url: Option<String>,
+    pub signature_url: Option<String>,
     pub asset_size_bytes: Option<u64>,
     pub notes_summary: String,
 }
@@ -379,8 +385,7 @@ impl Sha256 {
 }
 
 /// Computes lowercase hex SHA-256 digest of a byte slice.
-#[cfg(test)]
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize_hex()
@@ -433,20 +438,10 @@ pub fn evaluate_release(
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(&want_asset));
-    let checksums = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(SHA256SUMS_ASSET_NAME));
-
-    let notes_summary = release
-        .body
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .unwrap_or("New release available on GitHub.")
-        .chars()
-        .take(180)
-        .collect();
+    let url_of = |name: &str| {
+        let asset = release.assets.iter().find(|a| a.name == name);
+        asset.map(|a| a.browser_download_url.clone())
+    };
 
     UpdateCheckReport {
         current_version: current_version.to_string(),
@@ -455,15 +450,47 @@ pub fn evaluate_release(
         release_url: release.html_url.clone(),
         asset_name: asset.map(|a| a.name.clone()),
         asset_url: asset.map(|a| a.browser_download_url.clone()),
-        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        checksums_url: url_of(SHA256SUMS_ASSET_NAME),
+        signature_url: url_of(SIGNATURE_ASSET_NAME),
         asset_size_bytes: asset.map(|a| a.size),
-        notes_summary,
+        notes_summary: summarize_notes(&release.body),
     }
+}
+
+/// The first lines of the release notes as plain text, up to the part about checksums.
+fn summarize_notes(body: &str) -> String {
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_start_matches(['#', '-', '*', ' ', '\t']).trim();
+        let line = line.replace(['*', '`'], "");
+        let lower = line.to_lowercase();
+        if ["sha-256", "sha256", "check your copy"]
+            .iter()
+            .any(|end| lower.starts_with(end))
+        {
+            break;
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        if lines.len() == 6 {
+            break;
+        }
+    }
+    let text = lines.join("\n");
+    if text.chars().count() <= 360 {
+        return text;
+    }
+    text.chars().take(357).chain("...".chars()).collect()
 }
 
 /// Queries GitHub Releases latest endpoint for `repo` (default `QubitMan-hub/ZergVOD`).
 pub fn check_github_release(repo: &str, current_version: &str) -> UpdateResult<UpdateCheckReport> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    // For tests of the updater. What it leads to still has to be signed.
+    let url = std::env::var("ZERGVOD_UPDATE_API")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| format!("https://api.github.com/repos/{repo}/releases/latest"));
     let raw = https_get_bytes(&url)?;
     let release: GitHubRelease = serde_json::from_slice(&raw).map_err(|e| {
         UpdateError::InvalidMetadata(format!("GitHub release JSON parse error: {e}"))
@@ -632,7 +659,12 @@ pub fn download_verify_and_apply_update(
         return Err(UpdateError::MissingDigest(asset_name));
     };
 
+    let signature_url = report.signature_url.clone().ok_or(UpdateError::NotSigned)?;
     let manifest_bytes = https_get_bytes(&checksums_url)?;
+    let signature = https_get_bytes(&signature_url)?;
+    if !verify_bytes(&manifest_bytes, &String::from_utf8_lossy(&signature)) {
+        return Err(UpdateError::NotSigned);
+    }
     let manifest_text = String::from_utf8_lossy(&manifest_bytes);
     let expected_sha = lookup_sha256_in_manifest(&manifest_text, &asset_name)
         .ok_or_else(|| UpdateError::MissingDigest(asset_name.clone()))?;
@@ -995,7 +1027,7 @@ mod tests {
         let release = GitHubRelease {
             tag_name: "v0.2.0".into(),
             html_url: "https://github.com/QubitMan-hub/ZergVOD/releases/tag/v0.2.0".into(),
-            body: "# ZergVOD 0.2.0\nFaster replay saves and native packaging.".into(),
+            body: "# ZergVOD 0.2.0\n\n- **Faster** saves\n## Check your copy\nabc".into(),
             assets: vec![
                 ReleaseAsset {
                     name: "ZergVOD.exe".into(),
@@ -1019,6 +1051,8 @@ mod tests {
         assert!(win.update_available);
         assert_eq!(win.asset_name.as_deref(), Some("ZergVOD.exe"));
         assert!(win.checksums_url.is_some());
+        assert!(win.signature_url.is_none(), "so it is never installed");
+        assert_eq!(win.notes_summary, "ZergVOD 0.2.0\nFaster saves");
 
         let mac = evaluate_release("0.1.0", &release, "macos", "aarch64");
         assert!(mac.update_available);

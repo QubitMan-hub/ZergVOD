@@ -1,4 +1,4 @@
-//! The first start on Windows: installs what this PC is missing and asks for the Desktop icon.
+//! The first start on Windows: installs what this PC is missing.
 //!
 //! These are plain Windows dialogs, because the part that shows ZergVOD's own window can be missing.
 
@@ -16,21 +16,17 @@ use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject,
 use windows::Win32::UI::Controls::{
     TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS,
     TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
-    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_SIZE_TO_CONTENT, TDF_USE_HICON_MAIN,
-    TDF_VERIFICATION_FLAG_CHECKED, TDM_CLICK_BUTTON, TDM_SET_PROGRESS_BAR_MARQUEE, TDN_CREATED,
-    TDN_TIMER,
+    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_SIZE_TO_CONTENT, TDF_USE_HICON_MAIN, TDM_CLICK_BUTTON,
+    TDM_SET_PROGRESS_BAR_MARQUEE, TDN_CREATED, TDN_TIMER,
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, LoadIconW, SendMessageW, SetForegroundWindow, IDCANCEL, SW_HIDE, SW_SHOWNORMAL,
 };
 use zergvod_core::updater::download_webview2_setup;
-use zergvod_core::{
-    check_media_parts, default_local_data_dir, load_or_init_config, save_config_atomic,
-};
-use zergvod_daemon::runner::{
-    default_data_paths, hand_over_to_installed, set_desktop_shortcut, wants_desktop_shortcut,
-};
+use zergvod_core::{check_media_parts, default_local_data_dir, load_or_init_config};
+use zergvod_daemon::desktop::hand_over_to_installed;
+use zergvod_daemon::runtime::Paths;
 
 // The WebView2 part needs it. Test programs do not get it from anywhere else.
 #[link(name = "advapi32")]
@@ -40,10 +36,11 @@ const TITLE: PCWSTR = w!("ZergVOD setup");
 const GO: i32 = 100;
 const NOT_NOW: i32 = 101;
 
-/// Runs when the user opens `ZergVOD.exe`. `false` if this process has nothing more to do: the
-/// installed ZergVOD took over, or the user closed the setup.
-pub fn run() -> bool {
-    if hand_over_to_installed() {
+/// Runs when the user opens `ZergVOD.exe`, and after an update from version 4, which had another
+/// window. `false` if this process has nothing more to do: the installed ZergVOD took over, or the
+/// user closed the setup.
+pub fn run(after_update: bool) -> bool {
+    if !after_update && hand_over_to_installed() {
         return false;
     }
     // The user opened ZergVOD twice. One setup is enough.
@@ -51,33 +48,20 @@ pub fn run() -> bool {
         let _ = unsafe { SetForegroundWindow(setup) };
         return false;
     }
-    let (_, config_path) = default_data_paths();
-    let first_start = !config_path.exists();
+    let config_path = Paths::of_user().config;
     let needs_webview = wry::webview_version().is_err();
-    if !first_start && !needs_webview {
+    let needs_media = !config_path.exists() && check_media_parts().is_err();
+    if !needs_webview && !needs_media {
         return true;
     }
-    let needs_media = check_media_parts().is_err();
-    let offer_icon = first_start && wants_desktop_shortcut();
-    if !needs_webview && !needs_media && !offer_icon {
-        return true;
-    }
-
-    let text = setup_text(needs_webview, needs_media);
-    let buttons: &[_] = if needs_webview || needs_media {
-        &[(GO, "Install"), (NOT_NOW, "Not now")]
-    } else {
-        &[(GO, "Start ZergVOD")]
-    };
     let answer = dialog(&Page {
         headline: "Set up ZergVOD",
-        text: &text,
-        buttons,
-        checkbox: offer_icon.then_some("Add ZergVOD to the Desktop"),
+        text: &setup_text(needs_webview, needs_media),
+        buttons: &[(GO, "Install"), (NOT_NOW, "Not now")],
         done: None,
     });
     match answer {
-        Some((GO, wants_icon)) => {
+        Some(GO) => {
             if needs_webview {
                 match with_progress("Installing WebView2", install_webview) {
                     Some(Ok(())) => {}
@@ -88,20 +72,14 @@ pub fn run() -> bool {
                     None => return false,
                 }
             }
-            let icon_failed = wants_icon && set_desktop_shortcut(true).is_err();
-            if let Ok(outcome) = load_or_init_config(&config_path) {
-                let mut cfg = outcome.into_config();
-                // ZergVOD's window offers it again after a failure.
-                cfg.desktop_shortcut_prompt_dismissed |= offer_icon && !icon_failed;
-                let _ = save_config_atomic(&config_path, &cfg);
-            }
             if needs_media {
+                // From now on the media parts are not asked for again.
+                let _ = load_or_init_config(&config_path);
                 add_media_parts();
-                return false;
             }
-            !hand_over_to_installed()
+            !needs_media
         }
-        Some((NOT_NOW, _)) => !needs_webview,
+        Some(NOT_NOW) => !needs_webview,
         Some(_) => false,
         // No dialogs on this PC. The window says what is missing.
         None => true,
@@ -110,9 +88,6 @@ pub fn run() -> bool {
 
 fn setup_text(needs_webview: bool, needs_media: bool) -> String {
     let mut text = "ZergVOD runs in the tray, next to the clock.\n\n".to_string();
-    if !needs_webview && !needs_media {
-        return text + "This PC has everything it needs.";
-    }
     text += "This PC still needs:\n";
     if needs_webview {
         text += "\u{2022} WebView2, which shows the ZergVOD window\n";
@@ -142,7 +117,6 @@ fn with_progress<T: Send + 'static>(
         headline,
         text: "This can take a few minutes.",
         buttons: &[],
-        checkbox: None,
         done: Some(&done),
     });
     if shown.is_some() && !done.load(Ordering::Acquire) {
@@ -240,7 +214,6 @@ fn say(headline: &str, text: &str) {
         headline,
         text,
         buttons: &[(GO, "OK")],
-        checkbox: None,
         done: None,
     });
 }
@@ -250,14 +223,12 @@ struct Page<'a> {
     text: &'a str,
     /// Their numbers and labels. The first one is chosen with Enter.
     buttons: &'a [(i32, &'a str)],
-    /// Ticked at first.
-    checkbox: Option<&'a str>,
     /// Shows that work goes on, with a Cancel button, until this is set.
     done: Option<&'a AtomicBool>,
 }
 
-/// Returns the chosen button and whether the box is ticked. `None` if Windows shows no dialog.
-fn dialog(page: &Page) -> Option<(i32, bool)> {
+/// Returns the chosen button. `None` if Windows shows no dialog.
+fn dialog(page: &Page) -> Option<i32> {
     type TaskDialogIndirect = unsafe extern "system" fn(
         *const TASKDIALOGCONFIG,
         *mut i32,
@@ -267,7 +238,6 @@ fn dialog(page: &Page) -> Option<(i32, bool)> {
 
     let headline = HSTRING::from(page.headline);
     let text = HSTRING::from(page.text);
-    let checkbox = page.checkbox.map(HSTRING::from);
     let labels: Vec<_> = page.buttons.iter().map(|b| HSTRING::from(b.1)).collect();
     let buttons: Vec<_> = page
         .buttons
@@ -280,13 +250,10 @@ fn dialog(page: &Page) -> Option<(i32, bool)> {
         .collect();
 
     let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
-    if checkbox.is_some() {
-        flags |= TDF_VERIFICATION_FLAG_CHECKED;
-    }
     if page.done.is_some() {
         flags |= TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER;
     }
-    let (mut chosen, mut ticked) = (0, BOOL(0));
+    let mut chosen = 0;
     unsafe {
         // Only version 6 has this function (see the manifest in `zergvod-app/build.rs`). Test programs
         // have no manifest and would not start with a normal import.
@@ -315,20 +282,18 @@ fn dialog(page: &Page) -> Option<(i32, bool)> {
             cButtons: buttons.len() as u32,
             pButtons: buttons.as_ptr(),
             nDefaultButton: page.buttons.first().map_or(0, |b| b.0),
-            pszVerificationText: checkbox
-                .as_ref()
-                .map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
             pfCallback: page.done.is_some().then_some(close_when_done),
             lpCallbackData: page
                 .done
                 .map_or(0, |done| std::ptr::from_ref(done) as isize),
             ..Default::default()
         };
-        show(&config, &mut chosen, std::ptr::null_mut(), &mut ticked)
+        let null = std::ptr::null_mut();
+        show(&config, &mut chosen, null, std::ptr::null_mut())
             .ok()
             .ok()?;
     }
-    Some((chosen, ticked.as_bool()))
+    Some(chosen)
 }
 
 unsafe extern "system" fn close_when_done(
@@ -365,7 +330,7 @@ mod tests {
                 text.contains("Media Feature Pack"),
             )
         };
-        for (webview, media) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (webview, media) in [(true, false), (false, true), (true, true)] {
             assert_eq!(names(webview, media), (webview, media));
         }
     }

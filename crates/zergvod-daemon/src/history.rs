@@ -12,8 +12,8 @@ use std::thread;
 use bytes::Bytes;
 use tracing::warn;
 use zergvod_core::{
-    AudioTrackConfig, BitstreamFormat, EncodedPacket, MediaKind, ReplaySnapshot, TimelineMarker,
-    VideoTrackConfig,
+    AudioTrackConfig, BitstreamFormat, EncodedPacket, MarkerKind, MediaKind, ReplaySnapshot,
+    TimelineMarker, VideoTrackConfig,
 };
 
 use crate::saving::{
@@ -36,6 +36,7 @@ pub(crate) struct PastClip {
     pub from_unix_ms: i64,
     pub to_unix_ms: i64,
     pub path: PathBuf,
+    pub marker: Option<(i64, String)>,
     pub activity: Option<String>,
     pub save: RunningSave,
     pub reply: SaveReply,
@@ -292,10 +293,20 @@ impl Store {
         let to_pts = |unix_ms: i64| (unix_ms - footage.info.base_unix_ms) * 1_000;
         let cut = ReplaySnapshot::cut(packets, to_pts(from), to_pts(to))
             .map_err(|_| TOO_LONG_AGO.to_string())?;
+        let own = clip.marker.clone().map(|(at, label)| {
+            let marker = TimelineMarker {
+                t_ms: 0,
+                kind: MarkerKind::Manual,
+                label: Some(label),
+            };
+            (at, marker)
+        });
         let markers = self
             .markers
             .iter()
-            .map(|(at, marker)| (to_pts(*at), marker.clone()))
+            .cloned()
+            .chain(own)
+            .map(|(at, marker)| (to_pts(at), marker))
             .collect();
         Ok((footage, cut, markers))
     }
@@ -361,7 +372,7 @@ mod tests {
     use super::*;
     use crate::saving::tests::{test_frame, test_session, test_video};
     use crate::saving::{SaveResult, Saves};
-    use zergvod_core::{sidecar_path_for_clip, ClipSidecar, MarkerKind};
+    use zergvod_core::{sidecar_path_for_clip, ClipSidecar};
 
     fn save(history: &History, from: i64, to: i64, path: PathBuf) -> SaveResult {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -369,6 +380,7 @@ mod tests {
             from_unix_ms: from,
             to_unix_ms: to,
             path,
+            marker: Some((from + 5_000, "Kill: Al".into())),
             activity: None,
             save: Saves::default().begin(),
             reply,
@@ -412,7 +424,8 @@ mod tests {
         assert_eq!(saved.duration_ms, 33_000, "from the keyframe before");
         let sidecar = ClipSidecar::load(&sidecar_path_for_clip(&saved.path)).expect("sidecar");
         assert_eq!(sidecar.start_unix_ms, at(300));
-        assert_eq!(sidecar.markers[0].t_ms, 1_000);
+        let marks: Vec<_> = sidecar.markers.iter().map(|m| m.t_ms).collect();
+        assert_eq!(marks, [1_000, 5_200], "the user's and the one of the kill");
 
         let second = save(&history, at(690), at(705), clip("second.mp4")).expect("saved");
         assert_eq!(second.duration_ms, 5_000, "only the later session");

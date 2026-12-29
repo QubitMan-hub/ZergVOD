@@ -16,7 +16,7 @@ use zergvod_core::{
     CaptureModeKind, ClipKind, ClipSidecar, EncodedPacket, Fmp4Writer, Peaks, ReplaySnapshot,
     TalkSpan, TimelineMarker, VideoTrackConfig,
 };
-use zergvod_export::share::unique_sibling_path;
+use zergvod_export::unique_sibling_path;
 
 /// Result returned when a real `.mp4` recording or replay clip has been written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,7 +343,6 @@ pub(crate) fn file_name_of(path: &Path) -> String {
 }
 
 /// Free space for this user on the drive that holds `dir`. `None` when unknown.
-/// shortcut: Windows only, elsewhere a full disk is noticed when a write fails.
 pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
     #[cfg(target_os = "windows")]
     {
@@ -360,10 +359,20 @@ pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
         }
         Some(free)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        let _ = dir;
-        None
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: statvfs fills the whole struct when it returns 0.
+        let stats = unsafe {
+            if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stats.assume_init()
+        };
+        #[allow(clippy::unnecessary_cast)] // The types differ between systems.
+        Some(stats.f_bavail as u64 * stats.f_frsize as u64)
     }
 }
 
@@ -523,7 +532,6 @@ pub(crate) mod tests {
         assert_eq!(sidecar.markers[0].t_ms, 250);
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn free_space_is_known_for_a_folder() {
         assert!(free_disk_bytes(&std::env::temp_dir()).is_some_and(|b| b > 0));

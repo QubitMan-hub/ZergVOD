@@ -273,10 +273,7 @@ pub struct AppConfig {
     pub output_dir: Option<PathBuf>,
     pub storage: StorageConfig,
     pub check_updates: bool,
-    pub launch_at_startup: bool,
     pub first_run_done: bool,
-    /// Set once the user either adds or dismisses the first-run Desktop shortcut prompt.
-    pub desktop_shortcut_prompt_dismissed: bool,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
     pub albion: AlbionConfig,
@@ -304,9 +301,7 @@ impl Default for AppConfig {
             output_dir: None,
             storage: StorageConfig::default(),
             check_updates: true,
-            launch_at_startup: false,
             first_run_done: false,
-            desktop_shortcut_prompt_dismissed: false,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
             albion: AlbionConfig::default(),
@@ -379,6 +374,19 @@ pub fn default_local_data_dir() -> PathBuf {
         return PathBuf::from(state).join("zergvod");
     }
     default_config_dir()
+}
+
+/// Where stats, prices and caches live. On Linux that is not `default_local_data_dir`, which is
+/// emptied at every sign-out there.
+pub fn persistent_data_dir() -> PathBuf {
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        let set = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let usual = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share"));
+        if let Some(data) = set.filter(|dir| dir.is_absolute()).or_else(usual) {
+            return data.join("zergvod");
+        }
+    }
+    default_local_data_dir()
 }
 
 pub fn default_config_path() -> PathBuf {

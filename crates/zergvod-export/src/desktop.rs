@@ -47,17 +47,31 @@ pub fn open_url(url: &str) -> ExportResult<()> {
     if !url.starts_with("https://") {
         return Err(ExportError::Failed("Not a web address".into()));
     }
+    open(std::ffi::OsStr::new(url));
+    Ok(())
+}
+
+/// Opens a file with the program that the user chose for its kind.
+pub fn open_file(path: &Path) -> ExportResult<()> {
+    if !path.is_file() {
+        return Err(ExportError::Failed("This file is gone".into()));
+    }
+    open(path.as_os_str());
+    Ok(())
+}
+
+fn open(target: &std::ffi::OsStr) {
     #[cfg(target_os = "windows")]
     {
         use windows::core::{w, HSTRING, PCWSTR};
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let url = HSTRING::from(url);
+        let target = HSTRING::from(target);
         unsafe {
             ShellExecuteW(
                 None,
                 w!("open"),
-                PCWSTR(url.as_ptr()),
+                PCWSTR(target.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
@@ -66,13 +80,12 @@ pub fn open_url(url: &str) -> ExportResult<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = Command::new("open").arg(target).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(target).spawn();
     }
-    Ok(())
 }
 
 /// Copies a file path to the OS clipboard as a native file drop (`CF_HDROP` on Windows)

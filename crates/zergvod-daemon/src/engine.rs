@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use zergvod_albion::activity;
 use zergvod_audio::default_backend as default_audio_backend;
 use zergvod_capture::{
     default_backend as default_capture_backend, desktop_picks_screen, find_albion_window,
@@ -202,7 +203,7 @@ impl LiveCaptureEngine {
         {
             let guard = self.worker.lock();
             let Some(handle) = guard.as_ref() else {
-                return Err("Turn on Instant Replay or start a recording first".to_string());
+                return Err(REPLAY_OFF.to_string());
             };
             handle
                 .tx
@@ -228,7 +229,7 @@ impl LiveCaptureEngine {
     ) -> Result<PathBuf, String> {
         let _lifecycle = self.lifecycle.lock();
         if self.status.lock().state == RecorderState::Recording {
-            return Err("recording is already active".to_string());
+            return Err("A recording is running already".to_string());
         }
         if let Some(free) = out_path.parent().and_then(free_disk_bytes) {
             if free < min_free_bytes(config).max(MIN_FREE_TO_START_BYTES) {
@@ -265,7 +266,7 @@ impl LiveCaptureEngine {
 
     fn stop_recording_locked(&self, keep_replay_armed: bool) -> Result<SavedMediaInfo, String> {
         if self.status.lock().state != RecorderState::Recording {
-            return Err("no active recording to stop".to_string());
+            return Err("No recording is running".to_string());
         }
         let res = self.ask(10, |reply| EngineCommand::StopRecording { reply })?;
         if !keep_replay_armed {
@@ -317,12 +318,14 @@ impl LiveCaptureEngine {
         Ok(())
     }
 
-    /// Saves footage of a past moment. Works only while automatic clips are on.
+    /// Saves footage of a past moment, with a mark at one time in it. Works only while automatic
+    /// clips are on.
     pub fn save_past_clip(
         &self,
         from_unix_ms: i64,
         to_unix_ms: i64,
         path: PathBuf,
+        marker: Option<(i64, String)>,
     ) -> Result<SavedMediaInfo, String> {
         let (reply, answer) = mpsc::sync_channel(1);
         {
@@ -332,6 +335,7 @@ impl LiveCaptureEngine {
                 from_unix_ms,
                 to_unix_ms,
                 path,
+                marker,
                 activity: self.live.lock().activity.clone(),
                 save: self.saves.begin(),
                 reply,
@@ -718,7 +722,7 @@ fn capture_engine_worker(
                     let _ = reply.send(Err(reason.clone()));
                 }
                 Ok(EngineCommand::StopRecording { reply }) => {
-                    let _ = reply.send(Err("no active recording".into()));
+                    let _ = reply.send(Err("No recording is running".into()));
                 }
                 // Dropping the reply channel tells the caller that no bookmark was set.
                 Ok(EngineCommand::AddMarker { .. }) => {}
@@ -738,7 +742,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_FREE_TO_START_BYTES: u64 = 500 * 1024 * 1024;
 const MIN_FREE_WHILE_RECORDING_BYTES: u64 = 200 * 1024 * 1024;
 
-const REPLAY_OFF: &str = "Turn on Instant Replay to save clips";
+const REPLAY_OFF: &str = "Nothing is being recorded";
 
 /// Wait before the next restart: quick at first, then every 30 seconds.
 fn retry_delay(failures: u32) -> Duration {
@@ -763,8 +767,8 @@ struct ActiveRecordingSession {
     stopping: Option<(i64, SaveReply)>,
 }
 
-/// Where encoded packets go: the replay ring if Instant Replay is on, the file while recording, and
-/// the history for automatic clips.
+/// Where encoded packets go: the replay ring, the file while recording, and the history for automatic
+/// clips.
 struct PacketSink {
     ring: EncodedPacketRing,
     replay_on: Arc<AtomicBool>,
@@ -777,8 +781,9 @@ struct PacketSink {
 
 impl PacketSink {
     fn push(&mut self, packets: Vec<EncodedPacket>) {
-        let replay_on = self.replay_on.load(Ordering::Relaxed);
-        if !replay_on {
+        // Clips can also be saved out of a recording.
+        let fills_ring = self.replay_on.load(Ordering::Relaxed) || self.rec.is_some();
+        if !fills_ring {
             self.ring.clear();
         }
         for p in packets {
@@ -794,7 +799,7 @@ impl PacketSink {
             if self.history.as_mut().is_some_and(|feed| !feed.push(&p)) {
                 self.history = None;
             }
-            if replay_on {
+            if fills_ring {
                 self.ring.push(p);
             }
         }
@@ -879,11 +884,21 @@ fn frame_pts_us(frame_idx: u64, fps: u32) -> i64 {
     (frame_idx * 1_000_000 / u64::from(fps)) as i64
 }
 
+/// Seconds of a clip that is saved by hotkey.
+pub fn clip_secs(cfg: &AppConfig) -> u32 {
+    activity::clip_secs(&cfg.albion, cfg.replay_duration_secs)
+}
+
+/// Seconds that stay in memory. A preset can need more than the setting says.
+fn ring_secs(cfg: &AppConfig) -> u32 {
+    cfg.replay_duration_secs.max(clip_secs(cfg)).clamp(5, 600)
+}
+
 /// Memory for the whole replay length at the chosen quality, up to the user's limit.
 fn replay_ring_mb(cfg: &AppConfig, video_kbps: u32, audio_tracks: usize) -> u32 {
     let kbps = u64::from(video_kbps) + u64::from(audio_bitrate_kbps(cfg)) * audio_tracks as u64;
     // The ring keeps 5 extra seconds. Encoders overshoot their bitrate by up to a fifth.
-    let secs = u64::from(cfg.replay_duration_secs.clamp(5, 600)) + 5;
+    let secs = u64::from(ring_secs(cfg)) + 5;
     let needed_mb = kbps * secs * 6 / 5 / 8 / 1024 + 8;
     u32::try_from(needed_mb)
         .unwrap_or(u32::MAX)
@@ -997,7 +1012,7 @@ fn run_capture_session(
 
     let mut sink = PacketSink {
         ring: EncodedPacketRing::new(
-            cfg.replay_duration_secs.clamp(5, 600),
+            ring_secs(cfg),
             // H.264 needs the most, and the encoder may have fallen back to it.
             replay_ring_mb(
                 cfg,
@@ -1162,7 +1177,7 @@ fn run_capture_session(
                     // The encoder still holds the last few frames. The file is closed below.
                     Some(rec) => rec.stopping = Some((last_video_pts_us, reply)),
                     None => {
-                        let _ = reply.send(Err("no active recording".into()));
+                        let _ = reply.send(Err("No recording is running".into()));
                     }
                 },
                 EngineCommand::SaveReplay {
@@ -1170,14 +1185,10 @@ fn run_capture_session(
                     out_path,
                     reply,
                 } => {
-                    if !ctx.replay_on.load(Ordering::Relaxed) {
-                        let _ = reply.send(Err(REPLAY_OFF.into()));
-                        continue;
-                    }
                     let snap = match sink.ring.snapshot_replay(duration_secs) {
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = reply.send(Err(format!("replay buffer not ready yet: {e}")));
+                            let _ = reply.send(Err(format!("There is nothing to save yet: {e}")));
                             continue;
                         }
                     };
@@ -1384,7 +1395,7 @@ fn run_capture_session(
             });
 
             // Loudness is kept for the recording and for the longest clip.
-            let clip_us = i64::from(cfg.replay_duration_secs.clamp(5, 600) + 10) * 1_000_000;
+            let clip_us = i64::from(ring_secs(cfg) + 10) * 1_000_000;
             let rec_from = sink.rec.as_ref().map(|r| r.first_pts_us.unwrap_or(0));
             audio.forget_before((rel_pts_us - clip_us).min(rec_from.unwrap_or(i64::MAX)));
 
@@ -1512,7 +1523,7 @@ fn config_capture_fingerprint(cfg: &AppConfig) -> String {
         "gop": cfg.keyframe_interval_secs,
         "hdr": cfg.hdr_mode,
         "cursor": cfg.capture_cursor,
-        "replay_secs": cfg.replay_duration_secs,
+        "replay_secs": ring_secs(cfg),
         "replay_ram": cfg.replay_max_ram_mb,
         "audio": cfg.audio,
     })
@@ -1621,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_fills_the_replay_memory_only_with_instant_replay_on() {
+    fn the_replay_memory_is_empty_while_nothing_needs_it() {
         let mut sink = PacketSink {
             ring: EncodedPacketRing::new(5, 32),
             replay_on: Arc::default(),

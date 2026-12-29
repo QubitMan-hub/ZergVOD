@@ -1,19 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Unified single-download `ZergVOD` portable binary:
-//!
-//! - Default (no args): starts the headless tray daemon (`0.000%` idle CPU, `<10 MB` private RAM,
-//!   zero WebView2 initialization inside the daemon process) and opens the clean UI window so
-//!   double-clicking `ZergVOD.exe` gives immediate visual confirmation. If ZergVOD is already running,
-//!   focuses/opens the UI window without spawning a duplicate daemon.
-//! - `--background` / `serve`: starts the tray daemon quietly without opening a window (used by
-//!   Windows Launch-at-Startup).
-//! - `--ui` / `--settings`: opens the on-demand native OS WebView (`tao` + `wry`) connected to
-//!   the daemon's authenticated `127.0.0.1` loopback HTTP server and terminates completely on
-//!   window close (`0 MB` UI RAM when closed).
-//! - Any CLI subcommand (`probe`, `status`, `record`, `clip`, `mark`, `export`, `repair`,
-//!   `selftest`, `update`, `shutdown`, `--smoke`, `--version`, `help`): runs directly with parent
-//!   console attachment on Windows.
+//! ZergVOD in one file. Without arguments it starts in the tray and opens its window. `help` lists
+//! the rest.
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -21,74 +9,67 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing_subscriber::filter::LevelFilter;
-use zergvod_core::cleanup_stale_old_binary;
-use zergvod_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit};
+use zergvod_daemon::cli::run_cli_command;
+use zergvod_daemon::instance::wait_for_pid_exit;
+use zergvod_daemon::runner::run_daemon_serve;
 use zergvod_ui_shell::{assemble_embedded_html, assert_ui_invariants, run_ui_window};
+
+/// A ZergVOD that is being updated may still be saving a long recording.
+const OLD_VERSION_TIMEOUT: Duration = Duration::from_secs(320);
 
 fn main() -> ExitCode {
     enable_per_monitor_v2_dpi();
     let mut args: Vec<String> = env::args().skip(1).collect();
-
-    // Handle `--wait-pid <old_pid>` passed by atomic self-update before cleaning `.old` or binding hotkeys.
-    let after_update = args.iter().any(|a| a == "--wait-pid");
-    if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
-        if let Some(pid_str) = args.get(pos + 1) {
-            if let Ok(old_pid) = pid_str.parse::<u32>() {
-                wait_for_pid_exit(old_pid);
-            }
-            args.drain(pos..=pos + 1);
-        } else {
-            args.remove(pos);
-        }
-    }
-
-    if let Ok(exe) = env::current_exe() {
-        cleanup_stale_old_binary(&exe);
-    }
-
-    let first = args.first().map(String::as_str);
-
-    match first {
-        // Default interactive launch: start single-instance daemon + open clean UI window immediately.
+    let after_update = wait_for_old_version(&mut args);
+    match args.first().map(String::as_str) {
         None => {
             init_logging();
             #[cfg(target_os = "windows")]
-            if !after_update && !zergvod_ui_shell::setup::run() {
+            if !zergvod_ui_shell::setup::run(after_update) {
                 return ExitCode::SUCCESS;
             }
             #[cfg(not(target_os = "windows"))]
             let _ = after_update;
             run_daemon_serve(true)
         }
-        // Background tray launch (Windows autostart / explicit headless daemon): zero window spawned.
-        Some("--background") | Some("serve") => {
+        Some("--background" | "serve") => {
             init_logging();
             run_daemon_serve(false)
         }
-        // On-demand native OS WebView window (spawned by tray menu, exits to 0 MB on close).
         Some("--ui") => run_ui_window("library"),
         Some("--settings") => run_ui_window("settings"),
-        // Headless CI smoke verification for the embedded UI bundle.
+        // For the build server.
         Some("--smoke") => {
             attach_parent_console();
             let html = assemble_embedded_html("http://127.0.0.1:0", "smoke", "library");
             assert_ui_invariants(&html);
-            println!(
-                "PASS ZergVOD unified bundle smoke ({} bytes self-contained, zero CDN, tokens.css wired)",
-                html.len()
-            );
+            println!("PASS the window's page is complete ({} bytes)", html.len());
             ExitCode::SUCCESS
         }
-        // First-class CLI subcommands (`probe`, `status`, `record`, `clip`, `mark`, `export`,
-        // `repair`, `update`, `selftest`, `shutdown`, `--version`, `help`).
         Some(_) => {
             attach_parent_console();
             init_logging();
             run_cli_command(&args)
         }
     }
+}
+
+/// An update starts the new version with the number of the old process: `--wait-pid` since version
+/// 5, `--after-update` from version 4. The old one holds the hotkeys and its file until it ends.
+fn wait_for_old_version(args: &mut Vec<String>) -> bool {
+    let is_wait = |arg: &String| arg == "--wait-pid" || arg == "--after-update";
+    let Some(at) = args.iter().position(is_wait) else {
+        return false;
+    };
+    let pid = args.get(at + 1).and_then(|pid| pid.parse().ok());
+    if let Some(pid) = pid {
+        wait_for_pid_exit(pid, OLD_VERSION_TIMEOUT);
+    }
+    args.drain(at..(at + 2).min(args.len()));
+    true
 }
 
 struct TeeLogWriter {
@@ -229,12 +210,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unified_binary_embeds_design_tokens_and_updater_controls() {
-        let html = assemble_embedded_html("http://127.0.0.1:45678", "tok", "settings");
-        assert_ui_invariants(&html);
-        assert!(html.contains("check-update-btn"));
-        assert!(html.contains("apply-update-btn"));
-        assert!(html.contains("/api/update/check"));
-        assert!(html.contains("/api/update/apply"));
+    fn an_update_from_version_4_or_5_is_recognised() {
+        let parse = |line: &str| {
+            let mut args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            (wait_for_old_version(&mut args), args)
+        };
+        // No process has the number 0.
+        assert_eq!(parse("--after-update 0"), (true, vec![]));
+        assert_eq!(parse("--after-update"), (true, vec![]));
+        assert_eq!(
+            parse("--wait-pid 0 --background"),
+            (true, vec!["--background".to_string()])
+        );
+        assert_eq!(parse("status"), (false, vec!["status".to_string()]));
     }
 }

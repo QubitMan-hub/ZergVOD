@@ -1,14 +1,37 @@
-//! Capture-excluded floating recording/replay HUD pill (DESIGN.md Section 4B).
-//!
-//! Renders a minimal 28px obsidian pill (`#171A21`) with a 1px rim border, tabular monospace timer,
-//! and semantic status dot (`#FF3B30` recording, `#F59E0B` replay armed, `#22C55E` saved toast),
-//! excluded from screen capture via `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`.
+//! The small pill that shows the recording time and answers hotkeys. It is a window of its own: it
+//! never touches the game, takes no clicks or focus, and Windows keeps it out of captures.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudDot {
+    Red,
+    Green,
+    Gold,
+    Amber,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudMode {
     Hidden,
-    Recording { elapsed_secs: u64 },
-    SavedToast { message: String },
+    Recording {
+        elapsed_secs: u64,
+    },
+    /// A short message. Afterwards the pill shows what it showed before.
+    Flash {
+        text: String,
+        dot: HudDot,
+        ms: u32,
+    },
+}
+
+/// `4:05`, and from an hour on `1:04:05`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn clock(secs: u64) -> String {
+    let (h, m, s) = (secs / 3_600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -26,44 +49,48 @@ pub mod win {
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
-        EndPaint, FillRect, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, RoundRect,
-        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+        EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect,
+        MonitorFromWindow, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HFONT,
+        MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
         TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+        GetMessageW, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
         SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-        TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
-        SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT,
-        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+        WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
-    use super::HudMode;
+    use zergvod_core::HudPosition;
+
+    use super::{HudDot, HudMode};
 
     const WM_HUD_UPDATE: u32 = WM_APP + 10;
     const TIMER_TOAST_DISMISS: usize = 1;
 
-    // DESIGN.md colors in Win32 COLORREF (0x00BBGGRR)
-    const BG_ELEVATED: COLORREF = COLORREF(0x0021_1A17); // #171A21
-    const BORDER_RIM: COLORREF = COLORREF(0x003D_332F); // subtle hairline rim
-    const TEXT_SNOW: COLORREF = COLORREF(0x00F5_F4F4); // #F4F4F5
-    const ACCENT_RED: COLORREF = COLORREF(0x0030_3BFF); // #FF3B30
-    const ARMED_AMBER: COLORREF = COLORREF(0x000B_9EF5); // #F59E0B
-    const SAVED_GREEN: COLORREF = COLORREF(0x005E_C522); // #22C55E
+    // 0x00BBGGRR
+    const BACKGROUND: COLORREF = COLORREF(0x0018_1210);
+    const TEXT: COLORREF = COLORREF(0x00F8_F4F2);
+    /// Of 255: how much of the game shows through.
+    const OPACITY: u8 = 212;
 
     /// The size on a 100% display. Wider when a message needs more room.
-    const PILL_WIDTH: i32 = 136;
-    const PILL_HEIGHT: i32 = 28;
+    const MIN_PILL_WIDTH: i32 = 64;
+    const PILL_HEIGHT: i32 = 24;
     const MAX_PILL_WIDTH: i32 = 560;
-    const EDGE_GAP: i32 = 18;
-    const TEXT_LEFT: i32 = 24;
-    const TEXT_RIGHT_PAD: i32 = 12;
+    const EDGE_GAP: i32 = 12;
+    const TOP_GAP: i32 = 8;
+    const DOT: i32 = 7;
+    const DOT_LEFT: i32 = 9;
+    const TEXT_LEFT: i32 = 22;
+    const TEXT_RIGHT_PAD: i32 = 10;
 
     /// Design pixels to screen pixels at the display's scale.
     fn px(design: i32, dpi: u32) -> i32 {
@@ -72,14 +99,14 @@ pub mod win {
 
     pub(super) fn pill_width(text_width: i32, dpi: u32) -> i32 {
         (px(TEXT_LEFT + TEXT_RIGHT_PAD, dpi) + text_width)
-            .clamp(px(PILL_WIDTH, dpi), px(MAX_PILL_WIDTH, dpi))
+            .clamp(px(MIN_PILL_WIDTH, dpi), px(MAX_PILL_WIDTH, dpi))
     }
 
     fn pill_font(dpi: u32) -> HFONT {
-        let font_face: Vec<u16> = "Consolas\0".encode_utf16().collect();
+        let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
         unsafe {
             CreateFontW(
-                px(15, dpi),
+                px(-12, dpi),
                 0,
                 0,
                 0,
@@ -97,32 +124,54 @@ pub mod win {
         }
     }
 
+    fn colour(dot: HudDot) -> COLORREF {
+        COLORREF(match dot {
+            HudDot::Red => 0x0048_48EE,
+            HudDot::Green => 0x0076_CC3E,
+            HudDot::Gold => 0x004E_B8E8,
+            HudDot::Amber => 0x0024_9EF2,
+        })
+    }
+
+    /// The dot colour, a third of it over the background.
+    fn border(dot: COLORREF) -> COLORREF {
+        let mix = |shift: u32| {
+            let part = |c: COLORREF| (c.0 >> shift) & 0xFF;
+            ((part(dot) + 2 * part(BACKGROUND)) / 3) << shift
+        };
+        COLORREF(mix(0) | mix(8) | mix(16))
+    }
+
     fn dot_and_label(mode: HudMode) -> (COLORREF, String) {
         match mode {
-            HudMode::Hidden => (ARMED_AMBER, String::new()),
+            HudMode::Hidden => (colour(HudDot::Red), String::new()),
             HudMode::Recording { elapsed_secs } => {
-                let m = elapsed_secs / 60;
-                let s = elapsed_secs % 60;
-                (ACCENT_RED, format!("REC  {m:02}:{s:02}"))
+                (colour(HudDot::Red), super::clock(elapsed_secs))
             }
-            HudMode::SavedToast { message } => {
-                let lower = message.to_ascii_lowercase();
-                let dot = if lower.contains("fail") || lower.contains("error") {
-                    ACCENT_RED
-                } else if lower.starts_with("waiting") {
-                    ARMED_AMBER
-                } else {
-                    SAVED_GREEN
-                };
-                (dot, message)
-            }
+            HudMode::Flash { text, dot, .. } => (colour(dot), text),
         }
     }
 
-    /// Sizes the pill for its text and puts it in the top right corner of the main display.
+    /// Sizes the pill for its text and puts it where the user wants it. It appears on the display
+    /// the user works on, and stays there while it is visible.
     fn place_pill(hwnd: HWND, label: &str) {
         unsafe {
-            let dpi = GetDpiForWindow(hwnd).max(96);
+            let near = if IsWindowVisible(hwnd).as_bool() {
+                hwnd
+            } else {
+                GetForegroundWindow()
+            };
+            let display = MonitorFromWindow(near, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(display, &mut info);
+            let area = info.rcMonitor;
+            let (mut dpi, mut dpi_y) = (96, 96);
+            let _ = GetDpiForMonitor(display, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+            let dpi = dpi.max(96);
+
             let mut size = SIZE::default();
             let hdc = GetDC(Some(hwnd));
             let font = pill_font(dpi);
@@ -133,14 +182,25 @@ pub mod win {
             let _ = DeleteObject(font.into());
             ReleaseDC(Some(hwnd), hdc);
 
-            let width = pill_width(size.cx, dpi);
+            let (width, height) = (pill_width(size.cx, dpi), px(PILL_HEIGHT, dpi));
+            let gap = px(EDGE_GAP, dpi);
+            let position = hud_state().lock().position;
+            let left = match position {
+                HudPosition::TopCenter => (area.left + area.right - width) / 2,
+                HudPosition::TopLeft | HudPosition::BottomLeft => area.left + gap,
+                HudPosition::TopRight | HudPosition::BottomRight => area.right - gap - width,
+            };
+            let top = match position {
+                HudPosition::BottomLeft | HudPosition::BottomRight => area.bottom - gap - height,
+                _ => area.top + px(TOP_GAP, dpi),
+            };
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
-                (GetSystemMetrics(SM_CXSCREEN) - width - px(EDGE_GAP, dpi)).max(0),
-                px(EDGE_GAP, dpi),
+                left,
+                top,
                 width,
-                px(PILL_HEIGHT, dpi),
+                height,
                 SWP_NOACTIVATE,
             );
         }
@@ -149,6 +209,7 @@ pub mod win {
     struct HudShared {
         current: HudMode,
         restore_after_toast: HudMode,
+        position: HudPosition,
     }
 
     static HUD_STATE: OnceLock<Mutex<HudShared>> = OnceLock::new();
@@ -157,6 +218,7 @@ pub mod win {
             Mutex::new(HudShared {
                 current: HudMode::Hidden,
                 restore_after_toast: HudMode::Hidden,
+                position: HudPosition::default(),
             })
         })
     }
@@ -193,15 +255,14 @@ pub mod win {
         pub fn set_mode(&self, mode: HudMode) {
             let should_post = {
                 let mut st = hud_state().lock();
-                if matches!(mode, HudMode::SavedToast { .. }) {
-                    if !matches!(st.current, HudMode::SavedToast { .. }) {
+                if matches!(mode, HudMode::Flash { .. }) {
+                    if !matches!(st.current, HudMode::Flash { .. }) {
                         st.restore_after_toast = st.current.clone();
                     }
                     st.current = mode;
                     true
-                } else if matches!(st.current, HudMode::SavedToast { .. }) {
-                    // Preserve an active 2s SavedToast instead of letting the 1s recording timer
-                    // cancel it; when the toast expires it will restore directly to this mode.
+                } else if matches!(st.current, HudMode::Flash { .. }) {
+                    // A message stays for its time. This mode comes after it.
                     st.restore_after_toast = mode;
                     false
                 } else {
@@ -224,6 +285,10 @@ pub mod win {
                     );
                 }
             }
+        }
+
+        pub fn set_position(&self, position: HudPosition) {
+            hud_state().lock().position = position;
         }
 
         pub fn is_excluded_from_capture(&self) -> bool {
@@ -281,7 +346,7 @@ pub mod win {
                 WS_POPUP,
                 0,
                 0,
-                PILL_WIDTH,
+                MIN_PILL_WIDTH,
                 PILL_HEIGHT,
                 None,
                 None,
@@ -300,8 +365,7 @@ pub mod win {
                 warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed for HUD");
             }
 
-            // 92% opacity + Windows 11 rounded corners.
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), OPACITY, LWA_ALPHA);
             let pref = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -340,9 +404,7 @@ pub mod win {
                     if matches!(mode, HudMode::Hidden) {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
-                        if matches!(mode, HudMode::SavedToast { .. }) {
-                            // Auto-dismiss SavedToast cleanly after 2 seconds, longer text later.
-                            let ms = if label.len() > 20 { 5000 } else { 2000 };
+                        if let HudMode::Flash { ms, .. } = mode {
                             let _ = SetTimer(Some(hwnd), TIMER_TOAST_DISMISS, ms, None);
                         }
                         place_pill(hwnd, &label);
@@ -356,7 +418,7 @@ pub mod win {
                 if wparam.0 == TIMER_TOAST_DISMISS {
                     let restore = {
                         let mut st = hud_state().lock();
-                        if matches!(st.current, HudMode::SavedToast { .. }) {
+                        if matches!(st.current, HudMode::Flash { .. }) {
                             st.current = st.restore_after_toast.clone();
                         }
                         st.current.clone()
@@ -380,26 +442,28 @@ pub mod win {
                     let mut rc = RECT::default();
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
 
-                    let bg = CreateSolidBrush(BG_ELEVATED);
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let (dot_color, label) = dot_and_label(hud_state().lock().current.clone());
+
+                    let bg = CreateSolidBrush(BACKGROUND);
                     FillRect(hdc, &rc, bg);
-                    let pen = CreatePen(PS_SOLID, 1, BORDER_RIM);
+                    let pen = CreatePen(PS_SOLID, 1, border(dot_color));
                     let old_pen = SelectObject(hdc, pen.into());
                     let old_brush = SelectObject(hdc, bg.into());
-                    let corner = px(14, GetDpiForWindow(hwnd).max(96));
+                    let corner = px(14, dpi);
                     let _ = RoundRect(hdc, 0, 0, rc.right, rc.bottom, corner, corner);
                     SelectObject(hdc, old_pen);
                     SelectObject(hdc, old_brush);
                     let _ = DeleteObject(pen.into());
                     let _ = DeleteObject(bg.into());
 
-                    let dpi = GetDpiForWindow(hwnd).max(96);
-                    let (dot_color, label) = dot_and_label(hud_state().lock().current.clone());
-
                     let dot_brush = CreateSolidBrush(dot_color);
                     let dot_pen = CreatePen(PS_SOLID, 1, dot_color);
                     let op = SelectObject(hdc, dot_pen.into());
                     let ob = SelectObject(hdc, dot_brush.into());
-                    let _ = Ellipse(hdc, px(10, dpi), px(10, dpi), px(18, dpi), px(18, dpi));
+                    let (left, dot) = (px(DOT_LEFT, dpi), px(DOT, dpi));
+                    let top = (rc.bottom - dot) / 2;
+                    let _ = Ellipse(hdc, left, top, left + dot, top + dot);
                     SelectObject(hdc, op);
                     SelectObject(hdc, ob);
                     let _ = DeleteObject(dot_pen.into());
@@ -408,19 +472,17 @@ pub mod win {
                     let font = pill_font(dpi);
                     let old_font = SelectObject(hdc, font.into());
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, TEXT_SNOW);
+                    SetTextColor(hdc, TEXT);
                     let mut text_rc = RECT {
                         left: px(TEXT_LEFT, dpi),
                         top: 0,
-                        right: rc.right - px(8, dpi),
+                        right: rc.right - px(6, dpi),
                         bottom: rc.bottom,
                     };
                     let mut wide: Vec<u16> = label.encode_utf16().collect();
                     let text_len = wide.len();
                     if text_len > 0 {
-                        // Append a trailing NUL sentinel and pass `&mut wide[..text_len]` so
-                        // `lpchText` is never dangling (`0x2`) and safely NUL-terminated for
-                        // `user32!DrawTextExWorker`.
+                        // DrawTextW may read the zero behind the text.
                         wide.push(0);
                         let _ = DrawTextW(
                             hdc,
@@ -453,19 +515,6 @@ pub mod win {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::win::pill_width;
-
-    #[test]
-    fn pill_grows_with_its_text_and_the_display_scale() {
-        assert_eq!(pill_width(80, 96), 136, "the timer keeps its size");
-        assert_eq!(pill_width(200, 96), 236);
-        assert_eq!(pill_width(5_000, 96), 560);
-        assert_eq!(pill_width(80, 192), 272);
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub mod mac {
     use std::ffi::{c_char, CString};
@@ -478,7 +527,7 @@ pub mod mac {
         fn zergvod_mac_hud_is_excluded() -> bool;
     }
 
-    /// Capture-excluded macOS floating HUD pill (`NSWindow` with `NSWindowSharingNone`).
+    /// An `NSWindow` that macOS keeps out of captures. Always in the top right corner.
     pub struct FloatingHud;
 
     impl FloatingHud {
@@ -492,12 +541,14 @@ pub mod mac {
                 HudMode::Recording { elapsed_secs } => unsafe {
                     zergvod_mac_hud_update(2, elapsed_secs, ptr::null())
                 },
-                HudMode::SavedToast { message } => {
-                    let c = CString::new(message).unwrap_or_default();
+                HudMode::Flash { text, .. } => {
+                    let c = CString::new(text).unwrap_or_default();
                     unsafe { zergvod_mac_hud_update(3, 0, c.as_ptr()) };
                 }
             }
         }
+
+        pub fn set_position(&self, _: zergvod_core::HudPosition) {}
 
         pub fn is_excluded_from_capture(&self) -> bool {
             unsafe { zergvod_mac_hud_is_excluded() }
@@ -507,16 +558,11 @@ pub mod mac {
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use std::collections::HashMap;
-    use std::thread;
-
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::Value;
-
     use super::HudMode;
+    use crate::tray::linux::send_notification;
 
-    /// Zero-GTK Linux HUD backend: delivers non-blocking transient toast notifications via
-    /// `org.freedesktop.Notifications` (2s expiry) while keeping `zergvod-daemon` GTK-free.
+    /// Linux has no pill: a window there would end up in the recording. Messages are normal
+    /// notifications of the desktop.
     pub struct FloatingHud;
 
     impl FloatingHud {
@@ -525,41 +571,35 @@ pub mod linux {
         }
 
         pub fn set_mode(&self, mode: HudMode) {
-            if let HudMode::SavedToast { message } = mode {
-                thread::spawn(move || {
-                    let Ok(conn) = Connection::session() else {
-                        return;
-                    };
-                    let Ok(proxy) = Proxy::new(
-                        &conn,
-                        "org.freedesktop.Notifications",
-                        "/org/freedesktop/Notifications",
-                        "org.freedesktop.Notifications",
-                    ) else {
-                        return;
-                    };
-                    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-                    hints.insert("transient", Value::from(true));
-                    let actions: Vec<&str> = Vec::new();
-                    let _: Result<u32, _> = proxy.call(
-                        "Notify",
-                        &(
-                            "ZergVOD",
-                            0u32,
-                            "com.qubitman.ZergVOD",
-                            "ZergVOD",
-                            message.as_str(),
-                            actions,
-                            hints,
-                            2000i32,
-                        ),
-                    );
-                });
+            if let HudMode::Flash { text, ms, .. } = mode {
+                send_notification(text, ms);
             }
         }
+
+        pub fn set_position(&self, _: zergvod_core::HudPosition) {}
 
         pub fn is_excluded_from_capture(&self) -> bool {
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_clock_shows_hours_only_when_needed() {
+        assert_eq!(super::clock(0), "00:00");
+        assert_eq!(super::clock(605), "10:05");
+        assert_eq!(super::clock(3_845), "1:04:05");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pill_grows_with_its_text_and_the_display_scale() {
+        use super::win::pill_width;
+        assert_eq!(pill_width(20, 96), 64);
+        assert_eq!(pill_width(200, 96), 232);
+        assert_eq!(pill_width(5_000, 96), 560);
+        assert_eq!(pill_width(200, 192), 264);
     }
 }

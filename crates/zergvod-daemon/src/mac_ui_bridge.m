@@ -78,7 +78,7 @@ static ZergVODMacUiController *g_controller = nil;
         dotColor = [NSColor colorWithSRGBRed:1.0 green:0.231 blue:0.188 alpha:1.0]; // #FF3B30 Vermilion
         uint64_t mins = elapsed / 60;
         uint64_t secs = elapsed % 60;
-        text = [NSString stringWithFormat:@"REC  %02llu:%02llu", mins, secs];
+        text = [NSString stringWithFormat:@"%02llu:%02llu", mins, secs];
     } else if (mode == 3) {
         dotColor = [NSColor colorWithSRGBRed:0.133 green:0.773 blue:0.369 alpha:1.0]; // #22C55E Emerald
         text = message && [message length] > 0 ? message : @"Saved";
@@ -123,7 +123,7 @@ void zergvod_mac_ui_init(
             : nil;
         NSString *statusStr = initial_status_utf8
             ? [NSString stringWithUTF8String:initial_status_utf8]
-            : @"ZergVOD  ·  Idle";
+            : @"ZergVOD";
 
         void (^initBlock)(void) = ^{
             @autoreleasepool {
@@ -154,34 +154,34 @@ void zergvod_mac_ui_init(
             [menu addItem:statusItem];
             [menu addItem:[NSMenuItem separatorItem]];
 
-            NSMenuItem *saveReplay = [[NSMenuItem alloc] initWithTitle:@"Save Replay Clip" action:@selector(onSaveReplay:) keyEquivalent:@""];
+            NSMenuItem *saveReplay = [[NSMenuItem alloc] initWithTitle:@"Save clip" action:@selector(onSaveReplay:) keyEquivalent:@""];
             [saveReplay setTarget:ctrl];
             [menu addItem:saveReplay];
 
-            NSMenuItem *toggleRec = [[NSMenuItem alloc] initWithTitle:(initially_recording ? @"Stop Recording" : @"Start Recording")
+            NSMenuItem *toggleRec = [[NSMenuItem alloc] initWithTitle:(initially_recording ? @"Stop session recording" : @"Record session")
                                                                action:@selector(onToggleRecord:)
                                                         keyEquivalent:@""];
             [toggleRec setTarget:ctrl];
             [menu addItem:toggleRec];
 
-            NSMenuItem *bookmark = [[NSMenuItem alloc] initWithTitle:@"Drop Bookmark" action:@selector(onDropBookmark:) keyEquivalent:@""];
+            NSMenuItem *bookmark = [[NSMenuItem alloc] initWithTitle:@"Add marker" action:@selector(onDropBookmark:) keyEquivalent:@""];
             [bookmark setTarget:ctrl];
             [bookmark setHidden:!initially_recording];
             [menu addItem:bookmark];
 
             [menu addItem:[NSMenuItem separatorItem]];
 
-            NSMenuItem *openLib = [[NSMenuItem alloc] initWithTitle:@"Open Library" action:@selector(onOpenLibrary:) keyEquivalent:@""];
+            NSMenuItem *openLib = [[NSMenuItem alloc] initWithTitle:@"Recordings" action:@selector(onOpenLibrary:) keyEquivalent:@""];
             [openLib setTarget:ctrl];
             [menu addItem:openLib];
 
-            NSMenuItem *openSet = [[NSMenuItem alloc] initWithTitle:@"Settings" action:@selector(onOpenSettings:) keyEquivalent:@""];
+            NSMenuItem *openSet = [[NSMenuItem alloc] initWithTitle:@"Settings..." action:@selector(onOpenSettings:) keyEquivalent:@""];
             [openSet setTarget:ctrl];
             [menu addItem:openSet];
 
             [menu addItem:[NSMenuItem separatorItem]];
 
-            NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit ZergVOD" action:@selector(onQuit:) keyEquivalent:@"q"];
+            NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Exit" action:@selector(onQuit:) keyEquivalent:@"q"];
             [quitItem setTarget:ctrl];
             [menu addItem:quitItem];
 
@@ -289,7 +289,7 @@ void zergvod_mac_tray_update(
                     [ctrl.statusMenuItem setTitle:statusStr];
                 }
                 if (ctrl.toggleRecItem) {
-                    [ctrl.toggleRecItem setTitle:(is_recording ? @"Stop Recording" : @"Start Recording")];
+                    [ctrl.toggleRecItem setTitle:(is_recording ? @"Stop session recording" : @"Record session")];
                 }
                 if (ctrl.bookmarkItem) {
                     [ctrl.bookmarkItem setHidden:!is_recording];

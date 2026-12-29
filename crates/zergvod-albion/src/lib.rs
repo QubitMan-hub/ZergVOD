@@ -297,12 +297,25 @@ impl Albion {
         }
         let payload = webhook::payload(&event.data, event.kill, event.silver)
             .map_err(|e| AlbionError::Webhook(e.to_string()))?;
+        self.send(url, &payload, clip)
+    }
+
+    /// Posts a short note, so the user sees where the cards will go.
+    pub fn test_webhook(&self, url: &str) -> Result<(), AlbionError> {
+        let url = url.trim();
+        if !webhook::valid_url(url) {
+            return Err(AlbionError::BadWebhook);
+        }
+        self.send(url, webhook::TEST_PAYLOAD, None)
+    }
+
+    fn send(&self, url: &str, payload: &str, clip: Option<&Path>) -> Result<(), AlbionError> {
         let small =
             |path: &&Path| std::fs::metadata(path).is_ok_and(|m| m.len() < webhook::MAX_FILE_BYTES);
         let _one_at_a_time = lock(&self.posting);
         let response = self
             .fetch
-            .post(url, &payload, clip.filter(small))
+            .post(url, payload, clip.filter(small))
             .map_err(|e| AlbionError::Webhook(e.to_string()))?;
         if !(200..300).contains(&response.status) {
             return Err(AlbionError::Webhook(format!("HTTP {}", response.status)));

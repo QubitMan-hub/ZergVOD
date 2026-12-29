@@ -1,69 +1,41 @@
-//! Shared native OS WebView window shell (`tao` + `wry`) used by both the unified portable
-//! `ZergVOD` binary (`--ui` / `--settings`).
+//! ZergVOD's window: the browser part of the operating system (`tao` + `wry`) with the page that the
+//! running ZergVOD serves. A process of its own, so a closed window takes no memory.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Fullscreen, Icon, WindowBuilder};
+use tao::window::{Fullscreen, Icon, Theme, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
-use zergvod_core::{default_local_data_dir, load_or_init_config};
+use zergvod_core::default_local_data_dir;
 pub use zergvod_daemon::http::assemble_embedded_html;
-use zergvod_daemon::http::LoopbackHttpServer;
-use zergvod_daemon::ipc::{default_ipc_discovery_path, generate_session_token, DaemonEndpointInfo};
-use zergvod_daemon::runner::{
-    default_data_paths, focus_existing_ui_window, register_ui_window_hwnd, show_in_open_window,
-    UiSingleInstanceGuard,
+use zergvod_daemon::instance::{
+    clear_ui_window_hwnd, focus_existing_ui_window, register_ui_window_hwnd, show_message,
+    InstanceLock, WINDOW,
 };
+use zergvod_daemon::ipc::{default_ipc_discovery_path, DaemonEndpointInfo};
+use zergvod_daemon::runner::{run_daemon_serve, show_in_open_window};
 
 #[cfg(target_os = "windows")]
 pub mod setup;
 
-/// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
+/// Opens the window, or shows the open one. Starts ZergVOD if it does not run yet.
 pub fn run_ui_window(initial_view: &str) -> ExitCode {
-    let mut ui_guard = UiSingleInstanceGuard::try_acquire();
-    if ui_guard.is_none() {
+    let mut only_one = InstanceLock::try_acquire(WINDOW);
+    if only_one.is_none() {
         let _ = focus_existing_ui_window();
         show_in_open_window(initial_view == "settings");
         return ExitCode::SUCCESS;
     }
-
-    let mut standalone_http: Option<LoopbackHttpServer> = None;
-    let (http_port, token) = match discover_running_daemon_http() {
-        Some(pair) => pair,
-        None => {
-            let (default_clips, config_path) = default_data_paths();
-            let cfg = load_or_init_config(&config_path)
-                .map(|o| o.into_config())
-                .unwrap_or_default();
-            let tok = generate_session_token();
-            match LoopbackHttpServer::start(
-                tok.clone(),
-                default_clips,
-                config_path,
-                Arc::new(Mutex::new(cfg)),
-            ) {
-                Ok(srv) => {
-                    let port = srv.port;
-                    standalone_http = Some(srv);
-                    (port, tok)
-                }
-                Err(err) => {
-                    show_fatal_error(
-                        "ZergVOD failed to start",
-                        &format!("Could not start local loopback server: {err}"),
-                    );
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
+    let Some((http_port, token)) = discover_running_daemon_http() else {
+        // It opens a window once it is ready.
+        only_one.take();
+        return run_daemon_serve(true);
     };
 
     let app_url = format!("http://127.0.0.1:{http_port}/?token={token}&view={initial_view}");
@@ -71,28 +43,22 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     // Carries what the page asks of its window.
     let event_loop = EventLoopBuilder::<String>::with_user_event().build();
     let page = event_loop.create_proxy();
-    let mut wb = WindowBuilder::new()
+    let wb = WindowBuilder::new()
         .with_title("ZergVOD")
         .with_inner_size(LogicalSize::new(1180.0, 760.0))
         .with_min_inner_size(LogicalSize::new(780.0, 520.0))
-        .with_visible(false); // Keep hidden until dark titlebar & #0B0C10 WebView are ready (zero flash).
-
-    if let Some(icon) = build_window_icon() {
-        wb = wb.with_window_icon(Some(icon));
-    }
+        .with_window_icon(window_icon())
+        // Shown once the page is there, so nothing flashes.
+        .with_visible(false);
 
     let window = match wb.build(&event_loop) {
         Ok(w) => w,
         Err(err) => {
-            show_fatal_error(
-                "ZergVOD failed to open window",
-                &format!("Could not create native application window: {err}"),
-            );
+            show_message("ZergVOD cannot open its window", &err.to_string());
             return ExitCode::FAILURE;
         }
     };
 
-    apply_dark_titlebar(&window);
     #[cfg(target_os = "windows")]
     {
         use tao::platform::windows::WindowExtWindows;
@@ -103,16 +69,19 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
         let _ = register_ui_window_hwnd;
     }
 
-    // Keep WebView2 user-data strictly inside `%LOCALAPPDATA%\ZergVOD\WebView2` so running portable
-    // `ZergVOD.exe` from Desktop or Program Files never clutters folders or fails with Access Denied.
+    // Without this, WebView2 puts its folder next to the program.
     let webview_data_dir = default_local_data_dir().join("WebView2");
     let _ = fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
     let builder = WebViewBuilder::with_web_context(&mut web_context)
-        .with_background_color((11, 12, 16, 255)) // #0B0C10 Obsidian
+        .with_background_color(if window.theme() == Theme::Light {
+            (0xF6, 0xF6, 0xF6, 255)
+        } else {
+            (0x16, 0x16, 0x16, 255)
+        })
         .with_devtools(cfg!(debug_assertions))
-        .with_drag_drop_handler(|_| true) // Prevent accidental file-drop navigation hijack.
+        .with_drag_drop_handler(|_| true) // A dropped file must not replace the page.
         .with_ipc_handler(move |message| {
             let _ = page.send_event(message.into_body());
         })
@@ -138,7 +107,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
             } else {
                 "ZergVOD needs WebKit (package libwebkit2gtk-4.1). Install it and start ZergVOD again."
             };
-            show_fatal_error(
+            show_message(
                 "ZergVOD cannot open its window",
                 &format!("{err}\n\n{help}"),
             );
@@ -174,22 +143,18 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
             ..
         } = event
         {
-            if let Some(mut srv) = standalone_http.take() {
-                srv.stop();
-            }
-            // Terminate UI process completely on close -> 0 MB UI RAM when closed!
             *control_flow = ControlFlow::Exit;
         }
         // The event loop ends the process itself, so nothing after this would run.
         if let Event::LoopDestroyed = event {
-            ui_guard.take();
+            clear_ui_window_hwnd();
+            only_one.take();
         }
     });
 }
 
-/// Discovers a live running ZergVOD daemon's loopback HTTP server and probes `127.0.0.1:http_port`
-/// health with bounded retries (up to ~1.5s) so brief AV/CPU stalls on startup never split-brain
-/// the UI into a duplicate standalone engine, while stale crash files still recover cleanly.
+/// The server of the running ZergVOD. It gets a second to answer, because a virus scanner can hold it
+/// up at the start.
 pub fn discover_running_daemon_http() -> Option<(u16, String)> {
     let raw = fs::read_to_string(default_ipc_discovery_path()).ok()?;
     let info: DaemonEndpointInfo = serde_json::from_str(&raw).ok()?;
@@ -216,7 +181,7 @@ fn probe_http_health(port: u16, token: &str) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
     let req = format!(
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
@@ -230,102 +195,26 @@ fn probe_http_health(port: u16, token: &str) -> bool {
     }
 }
 
-fn apply_dark_titlebar(window: &tao::window::Window) {
+/// ZergVOD's mark, for the title bar and the taskbar.
+fn window_icon() -> Option<Icon> {
     #[cfg(target_os = "windows")]
     {
-        use tao::platform::windows::WindowExtWindows;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-
-        let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
-        let dark: i32 = 1;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                std::ptr::from_ref(&dark).cast(),
-                std::mem::size_of_val(&dark) as u32,
-            );
-        }
+        use tao::platform::windows::IconExtWindows;
+        // The icon of `ZergVOD.exe`, in the size that fits.
+        Icon::from_resource(1, None).ok()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = window;
+        use zergvod_daemon::icons::{tray_argb_bytes, TrayVisualState};
+        let argb = tray_argb_bytes(TrayVisualState::Idle);
+        let rgba = argb.as_chunks::<4>().0.iter();
+        let rgba = rgba.flat_map(|&[a, r, g, b]| [r, g, b, a]).collect();
+        Icon::from_rgba(rgba, 32, 32).ok()
     }
-}
-
-fn show_fatal_error(title: &str, message: &str) {
-    eprintln!("{title}: {message}");
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
     {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let w_msg: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = MessageBoxW(
-                None,
-                PCWSTR(w_msg.as_ptr()),
-                PCWSTR(w_title.as_ptr()),
-                MB_OK | MB_ICONERROR,
-            );
-        }
+        None
     }
-}
-
-/// Renders a crisp 32x32 RGBA Split Aperture Q window icon with zero external image crates.
-fn build_window_icon() -> Option<Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let cx = 15.5f32;
-    let cy = 15.5f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = x as f32;
-            let fy = y as f32;
-            let idx = (y * SIZE + x) * 4;
-
-            // Rounded obsidian squircle background (#0B0C10)
-            let bx = (fx - cx).abs() - 10.0;
-            let by = (fy - cy).abs() - 10.0;
-            let corner_dist = bx.max(0.0).hypot(by.max(0.0));
-            if corner_dist > 5.5 {
-                continue;
-            }
-            let mut r = 11u8;
-            let mut g = 12u8;
-            let mut b = 16u8;
-            let a = 255u8;
-
-            // Aperture Q ring (Snow #F4F4F5, radius 6.2..9.6, notched at bottom-right)
-            let dx = fx - cx;
-            let dy = fy - cy;
-            let dist = dx.hypot(dy);
-            let in_notch = dx > 2.2 && dy > 2.2 && (dx - dy).abs() < 3.4;
-            if (6.1..=9.7).contains(&dist) && !in_notch {
-                r = 244;
-                g = 244;
-                b = 245;
-            }
-
-            // Vermilion recording aperture tail (#FF3B30) extending diagonally bottom-right
-            let along = (dx + dy) * std::f32::consts::FRAC_1_SQRT_2;
-            let perp = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
-            if (5.5..=14.2).contains(&along) && perp <= 1.9 {
-                r = 255;
-                g = 59;
-                b = 48;
-            }
-
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-        }
-    }
-
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
 }
 
 pub fn assert_ui_invariants(html: &str) {
@@ -359,6 +248,5 @@ mod tests {
         assert!(html.contains(":focus-visible"));
         assert!(html.contains("prefers-reduced-motion"));
         assert!(html.contains("tabular-nums"));
-        assert!(build_window_icon().is_some());
     }
 }

@@ -12,6 +12,7 @@ pub mod packet;
 pub mod review;
 pub mod ring;
 pub mod sidecar;
+pub mod signature;
 pub mod state;
 pub mod time;
 pub mod updater;
@@ -23,10 +24,10 @@ pub use codec::{
 };
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
-    default_config_path, default_local_data_dir, load_or_init_config, resolve_unix_config_dir,
-    sanitize_config, save_config_atomic, AlbionConfig, AlbionServer, AppConfig, AudioConfig,
-    CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, HudPosition, MicInputMode, StorageConfig,
-    VideoQuality, CURRENT_CONFIG_VERSION,
+    default_config_path, default_local_data_dir, load_or_init_config, persistent_data_dir,
+    resolve_unix_config_dir, sanitize_config, save_config_atomic, AlbionConfig, AlbionServer,
+    AppConfig, AudioConfig, CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, HudPosition,
+    MicInputMode, StorageConfig, VideoQuality, CURRENT_CONFIG_VERSION,
 };
 pub use error::{CoreError, CoreResult};
 pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};

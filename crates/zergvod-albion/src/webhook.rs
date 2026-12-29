@@ -10,6 +10,8 @@ use crate::format::{icon_url, item_name, number, silver};
 /// Discord takes no larger files.
 pub(crate) const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
+pub(crate) const TEST_PAYLOAD: &str = r#"{"username":"ZergVOD","content":"ZergVOD is connected. Kill and death cards will show up here."}"#;
+
 /// Whether `url` is a Discord webhook.
 pub fn valid_url(url: &str) -> bool {
     const HOSTS: [&str; 4] = [

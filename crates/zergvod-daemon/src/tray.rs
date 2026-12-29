@@ -1,4 +1,9 @@
-//! Native OS system tray icon + menu matching DESIGN.md Section 4A (0.00% CPU idle).
+//! The icon next to the clock, its menu, and the notifications that belong to it. Nothing here runs
+//! until the user or the recorder does something.
+
+use zergvod_core::HotkeyConfig;
+
+use crate::icons::TrayVisualState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -7,76 +12,105 @@ pub enum TrayAction {
     DropBookmark,
     OpenLibrary,
     OpenSettings,
+    /// By its position in `zergvod_albion::activity::PRESETS`.
+    ChooseActivity(usize),
+    ToggleReplay,
+    CheckUpdates,
+    /// A notification was clicked.
+    OpenNews,
     Quit,
+}
+
+/// What the icon and its menu show.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrayStatus {
+    pub visual: TrayVisualState,
+    pub tooltip: String,
+    /// The first line of the menu.
+    pub status: String,
+    /// A clip can be saved now.
+    pub captures: bool,
+    pub replay_on: bool,
+    /// The menu text for that.
+    pub replay_label: String,
+    /// The chosen preset, while presets are on.
+    pub activity: Option<usize>,
+    pub hotkeys: HotkeyConfig,
 }
 
 #[cfg(target_os = "windows")]
 pub mod win {
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, OnceLock};
     use std::thread::{self, JoinHandle};
 
     use parking_lot::Mutex;
     use tracing::warn;
-    use windows::core::PCWSTR;
+    use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIIF_NOSOUND,
+        NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, HICON, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem,
+        TrackPopupMenu, TranslateMessage, HICON, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
-    use super::TrayAction;
+    use zergvod_albion::activity::PRESETS;
+
+    use super::{TrayAction, TrayStatus};
     use crate::icons::win::create_tray_hicon;
     use crate::icons::TrayVisualState;
 
     const WM_TRAY_EVENT: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE_STATE: u32 = WM_APP + 2;
+    const WM_TRAY_NEWS: u32 = WM_APP + 3;
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     const IDM_STATUS: usize = 1000;
-    const IDM_SAVE_REPLAY: usize = 1001;
-    const IDM_TOGGLE_RECORD: usize = 1002;
-    const IDM_DROP_BOOKMARK: usize = 1003;
-    const IDM_OPEN_LIBRARY: usize = 1004;
-    const IDM_SETTINGS: usize = 1005;
-    const IDM_QUIT: usize = 1006;
+    /// Menu numbers count up from here in the order of this list.
+    const IDM_FIRST: usize = 1001;
+    const ACTIONS: [TrayAction; 8] = [
+        TrayAction::OpenLibrary,
+        TrayAction::SaveReplay,
+        TrayAction::ToggleRecord,
+        TrayAction::DropBookmark,
+        TrayAction::ToggleReplay,
+        TrayAction::OpenSettings,
+        TrayAction::CheckUpdates,
+        TrayAction::Quit,
+    ];
+    const IDM_ACTIVITY: usize = 1100;
+
+    fn action_of(command: usize) -> Option<TrayAction> {
+        if (IDM_ACTIVITY..IDM_ACTIVITY + PRESETS.len()).contains(&command) {
+            return Some(TrayAction::ChooseActivity(command - IDM_ACTIVITY));
+        }
+        ACTIONS.get(command.checked_sub(IDM_FIRST)?).copied()
+    }
 
     type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
+    #[derive(Default)]
     struct TrayShared {
-        visual: TrayVisualState,
-        status_label: String,
+        status: TrayStatus,
         callback: Option<TrayCallback>,
         /// The icon that is shown, and the state it stands for.
         current_icon: Option<(isize, TrayVisualState)>,
-        hotkeys: zergvod_core::HotkeyConfig,
+        /// Text and whether it is a problem.
+        news: VecDeque<(String, bool)>,
     }
 
     static TRAY_SHARED: OnceLock<Mutex<TrayShared>> = OnceLock::new();
     fn shared() -> &'static Mutex<TrayShared> {
-        TRAY_SHARED.get_or_init(|| {
-            Mutex::new(TrayShared {
-                visual: TrayVisualState::Armed,
-                status_label: "ZergVOD".to_string(),
-                callback: None,
-                current_icon: None,
-                hotkeys: Default::default(),
-            })
-        })
-    }
-
-    /// Hotkeys shown next to the menu items.
-    pub fn set_menu_hotkeys(hotkeys: zergvod_core::HotkeyConfig) {
-        shared().lock().hotkeys = hotkeys;
+        TRAY_SHARED.get_or_init(Mutex::default)
     }
 
     pub struct NativeTray {
@@ -87,14 +121,12 @@ pub mod win {
 
     impl NativeTray {
         pub fn start(
-            initial_state: TrayVisualState,
-            initial_status: String,
+            status: TrayStatus,
             callback: impl Fn(TrayAction) + Send + Sync + 'static,
         ) -> Self {
             {
                 let mut s = shared().lock();
-                s.visual = initial_state;
-                s.status_label = initial_status;
+                s.status = status;
                 s.callback = Some(Arc::new(callback));
             }
             let hwnd = Arc::new(Mutex::new(0isize));
@@ -117,38 +149,34 @@ pub mod win {
             }
         }
 
-        pub fn set_state(&self, visual: TrayVisualState, status_label: String) {
-            {
-                let mut s = shared().lock();
-                s.visual = visual;
-                s.status_label = status_label;
+        pub fn set_status(&self, status: TrayStatus) {
+            let mut s = shared().lock();
+            if s.status != status {
+                s.status = status;
+                drop(s);
+                self.post(WM_TRAY_UPDATE_STATE);
             }
+        }
+
+        /// Shows a Windows notification.
+        pub fn notify(&self, text: String, is_error: bool) {
+            shared().lock().news.push_back((text, is_error));
+            self.post(WM_TRAY_NEWS);
+        }
+
+        fn post(&self, message: u32) {
             let raw = *self.hwnd.lock();
             if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
                 unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw as *mut core::ffi::c_void)),
-                        WM_TRAY_UPDATE_STATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
                 }
             }
         }
 
         pub fn stop(&mut self) {
             self.stop_flag.store(true, Ordering::SeqCst);
-            let raw = *self.hwnd.lock();
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw as *mut core::ffi::c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+            self.post(WM_CLOSE);
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
             }
@@ -201,11 +229,7 @@ pub mod win {
             };
 
             *hwnd_slot.lock() = hwnd.0 as usize as isize;
-            let (visual, tip) = {
-                let s = shared().lock();
-                (s.visual, s.status_label.clone())
-            };
-            update_shell_icon(hwnd, visual, &tip, true);
+            update_shell_icon(hwnd, true);
             let _ = ready_tx.send(());
 
             let mut msg = MSG::default();
@@ -229,8 +253,12 @@ pub mod win {
         }
     }
 
-    fn update_shell_icon(hwnd: HWND, state: TrayVisualState, tooltip: &str, add: bool) {
-        // While recording, only the time in the tooltip changes every second.
+    fn update_shell_icon(hwnd: HWND, add: bool) {
+        let TrayStatus {
+            visual: state,
+            tooltip,
+            ..
+        } = shared().lock().status.clone();
         let shown = shared().lock().current_icon.map(|(_, shown)| shown);
         let icon = if add || shown != Some(state) {
             create_tray_hicon(state)
@@ -268,6 +296,28 @@ pub mod win {
         }
     }
 
+    fn show_news(hwnd: HWND) {
+        let Some((text, is_error)) = shared().lock().news.pop_front() else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            // The sounds of ZergVOD are enough.
+            dwInfoFlags: NIIF_NOSOUND | if is_error { NIIF_WARNING } else { NIIF_NONE },
+            ..Default::default()
+        };
+        let title: Vec<u16> = "ZergVOD".encode_utf16().collect();
+        nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+        let text: Vec<u16> = text.encode_utf16().take(255).collect();
+        nid.szInfo[..text.len()].copy_from_slice(&text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -276,11 +326,11 @@ pub mod win {
     ) -> LRESULT {
         match msg {
             WM_TRAY_UPDATE_STATE => {
-                let (visual, tip) = {
-                    let s = shared().lock();
-                    (s.visual, s.status_label.clone())
-                };
-                update_shell_icon(hwnd, visual, &tip, false);
+                update_shell_icon(hwnd, false);
+                LRESULT(0)
+            }
+            WM_TRAY_NEWS => {
+                show_news(hwnd);
                 LRESULT(0)
             }
             WM_TRAY_EVENT => {
@@ -289,22 +339,14 @@ pub mod win {
                     show_context_menu(hwnd);
                 } else if ev == WM_LBUTTONDBLCLK {
                     dispatch_action(TrayAction::OpenLibrary);
+                } else if ev == NIN_BALLOONUSERCLICK {
+                    dispatch_action(TrayAction::OpenNews);
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                let action = match cmd {
-                    IDM_SAVE_REPLAY => Some(TrayAction::SaveReplay),
-                    IDM_TOGGLE_RECORD => Some(TrayAction::ToggleRecord),
-                    IDM_DROP_BOOKMARK => Some(TrayAction::DropBookmark),
-                    IDM_OPEN_LIBRARY => Some(TrayAction::OpenLibrary),
-                    IDM_SETTINGS => Some(TrayAction::OpenSettings),
-                    IDM_QUIT => Some(TrayAction::Quit),
-                    _ => None,
-                };
-                if let Some(a) = action {
-                    dispatch_action(a);
+                if let Some(action) = action_of(wparam.0 & 0xFFFF) {
+                    dispatch_action(action);
                 }
                 LRESULT(0)
             }
@@ -323,11 +365,7 @@ pub mod win {
             other => {
                 let tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
                 if tb != 0 && other == tb {
-                    let (visual, tip) = {
-                        let s = shared().lock();
-                        (s.visual, s.status_label.clone())
-                    };
-                    update_shell_icon(hwnd, visual, &tip, true);
+                    update_shell_icon(hwnd, true);
                     return LRESULT(0);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -347,46 +385,81 @@ pub mod win {
     }
 
     fn show_context_menu(hwnd: HWND) {
-        let (visual, status_label, hotkeys) = {
-            let s = shared().lock();
-            (s.visual, s.status_label.clone(), s.hotkeys.clone())
+        let st = shared().lock().status.clone();
+        let with_key = |label: &str, key: &str| {
+            if key.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}\t{key}")
+            }
+        };
+        let when = |possible: bool| if possible { MF_STRING } else { MF_GRAYED };
+        let is_recording = st.visual == TrayVisualState::Recording;
+        let session = if is_recording {
+            "Stop session recording"
+        } else {
+            "Record session"
         };
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            append_item(menu, MF_STRING | MF_GRAYED, IDM_STATUS, &status_label);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(
-                menu,
-                MF_STRING,
-                IDM_SAVE_REPLAY,
-                &format!("Save Replay Clip\t{}", hotkeys.save_replay),
-            );
-            let rec_verb = if visual == TrayVisualState::Recording {
-                "Stop"
-            } else {
-                "Start"
+            let add = |action: TrayAction, flags, label: &str| {
+                let place = ACTIONS
+                    .iter()
+                    .position(|a| *a == action)
+                    .unwrap_or_default();
+                append_item(menu, flags, IDM_FIRST + place, label);
             };
-            append_item(
-                menu,
-                MF_STRING,
-                IDM_TOGGLE_RECORD,
-                &format!("{rec_verb} Recording\t{}", hotkeys.toggle_record),
+            let line = || {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            };
+            append_item(menu, MF_GRAYED, IDM_STATUS, &st.status);
+            add(TrayAction::OpenLibrary, MF_STRING, "Recordings");
+            let recordings = IDM_FIRST as u32;
+            let _ = SetMenuDefaultItem(menu, recordings, 0);
+            line();
+            add(
+                TrayAction::SaveReplay,
+                when(st.captures),
+                &with_key("Save clip", &st.hotkeys.save_replay),
             );
-            if visual == TrayVisualState::Recording {
-                append_item(
-                    menu,
-                    MF_STRING,
-                    IDM_DROP_BOOKMARK,
-                    &format!("Drop Bookmark\t{}", hotkeys.add_bookmark),
-                );
+            add(
+                TrayAction::ToggleRecord,
+                MF_STRING,
+                &with_key(session, &st.hotkeys.toggle_record),
+            );
+            add(
+                TrayAction::DropBookmark,
+                when(st.captures),
+                &with_key("Add marker", &st.hotkeys.add_bookmark),
+            );
+            if let (Some(chosen), Ok(list)) = (st.activity, CreatePopupMenu()) {
+                for (i, preset) in PRESETS.iter().enumerate() {
+                    let checked = if i == chosen {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                    append_item(list, MF_STRING | checked, IDM_ACTIVITY + i, preset.name);
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, list.0 as usize, w!("Activity"));
             }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MF_STRING, IDM_OPEN_LIBRARY, "Open Library");
-            append_item(menu, MF_STRING, IDM_SETTINGS, "Settings");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MF_STRING, IDM_QUIT, "Quit ZergVOD");
+            line();
+            let checked = if st.replay_on {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            add(
+                TrayAction::ToggleReplay,
+                MF_STRING | checked,
+                &st.replay_label,
+            );
+            add(TrayAction::OpenSettings, MF_STRING, "Settings...");
+            add(TrayAction::CheckUpdates, MF_STRING, "Check for updates");
+            line();
+            add(TrayAction::Quit, MF_STRING, "Exit");
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -426,7 +499,7 @@ pub mod mac {
 
     use parking_lot::Mutex;
 
-    use super::TrayAction;
+    use super::{TrayAction, TrayStatus};
     use crate::icons::{tray_png_bytes, TrayVisualState};
 
     type MacTrayCallback = extern "C" fn(action_id: u32);
@@ -475,35 +548,38 @@ pub mod mac {
         }
     }
 
-    /// Native macOS `NSStatusItem` menu bar icon + `NSMenu` using Split Aperture Q icons.
+    /// The menu bar icon. Its menu has the basic actions only.
     pub struct NativeTray;
 
     impl NativeTray {
         pub fn start(
-            initial_state: TrayVisualState,
-            initial_status: String,
+            status: TrayStatus,
             callback: impl Fn(TrayAction) + Send + Sync + 'static,
         ) -> Self {
             *mac_cb_slot().lock() = Some(Arc::new(callback));
-            let png = tray_png_bytes(initial_state, false);
-            let status_c = CString::new(initial_status)
+            let png = tray_png_bytes(status.visual, false, 32);
+            let status_c = CString::new(status.status)
                 .unwrap_or_else(|_| CString::new("ZergVOD").unwrap_or_default());
             unsafe {
                 zergvod_mac_ui_init(
                     png.as_ptr(),
                     png.len(),
                     status_c.as_ptr(),
-                    initial_state == TrayVisualState::Recording,
-                    initial_state == TrayVisualState::Idle,
+                    status.visual == TrayVisualState::Recording,
+                    status.visual == TrayVisualState::Idle,
                     on_mac_tray_action,
                 );
             }
             Self
         }
 
-        pub fn set_state(&self, visual: TrayVisualState, status_label: String) {
-            let png = tray_png_bytes(visual, false);
-            let status_c = CString::new(status_label)
+        /// The pill shows the same text, and nothing else here can.
+        pub fn notify(&self, _text: String, _is_error: bool) {}
+
+        pub fn set_status(&self, status: TrayStatus) {
+            let visual = status.visual;
+            let png = tray_png_bytes(visual, false, 32);
+            let status_c = CString::new(status.status)
                 .unwrap_or_else(|_| CString::new("ZergVOD").unwrap_or_default());
             unsafe {
                 zergvod_mac_tray_update(
@@ -547,27 +623,41 @@ pub mod linux {
     use zbus::object_server::SignalEmitter;
     use zbus::zvariant::{OwnedValue, Value};
 
-    use super::TrayAction;
-    use crate::icons::TrayVisualState;
+    use zergvod_albion::activity::PRESETS;
+
+    use super::{TrayAction, TrayStatus};
+    use crate::icons::{tray_argb_bytes, TrayVisualState};
 
     const MENU_STATUS: i32 = 1;
-    const MENU_SEP_1: i32 = 2;
-    const MENU_SAVE_REPLAY: i32 = 3;
-    const MENU_TOGGLE_REC: i32 = 4;
-    const MENU_BOOKMARK: i32 = 5;
-    const MENU_SEP_2: i32 = 6;
-    const MENU_OPEN_LIB: i32 = 7;
-    const MENU_SETTINGS: i32 = 8;
-    const MENU_SEP_3: i32 = 9;
-    const MENU_QUIT: i32 = 10;
+    /// Menu numbers count up from here in the order of this list.
+    const MENU_FIRST: i32 = 2;
+    const ACTIONS: [TrayAction; 8] = [
+        TrayAction::OpenLibrary,
+        TrayAction::SaveReplay,
+        TrayAction::ToggleRecord,
+        TrayAction::DropBookmark,
+        TrayAction::ToggleReplay,
+        TrayAction::OpenSettings,
+        TrayAction::CheckUpdates,
+        TrayAction::Quit,
+    ];
+    const MENU_ACTIVITY: i32 = 100;
+    /// Lines count up from here.
+    const MENU_LINE: i32 = 200;
+
+    fn action_of(id: i32) -> Option<TrayAction> {
+        if let Ok(preset @ 0..100) = usize::try_from(id - MENU_ACTIVITY) {
+            return (preset < PRESETS.len()).then_some(TrayAction::ChooseActivity(preset));
+        }
+        ACTIONS.get(usize::try_from(id - MENU_FIRST).ok()?).copied()
+    }
 
     type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
     type SniPixmap = (i32, i32, Vec<u8>);
     type SniToolTip = (String, Vec<SniPixmap>, String, String);
 
     struct LinuxTrayState {
-        visual: TrayVisualState,
-        status_label: String,
+        status: TrayStatus,
         revision: u32,
         dirty: bool,
         callback: TrayCallback,
@@ -621,8 +711,8 @@ pub mod linux {
 
         #[zbus(property)]
         fn icon_pixmap(&self) -> Vec<SniPixmap> {
-            let visual = self.state.lock().visual;
-            vec![(32, 32, render_icon_argb32(visual))]
+            let visual = self.state.lock().status.visual;
+            vec![(32, 32, tray_argb_bytes(visual).to_vec())]
         }
 
         #[zbus(property)]
@@ -632,7 +722,7 @@ pub mod linux {
                 String::new(),
                 Vec::new(),
                 "ZergVOD".to_string(),
-                st.status_label.clone(),
+                st.status.tooltip.clone(),
             )
         }
 
@@ -670,8 +760,12 @@ pub mod linux {
         map
     }
 
-    fn child_value(id: i32, props: HashMap<String, OwnedValue>) -> OwnedValue {
-        let tup: DbusMenuItem = (id, props, Vec::new());
+    fn child_value(
+        id: i32,
+        props: HashMap<String, OwnedValue>,
+        children: Vec<OwnedValue>,
+    ) -> OwnedValue {
+        let tup: DbusMenuItem = (id, props, children);
         OwnedValue::try_from(Value::from(tup)).unwrap_or_else(|_| OwnedValue::from(0i32))
     }
 
@@ -693,66 +787,79 @@ pub mod linux {
             _recursion_depth: i32,
             _property_names: Vec<String>,
         ) -> (u32, DbusMenuItem) {
-            let (rev, visual, status_label) = {
-                let st = self.state.lock();
-                (st.revision, st.visual, st.status_label.clone())
+            let (rev, st) = {
+                let state = self.state.lock();
+                (state.revision, state.status.clone())
             };
-            let is_rec = visual == TrayVisualState::Recording;
-            let mut children = vec![
-                child_value(
-                    MENU_STATUS,
-                    menu_props(&[
-                        ("label", Value::from(status_label.as_str())),
-                        ("enabled", Value::from(false)),
-                    ]),
-                ),
-                child_value(
-                    MENU_SEP_1,
-                    menu_props(&[("type", Value::from("separator"))]),
-                ),
-                child_value(
-                    MENU_SAVE_REPLAY,
-                    menu_props(&[("label", Value::from("Save Replay Clip"))]),
-                ),
-                child_value(
-                    MENU_TOGGLE_REC,
-                    menu_props(&[(
-                        "label",
-                        Value::from(if is_rec {
-                            "Stop Recording"
-                        } else {
-                            "Start Recording"
-                        }),
-                    )]),
-                ),
+            let item = |action: TrayAction, label: &str, enabled: bool| {
+                let place = ACTIONS
+                    .iter()
+                    .position(|a| *a == action)
+                    .unwrap_or_default();
+                let props = [
+                    ("label", Value::from(label)),
+                    ("enabled", Value::from(enabled)),
+                ];
+                child_value(MENU_FIRST + place as i32, menu_props(&props), Vec::new())
+            };
+            let line = |number: i32| {
+                let props = [("type", Value::from("separator"))];
+                child_value(MENU_LINE + number, menu_props(&props), Vec::new())
+            };
+            let checked = |label: &str, on: bool| {
+                menu_props(&[
+                    ("label", Value::from(label)),
+                    ("toggle-type", Value::from("checkmark")),
+                    ("toggle-state", Value::from(i32::from(on))),
+                ])
+            };
+            let session = if st.visual == TrayVisualState::Recording {
+                "Stop session recording"
+            } else {
+                "Record session"
+            };
+            let status = [
+                ("label", Value::from(st.status.as_str())),
+                ("enabled", Value::from(false)),
             ];
-            if is_rec {
+            let mut children = vec![
+                child_value(MENU_STATUS, menu_props(&status), Vec::new()),
+                item(TrayAction::OpenLibrary, "Recordings", true),
+                line(1),
+                item(TrayAction::SaveReplay, "Save clip", st.captures),
+                item(TrayAction::ToggleRecord, session, true),
+                item(TrayAction::DropBookmark, "Add marker", st.captures),
+            ];
+            if let Some(chosen) = st.activity {
+                let presets = PRESETS.iter().enumerate().map(|(i, preset)| {
+                    let props = checked(preset.name, i == chosen);
+                    child_value(MENU_ACTIVITY + i as i32, props, Vec::new())
+                });
+                let props = [
+                    ("label", Value::from("Activity")),
+                    ("children-display", Value::from("submenu")),
+                ];
                 children.push(child_value(
-                    MENU_BOOKMARK,
-                    menu_props(&[("label", Value::from("Drop Bookmark"))]),
+                    MENU_LINE + 9,
+                    menu_props(&props),
+                    presets.collect(),
                 ));
             }
+            let replay = ACTIONS
+                .iter()
+                .position(|a| *a == TrayAction::ToggleReplay)
+                .unwrap_or_default();
             children.extend([
+                line(2),
                 child_value(
-                    MENU_SEP_2,
-                    menu_props(&[("type", Value::from("separator"))]),
+                    MENU_FIRST + replay as i32,
+                    checked(&st.replay_label, st.replay_on),
+                    Vec::new(),
                 ),
-                child_value(
-                    MENU_OPEN_LIB,
-                    menu_props(&[("label", Value::from("Open Library"))]),
-                ),
-                child_value(
-                    MENU_SETTINGS,
-                    menu_props(&[("label", Value::from("Settings"))]),
-                ),
-                child_value(
-                    MENU_SEP_3,
-                    menu_props(&[("type", Value::from("separator"))]),
-                ),
-                child_value(
-                    MENU_QUIT,
-                    menu_props(&[("label", Value::from("Quit ZergVOD"))]),
-                ),
+                item(TrayAction::OpenSettings, "Settings...", true),
+                item(TrayAction::CheckUpdates, "Check for updates", true),
+                line(3),
+                item(TrayAction::Quit, "Exit", true),
             ]);
 
             let root: DbusMenuItem = (
@@ -767,16 +874,7 @@ pub mod linux {
             if event_id != "clicked" {
                 return;
             }
-            let action = match id {
-                MENU_SAVE_REPLAY => Some(TrayAction::SaveReplay),
-                MENU_TOGGLE_REC => Some(TrayAction::ToggleRecord),
-                MENU_BOOKMARK => Some(TrayAction::DropBookmark),
-                MENU_OPEN_LIB => Some(TrayAction::OpenLibrary),
-                MENU_SETTINGS => Some(TrayAction::OpenSettings),
-                MENU_QUIT => Some(TrayAction::Quit),
-                _ => None,
-            };
-            if let Some(a) = action {
+            if let Some(a) = action_of(id) {
                 let cb = Arc::clone(&self.state.lock().callback);
                 thread::spawn(move || cb(a));
             }
@@ -795,7 +893,7 @@ pub mod linux {
     }
 
     /// Zero-GTK Linux system tray implemented directly over D-Bus (`org.kde.StatusNotifierItem`
-    /// + `com.canonical.dbusmenu`) with Split Aperture Q Idle/Armed/Recording icons.
+    /// + `com.canonical.dbusmenu`).
     pub struct NativeTray {
         state: Arc<Mutex<LinuxTrayState>>,
         notify: Arc<Condvar>,
@@ -805,13 +903,11 @@ pub mod linux {
 
     impl NativeTray {
         pub fn start(
-            initial_state: TrayVisualState,
-            initial_status: String,
+            status: TrayStatus,
             callback: impl Fn(TrayAction) + Send + Sync + 'static,
         ) -> Self {
             let state = Arc::new(Mutex::new(LinuxTrayState {
-                visual: initial_state,
-                status_label: initial_status,
+                status,
                 revision: 1,
                 dirty: false,
                 callback: Arc::new(callback),
@@ -835,15 +931,51 @@ pub mod linux {
             }
         }
 
-        pub fn set_state(&self, visual: TrayVisualState, status_label: String) {
+        pub fn set_status(&self, status: TrayStatus) {
             let mut st = self.state.lock();
-            st.visual = visual;
-            st.status_label = status_label;
-            st.revision = st.revision.wrapping_add(1);
-            st.dirty = true;
-            drop(st);
-            self.notify.notify_all();
+            if st.status != status {
+                st.status = status;
+                st.revision = st.revision.wrapping_add(1);
+                st.dirty = true;
+                drop(st);
+                self.notify.notify_all();
+            }
         }
+
+        pub fn notify(&self, text: String, _is_error: bool) {
+            send_notification(text, 5_000);
+        }
+    }
+
+    /// A notification of the desktop that is not kept in its list.
+    pub fn send_notification(text: String, ms: u32) {
+        thread::spawn(move || {
+            let Ok(conn) = Connection::session() else {
+                return;
+            };
+            let Ok(proxy) = Proxy::new(
+                &conn,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+            ) else {
+                return;
+            };
+            let hints = HashMap::from([("transient", Value::from(true))]);
+            let _: Result<u32, _> = proxy.call(
+                "Notify",
+                &(
+                    "ZergVOD",
+                    0u32,
+                    "com.qubitman.ZergVOD",
+                    "ZergVOD",
+                    text,
+                    Vec::<&str>::new(),
+                    hints,
+                    ms as i32,
+                ),
+            );
+        });
     }
 
     impl Drop for NativeTray {
@@ -938,44 +1070,5 @@ pub mod linux {
                 }
             }
         }
-    }
-
-    /// Renders a 32x32 ARGB32 (big-endian per SNI spec) Split Aperture Q icon with semantic tail color.
-    fn render_icon_argb32(state: TrayVisualState) -> Vec<u8> {
-        let size = 32usize;
-        let mut argb = vec![0u8; size * size * 4];
-        let (tr, tg, tb) = match state {
-            TrayVisualState::Idle => (0xA1u8, 0xA1u8, 0xAAu8),
-            TrayVisualState::Armed => (0xF5u8, 0x9Eu8, 0x0Bu8),
-            TrayVisualState::Recording => (0xFFu8, 0x3Bu8, 0x30u8),
-        };
-        let cx = 15.5f32;
-        let cy = 15.5f32;
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let off = (y * size + x) * 4;
-
-                let on_ring = (7.2..=12.4).contains(&dist) && !(dx > 3.0 && dy > 3.0);
-                let tail_proj = (dx + dy) * std::f32::consts::FRAC_1_SQRT_2;
-                let tail_perp = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
-                let on_tail = (4.8..=14.8).contains(&tail_proj) && tail_perp <= 2.4;
-
-                if on_tail {
-                    argb[off] = 0xFF;
-                    argb[off + 1] = tr;
-                    argb[off + 2] = tg;
-                    argb[off + 3] = tb;
-                } else if on_ring {
-                    argb[off] = 0xFF;
-                    argb[off + 1] = 0xF4;
-                    argb[off + 2] = 0xF4;
-                    argb[off + 3] = 0xF5;
-                }
-            }
-        }
-        argb
     }
 }

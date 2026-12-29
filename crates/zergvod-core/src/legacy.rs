@@ -68,7 +68,6 @@ fn config_from_v4(json: &Value) -> AppConfig {
         .map(|dir| PathBuf::from(expand_env(dir)));
     cfg.check_updates = flag("CheckUpdates", true);
     cfg.first_run_done = version < 2 || flag("FirstRunDone", false);
-    cfg.desktop_shortcut_prompt_dismissed = cfg.first_run_done;
 
     let storage = &mut cfg.storage;
     storage.limit_gb = small("StorageLimitGB").unwrap_or(storage.limit_gb);

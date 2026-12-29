@@ -12,20 +12,6 @@ fn start_of(review: &Review) -> (CivilTime, i64) {
     (local_civil(secs), secs)
 }
 
-/// The heading of a fight: `Kill: Solo (12,345 fame)` or `Death: by Gank +5`.
-fn title(fight: &Fight) -> String {
-    if !fight.kill {
-        let who = fight.who.strip_prefix("Killed ").unwrap_or(&fight.who);
-        return format!("Death: {who}");
-    }
-    let last = fight.sub.rsplit(" \u{b7} ").next().unwrap_or_default();
-    let fame = last.strip_suffix(" fame");
-    match fame.filter(|n| n.chars().all(|c| c.is_ascii_digit() || c == ',')) {
-        Some(n) => format!("Kill: {} ({n} fame)", fight.who),
-        None => format!("Kill: {}", fight.who),
-    }
-}
-
 pub fn markdown(name: &str, review: &Review) -> String {
     let (t, _) = start_of(review);
     let mut out = format!(
@@ -54,7 +40,7 @@ pub fn markdown(name: &str, review: &Review) -> String {
         out.push_str(&format!(
             "### {} - {}\n\n> {}\n\n",
             clock(fight.t),
-            title(fight),
+            fight.title(),
             fight.verdict
         ));
         for note in &fight.notes {
