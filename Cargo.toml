@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zergvod-core",
+    "crates/zergvod-capture",
+    "crates/zergvod-encode",
+    "crates/zergvod-audio",
+    "crates/zergvod-hotkey",
+    "crates/zergvod-export",
+    "crates/zergvod-daemon",
+    "crates/zergvod-ui-shell",
+    "crates/zergvod-app",
+]
+
+[workspace.package]
+version = "5.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/QubitMan-hub/ZergVOD"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+bytes = "1.10"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tempfile = "3.19"
+
+zergvod-core = { path = "crates/zergvod-core" }
+zergvod-capture = { path = "crates/zergvod-capture" }
+zergvod-encode = { path = "crates/zergvod-encode" }
+zergvod-export = { path = "crates/zergvod-export" }
+zergvod-audio = { path = "crates/zergvod-audio" }
+zergvod-hotkey = { path = "crates/zergvod-hotkey" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

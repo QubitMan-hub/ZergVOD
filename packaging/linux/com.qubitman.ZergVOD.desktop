@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=ZergVOD
+GenericName=Screen & Game Recorder
+Comment=Lightweight screen and game recorder with Instant Replay
+Exec=ZergVOD
+Icon=com.qubitman.ZergVOD
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=screen;recorder;replay;clip;capture;gaming;
+StartupWMClass=ZergVOD
+Actions=OpenLibrary;OpenSettings;
+
+[Desktop Action OpenLibrary]
+Name=Open Clip Library
+Exec=ZergVOD --ui
+
+[Desktop Action OpenSettings]
+Name=Settings
+Exec=ZergVOD --settings

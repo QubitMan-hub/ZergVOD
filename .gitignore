@@ -1,5 +1,7 @@
-﻿bin/
+bin/
 obj/
+target/
+dist/
 *.exe
 *.pdb
 recordings/

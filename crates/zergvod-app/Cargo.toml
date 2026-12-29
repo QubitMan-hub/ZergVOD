@@ -1,0 +1,23 @@
+[package]
+name = "zergvod-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single portable ZergVOD binary combining headless tray daemon, on-demand native OS WebView UI, and CLI"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ZergVOD"
+path = "src/main.rs"
+
+[dependencies]
+tracing-subscriber.workspace = true
+zergvod-core.workspace = true
+zergvod-daemon = { path = "../zergvod-daemon" }
+zergvod-ui-shell = { path = "../zergvod-ui-shell" }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"

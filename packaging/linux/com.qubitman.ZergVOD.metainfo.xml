@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.qubitman.ZergVOD</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>ZergVOD</name>
+  <summary>Lightweight screen and game recorder</summary>
+  <description>
+    <p>
+      ZergVOD is a fast, bloat-free screen and game recorder with in-RAM Instant Replay,
+      crash-safe recording, lossless trimming, separate tracks for the desktop and the
+      microphone, and a window that uses no memory when closed.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.qubitman.ZergVOD.desktop</launchable>
+  <url type="homepage">https://github.com/QubitMan-hub/ZergVOD</url>
+  <url type="bugtracker">https://github.com/QubitMan-hub/ZergVOD/issues</url>
+  <content_rating type="oars-1.1" />
+</component>

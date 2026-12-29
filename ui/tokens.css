@@ -1,0 +1,47 @@
+/* ZergVOD design tokens (Obsidian / Snow / Vermilion), described in docs/DESIGN.md. */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces (Matte Obsidian Elevation Scale) */
+  --zergvod-bg-canvas: #0B0C10;        /* Window backdrop / video letterbox */
+  --zergvod-bg-surface: #111318;       /* Primary panels, sidebar, library grid */
+  --zergvod-bg-elevated: #171A21;      /* Cards, popovers, dropdowns, floating HUD */
+  --zergvod-bg-hover: #1E222B;         /* Hover state on interactive surfaces */
+  --zergvod-bg-active: #252A36;        /* Pressed / selected state */
+
+  /* Hairline Borders */
+  --zergvod-border-subtle: rgba(255, 255, 255, 0.06);
+  --zergvod-border-default: rgba(255, 255, 255, 0.10);
+  --zergvod-border-strong: rgba(255, 255, 255, 0.18);
+
+  /* Text / Foreground Hierarchy */
+  --zergvod-text-primary: #F4F4F5;     /* Crisp snow white (primary labels, headings) */
+  --zergvod-text-secondary: #A1A1AA;   /* Cool neutral gray (metadata, captions) */
+  --zergvod-text-muted: #8C8C96;       /* Hints, keyboard shortcuts, disabled copy (>=4.5:1 AA on obsidian) */
+
+  /* Brand & Semantic Accents */
+  --zergvod-accent: #FF3B30;           /* Vermilion Signal Red (Record, primary CTA, active trim) */
+
+  --zergvod-status-armed: #F59E0B;     /* Warm Amber (Replay buffer armed / ready) */
+  --zergvod-status-armed-soft: rgba(245, 158, 11, 0.14);
+
+  --zergvod-status-saved: #22C55E;     /* Calm Emerald (Clip saved / copied to clipboard) */
+
+  --zergvod-status-idle: #A1A1AA;
+
+  /* Typography */
+  --zergvod-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Inter, Roboto, sans-serif;
+  --zergvod-font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  /* Radii (Swiss / Hardware Precision) */
+  --zergvod-radius-sm: 6px;
+  --zergvod-radius-md: 10px;
+
+  /* Shadows */
+  --zergvod-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--zergvod-border-default);
+
+  /* Motion */
+  --zergvod-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --zergvod-dur-fast: 120ms;
+}

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call: # the release runs these checks too
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub sometimes has no free arm64 Mac (macos-latest) and then cancels the job.
+        os: [windows-latest, macos-26-intel, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux WebView & packaging validation tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev desktop-file-utils
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace --all-targets
+
+      - name: Run the ZergVOD binary, its selftest and probe
+        run: |
+          cargo run --bin ZergVOD -- --smoke
+          cargo run --bin ZergVOD -- selftest
+          cargo run --bin ZergVOD -- probe
+          cargo run --bin ZergVOD -- help
+
+      - name: Record and export on a Windows PC without a graphics card or sound
+        if: runner.os == 'Windows'
+        run: |
+          $zergvod = "target\debug\ZergVOD.exe"
+          Start-Process $zergvod --background
+          for ($i = 0; $i -lt 60 -and !(Test-Path "$env:LOCALAPPDATA\ZergVOD\daemon.ipc.json"); $i++) { Start-Sleep -Milliseconds 500 }
+          $clip = "$env:RUNNER_TEMP\ZergVOD_ci_rec.mp4"
+          & $zergvod record start $clip
+          Start-Sleep 5
+          $saved = & $zergvod record stop | Out-String | ConvertFrom-Json
+          $saved.data
+          if ($saved.data.duration_ms -lt 4000) { throw "The recording is too short" }
+          & $zergvod export $clip --preset vertical
+          if ($LASTEXITCODE) { throw "The export failed" }
+
+      - name: Set up ZergVOD on a Windows PC that misses WebView2
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .github/first_start.ps1 -Exe target\debug\ZergVOD.exe -Pictures "$env:RUNNER_TEMP\first-start"
+
+      - name: Validate macOS ZergVOD.app and ZergVOD.dmg packaging
+        if: runner.os == 'macOS'
+        run: |
+          chmod +x packaging/macos/build_dmg.sh
+          ./packaging/macos/build_dmg.sh target/debug/ZergVOD 0.1.0 x86_64 /tmp/zergvod-ci-dist
+          test -s /tmp/zergvod-ci-dist/ZergVOD-0.1.0-macos-x86_64.dmg
+
+      - name: Validate Linux ZergVOD.AppDir and FreeDesktop entry
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x packaging/linux/build_appimage.sh
+          ./packaging/linux/build_appimage.sh target/debug/ZergVOD 0.1.0 x86_64 /tmp/zergvod-ci-dist --appdir-only
+          test -x /tmp/zergvod-ci-dist/ZergVOD.AppDir/AppRun

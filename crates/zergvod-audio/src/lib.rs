@@ -1,0 +1,160 @@
+pub mod dsp;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod mac;
+#[cfg(target_os = "windows")]
+pub mod win;
+
+use zergvod_core::{AudioTrackConfig, EncodedPacket};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use dsp::{
+    classify_speaker_layout, AdaptiveMicGate, BurstJitterTracker, ChannelDownmixer,
+    CleanMicDenoiser, HighPass80Hz, PhaseContinuousResampler, SoftKneeLimiter, XlrAutoCenter,
+    TARGET_SAMPLE_RATE,
+};
+
+/// Audio backend and DSP errors.
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("{0}")]
+    InitFailed(String),
+}
+
+pub type AudioResult<T> = Result<T, AudioError>;
+
+/// Logical multi-track audio roles recorded cleanly without virtual audio cables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTrackRole {
+    SystemMix,
+    Game,
+    Comms,
+    Microphone,
+}
+
+/// Speaker channel layout parsed from OS channel masks (2.1..7.1.4 Atmos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpeakerLayout {
+    Mono,
+    Stereo,
+    Surround21,
+    Quad,
+    Surround51,
+    Surround51Side,
+    Surround71,
+    Atmos714,
+    Unknown(u16),
+}
+
+/// Metadata describing an OS audio input or output endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_input: bool,
+    pub is_default: bool,
+    pub is_bluetooth: bool,
+    pub native_sample_rate_hz: u32,
+    pub native_channels: u16,
+    pub layout: SpeakerLayout,
+}
+
+/// What audio source to capture on a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSourceSpec {
+    /// Default system output loopback (all desktop/game/music audio).
+    SystemLoopback,
+    /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS).
+    ProcessLoopback { pid: u32, include_tree: bool },
+    /// Only this app's audio (`include`), or everything except it. Found by process name, so the
+    /// app may start later or restart while the stream runs.
+    #[cfg(target_os = "windows")]
+    AppLoopback { process_name: String, include: bool },
+    /// Default microphone input.
+    DefaultMic,
+    /// Specific microphone input by OS device ID.
+    MicDevice(String),
+}
+
+impl AudioSourceSpec {
+    pub fn role(&self) -> AudioTrackRole {
+        match self {
+            Self::SystemLoopback => AudioTrackRole::SystemMix,
+            Self::ProcessLoopback { .. } => AudioTrackRole::Game,
+            #[cfg(target_os = "windows")]
+            Self::AppLoopback { .. } => AudioTrackRole::Comms,
+            Self::DefaultMic | Self::MicDevice(_) => AudioTrackRole::Microphone,
+        }
+    }
+}
+
+/// Timestamped 48 kHz interleaved stereo `f32` PCM chunk emitted by an audio capture stream.
+#[derive(Debug, Clone)]
+pub struct AudioPacketPcm {
+    pub pts_us: i64,
+    pub sample_rate: u32,
+    pub stereo_f32: Vec<f32>,
+}
+
+/// Running OS audio capture stream yielding normalized 48 kHz stereo `f32` chunks.
+pub trait AudioCaptureStream: Send {
+    fn drain_packets(&mut self) -> Vec<AudioPacketPcm>;
+    /// True once a per-app stream had to switch to everything the PC plays.
+    fn records_all_apps(&self) -> bool {
+        false
+    }
+    fn stop(&mut self);
+}
+
+/// In-process audio encoder converting 48 kHz stereo `f32` PCM into MP4-ready `EncodedPacket`s.
+pub trait AudioEncoder: Send {
+    fn track_config(&self) -> AudioTrackConfig;
+    fn encode_stereo_f32(
+        &mut self,
+        interleaved_stereo: &[f32],
+        pts_us: i64,
+    ) -> AudioResult<Vec<EncodedPacket>>;
+    fn flush(&mut self) -> AudioResult<Vec<EncodedPacket>>;
+}
+
+/// Cross-platform audio capture & encode backend contract.
+pub trait AudioBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn list_devices(&self) -> AudioResult<Vec<AudioDeviceInfo>>;
+    /// Whether using these devices makes a Bluetooth headset sound worse.
+    fn bluetooth_headset_warning(&self, _devices: &[AudioDeviceInfo]) -> Option<String> {
+        None
+    }
+    fn start_capture(
+        &self,
+        source: AudioSourceSpec,
+        xlr_auto_center: bool,
+        mic_gate_enabled: bool,
+        clean_mic_rnnoise: bool,
+    ) -> AudioResult<Box<dyn AudioCaptureStream>>;
+    fn create_aac_encoder(
+        &self,
+        track_id: u8,
+        track_name: &str,
+        sample_rate: u32,
+        bitrate_bps: u32,
+    ) -> AudioResult<Box<dyn AudioEncoder>>;
+}
+
+pub fn default_backend() -> Box<dyn AudioBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(win::WinAudioBackend)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(mac::MacAudioBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxAudioBackend)
+    }
+}
