@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zergvod_core::{
     atomic_write_json, default_local_data_dir, repair_fmp4_in_place, sidecar_path_for_clip,
-    AppConfig, RecorderState,
+    AppConfig, CaptureTargetConfig, ClipKind, ClipSidecar, RecorderState,
 };
 use zergvod_export::load_or_probe_sidecar;
 use zergvod_hotkey::HotkeyAction;
 
-use crate::engine::{generate_unique_media_path, LiveCaptureEngine, LiveEngineStatus};
+use crate::engine::{LiveCaptureEngine, LiveEngineStatus};
+use crate::saving::new_media_path;
 
 /// Discovery file written atomically by `ZergVOD` daemon in the user-private app-data directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +98,7 @@ type HotkeyReloadHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub struct DaemonRuntime {
     pub config: Arc<Mutex<AppConfig>>,
     /// Where clips go while the user has not chosen a folder.
-    pub default_clips_dir: PathBuf,
+    pub default_output_dir: PathBuf,
     started: Instant,
     engine: LiveCaptureEngine,
     repaired_on_startup: Mutex<u32>,
@@ -114,10 +115,10 @@ pub struct DaemonRuntime {
 impl DaemonRuntime {
     /// Creates a runtime sharing `config` with `LoopbackHttpServer` and wired directly to
     /// `LiveCaptureEngine`. Nothing is captured until replay is armed or a recording starts.
-    pub fn new(config: Arc<Mutex<AppConfig>>, default_clips_dir: PathBuf) -> Self {
+    pub fn new(config: Arc<Mutex<AppConfig>>, default_output_dir: PathBuf) -> Self {
         Self {
             config,
-            default_clips_dir,
+            default_output_dir,
             started: Instant::now(),
             engine: LiveCaptureEngine::default(),
             repaired_on_startup: Mutex::new(0),
@@ -137,12 +138,21 @@ impl DaemonRuntime {
         &self.engine
     }
 
-    pub fn current_clips_dir(&self) -> PathBuf {
+    pub fn output_dir(&self) -> PathBuf {
         self.config
             .lock()
             .output_dir
             .clone()
-            .unwrap_or_else(|| self.default_clips_dir.clone())
+            .unwrap_or_else(|| self.default_output_dir.clone())
+    }
+
+    fn new_path(&self, kind: ClipKind) -> Result<PathBuf, String> {
+        let is_albion = self.engine.status().target_is_albion
+            || matches!(
+                self.config.lock().capture_target,
+                CaptureTargetConfig::AutoAlbion
+            );
+        new_media_path(&self.output_dir(), kind, is_albion, "")
     }
 
     pub fn set_wake_port(&self, port: u16) {
@@ -194,39 +204,22 @@ impl DaemonRuntime {
 
     /// Run at startup, before anything records: closes the recordings that a crash or power cut
     /// left open, and deletes half-written clips.
-    pub fn repair_unfinalized_in_dir(&self, dir: &Path) -> u32 {
+    pub fn repair_after_crash(&self) -> u32 {
+        let output = self.output_dir();
         let mut repaired = 0u32;
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_half_written(&name) {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            // The sidecar is written after the recording is closed. Files with other names may be
-            // from other programs, and a repair cuts off what it does not know.
-            let sidecar = sidecar_path_for_clip(&path);
-            if !name.starts_with("ZergVOD_") || !name.ends_with(".mp4") || sidecar.exists() {
-                continue;
-            }
-            match repair_fmp4_in_place(&path) {
-                Ok(rep) if rep.was_modified => {
-                    info!(
-                        path = %path.display(),
-                        fragments = rep.valid_fragments,
-                        truncated_bytes = rep.truncated_bytes,
-                        duration_ms = rep.duration_ms,
-                        "Repaired unfinalized fMP4 in place on startup"
-                    );
-                    repaired += 1;
-                    // The library would read the whole file again without it.
-                    if let Ok(sc) = load_or_probe_sidecar(&path) {
-                        let _ = sc.save_atomic(&sidecar);
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "Skipped non-fMP4 or unreadable file");
+        for folder in ["Sessions", "Clips", "Shared"] {
+            for entry in fs::read_dir(output.join(folder))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_half_written(&name) {
+                    let _ = fs::remove_file(&path);
+                } else if let Some(stem) = name.strip_suffix(".recording.json") {
+                    let video = path.with_file_name(format!("{stem}.mp4"));
+                    repaired += u32::from(repair_recording(&video, &path));
                 }
             }
         }
@@ -297,10 +290,9 @@ impl DaemonRuntime {
 
     fn cmd_record_start(&self, out_path: Option<PathBuf>) -> IpcResponse {
         let cfg = self.config.lock().clone();
-        let clips_dir = self.current_clips_dir();
         let target_path = match out_path {
             Some(p) => p,
-            None => match generate_unique_media_path(&clips_dir, "rec") {
+            None => match self.new_path(ClipKind::Session) {
                 Ok(p) => p,
                 Err(err) => return IpcResponse::err(err),
             },
@@ -340,10 +332,9 @@ impl DaemonRuntime {
     }
 
     fn cmd_save_clip(&self, duration_secs: Option<u32>, out_path: Option<PathBuf>) -> IpcResponse {
-        let clips_dir = self.current_clips_dir();
         let target_path = match out_path {
             Some(p) => p,
-            None => match generate_unique_media_path(&clips_dir, "clip") {
+            None => match self.new_path(ClipKind::Clip) {
                 Ok(p) => p,
                 Err(err) => return IpcResponse::err(err),
             },
@@ -369,10 +360,53 @@ impl DaemonRuntime {
     }
 }
 
+/// Closes a recording that a crash cut off. Only recordings with a journal of ours are touched,
+/// because a repair cuts off what it does not know. The journal becomes the sidecar.
+fn repair_recording(video: &Path, journal: &Path) -> bool {
+    let sidecar_path = sidecar_path_for_clip(video);
+    if sidecar_path.exists() || !video.exists() {
+        // Only the journal was left behind.
+        let _ = fs::remove_file(journal);
+        return false;
+    }
+    let report = match repair_fmp4_in_place(video) {
+        Ok(report) => report,
+        Err(err) => {
+            warn!(path = %video.display(), error = %err, "Cannot repair this recording");
+            return false;
+        }
+    };
+    if report.duration_ms == 0 {
+        // Cut off before the first picture was written.
+        let _ = fs::remove_file(video);
+        let _ = fs::remove_file(journal);
+        return false;
+    }
+    let sidecar = ClipSidecar::load(journal).or_else(|_| load_or_probe_sidecar(video));
+    let Ok(mut sidecar) = sidecar else {
+        return false;
+    };
+    sidecar.duration_ms = report.duration_ms;
+    sidecar.markers.retain(|m| m.t_ms <= report.duration_ms);
+    if let Err(err) = sidecar.save_atomic(&sidecar_path) {
+        warn!(path = %sidecar_path.display(), error = %err, "Cannot write the sidecar");
+        return false;
+    }
+    let _ = fs::remove_file(journal);
+    info!(
+        path = %video.display(),
+        truncated_bytes = report.truncated_bytes,
+        duration_ms = report.duration_ms,
+        "Repaired a recording that was cut off"
+    );
+    true
+}
+
 /// A clip or export of ours that a crash cut off.
 fn is_half_written(name: &str) -> bool {
-    let endings = [".mp4.tmp", ".mp4.tmp.mp4", ".gif.tmp"];
-    name.starts_with("ZergVOD_") && endings.iter().any(|end| name.ends_with(end))
+    [".mp4.tmp", ".mp4.tmp.mp4", ".gif.tmp"]
+        .iter()
+        .any(|end| name.ends_with(end))
 }
 
 /// User-private path for the loopback IPC discovery file (`%LOCALAPPDATA%\ZergVOD\daemon.ipc.json`
@@ -604,59 +638,48 @@ mod tests {
 
     #[test]
     fn startup_closes_cut_off_recordings_and_deletes_half_written_clips() {
-        use zergvod_core::{EncodedPacket, Fmp4Writer, MediaKind, VideoTrackConfig};
+        use crate::saving::tests::{test_frame, test_video};
+        use zergvod_core::{recording_journal_path, Fmp4Writer};
         let dir = tempdir().expect("tempdir");
-        let at = |name: &str| dir.path().join(name);
-        let mut vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
-        vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
-        vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
-        let mut writer = Fmp4Writer::create(&at("ZergVOD_1_rec.mp4"), vcfg).expect("file");
-        for i in 0..60 {
-            let pts_us = i * 1_000_000 / 60;
-            let is_keyframe = i % 30 == 0;
-            let packet = EncodedPacket {
-                track_id: 0,
-                media: MediaKind::Video,
-                pts_us,
-                dts_us: pts_us,
-                duration_us: 16_666,
-                is_keyframe,
-                data: vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }, 0x88].into(),
-                format: zergvod_core::BitstreamFormat::AnnexB,
-            };
-            writer.push_packet(packet).expect("push");
+        let sessions = dir.path().join("Sessions");
+        fs::create_dir_all(&sessions).expect("folder");
+        let at = |name: &str| sessions.join(name);
+        let video = at("Albion_1.mp4");
+        let mut writer = Fmp4Writer::create(&video, test_video()).expect("file");
+        for index in 0..60 {
+            writer.push_packet(test_frame(index)).expect("push");
         }
         writer.flush_pending_gop(None).expect("flush");
         drop(writer);
-        fs::copy(at("ZergVOD_1_rec.mp4"), at("holiday.mp4")).expect("copy");
-        for name in [
-            "ZergVOD_1_clip.mp4.tmp",
-            "ZergVOD_1_rec_discord.mp4.tmp.mp4",
-            "ZergVOD_1_rec.gif.tmp",
-            "holiday.mp4.tmp",
-        ] {
-            fs::write(at(name), b"half").expect("write");
-        }
+        // Another program's video, and a journal whose recording was finished.
+        fs::copy(&video, at("holiday.mp4")).expect("copy");
+        let journal = ClipSidecar {
+            start_unix_ms: 1_700_000_000_000,
+            ..load_or_probe_sidecar(&video).expect("probe")
+        };
+        journal
+            .save_atomic(&recording_journal_path(&video))
+            .expect("journal");
+        fs::write(at("gone.recording.json"), b"{}").expect("write");
+        fs::write(at("Albion_1_part.mp4.tmp"), b"half").expect("write");
 
         let config = Arc::new(Mutex::new(AppConfig::default()));
         let rt = DaemonRuntime::new(config, dir.path().to_path_buf());
-        assert_eq!(rt.repair_unfinalized_in_dir(dir.path()), 1);
-        let mut left: Vec<_> = fs::read_dir(dir.path())
+        assert_eq!(rt.repair_after_crash(), 1);
+        let mut left: Vec<_> = fs::read_dir(&sessions)
             .expect("list")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let kept = [
-            "ZergVOD_1_rec.mp4",
-            "ZergVOD_1_rec.zergvod.json",
-            "holiday.mp4",
-            "holiday.mp4.tmp",
-        ];
-        assert_eq!(left, kept);
-        let sc = load_or_probe_sidecar(&at("ZergVOD_1_rec.mp4")).expect("sidecar");
-        assert_eq!(sc.duration_ms, 1_000);
-        assert_eq!(rt.repair_unfinalized_in_dir(dir.path()), 0, "only once");
+        assert_eq!(
+            left,
+            ["Albion_1.mp4", "Albion_1.zergvod.json", "holiday.mp4"]
+        );
+        let sidecar = ClipSidecar::load(&at("Albion_1.zergvod.json")).expect("sidecar");
+        assert_eq!(sidecar.duration_ms, 1_000);
+        assert_eq!(sidecar.start_unix_ms, 1_700_000_000_000);
+        assert_eq!(rt.repair_after_crash(), 0, "only once");
     }
 
     #[test]

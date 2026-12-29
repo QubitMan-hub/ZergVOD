@@ -1,0 +1,91 @@
+t=10 Solo
+Clean solo kill.
+Victim: Solo [GUILDSolo] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: 1v1, Open World
+Your damage: 3,000 (100% of total)
+t=20 Deficit
+Clean solo kill despite a 200 IP deficit - strong mechanics.
+Victim: Deficit [GUILDDeficit] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,200 IP (-200 IP)
+Fight size: 1v1, Open World
+Your damage: 3,000 (100% of total)
+t=30 Carry
+You carried this one: 60% of the damage in a 3-player fight.
+Victim: Carry [GUILDCarry] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: small-scale (3), your group 5, Mists
+Your damage: 600 (60% of total)
+t=40 Pick
+Group pick - coordinated catch; your share was 30%.
+Victim: Pick [GUILDPick] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: group fight (6), your group 20
+Your damage: 300 (30% of total)
+Top damage: Ally 700
+t=50 Mostly
+Mostly your team's kill (10% from you) - watch whether you were in range during the burst.
+Victim: Mostly [GUILDMostly] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: small-scale (3), Hellgate PvE
+Your damage: 100 (10% of total)
+Top damage: Ally 900
+t=60 Team
+Team kill with 3 players, 30% from you - check how the engage started in the 20 s before.
+Victim: Team [GUILDTeam] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: small-scale (3), GvG Season
+Your damage: 300 (30% of total)
+Top damage: Ally 700
+t=70 NoMe
+Team kill with 3 players, ? from you - check how the engage started in the 20 s before.
+Victim: NoMe [GUILDNoMe] on T7.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: small-scale (3)
+Top damage: Ally 700
+t=80 Duelist
+Clean solo kill.
+Same alliance (ZORN) - likely an arena, duel or corrupted dungeon fight, so no fame.
+Victim: Duelist [VERMIN / ZORN] on - at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: 1v1
+Your damage: 300 (100% of total)
+t=81 Duelist2
+You carried this one: 100% of the damage in a 15-player fight.
+Same alliance (ZORN) - likely an arena, duel or corrupted dungeon fight.
+Victim: Duelist2 [VERMIN / ZORN] on T4.0 Sword at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP)
+Fight size: ZvZ (15)
+Your damage: 300 (100% of total)
+t=100 Killed by Gank +5
+Ganked by 6 - unwinnable once caught. Rewind ~30 s: look for the scout / dismount and your escape options.
+Killed by Gank [GUILDGank] on T8.0 Bow at 1,500 IP
+You: T8.3 Claymore at 1,420 IP (-80 IP vs killer)
+Fight size: group fight (6), Open World, fame given 25,000
+Most damage on you: Gank 900 (90%)
+They had healing: Healy 1,235
+Died 19 s after your kill on Duelist2 - possible over-stay / greed.
+t=200 Killed by Duo +1
+Outnumbered 2v1 with enemy healing - disengage earlier or fight near your group.
+Killed by Duo [GUILDDuo] on T8.0 Bow at 1,450 IP
+You: T8.3 Claymore at 1,420 IP (-30 IP vs killer)
+Fight size: small-scale (2), Open World, fame given 25,000
+Most damage on you: Duo 900 (90%)
+They had healing: Healy 1,235
+t=300 Killed by Geared
+Lost a 1v1 down 180 IP - the gear gap was a big factor.
+Killed by Geared [GUILDGeared] on T8.0 Bow at 1,600 IP
+You: T8.3 Claymore at 1,420 IP (-180 IP vs killer)
+Fight size: 1v1, fame given 25,000
+Most damage on you: Geared 900 (100%)
+t=400 Killed by Even
+Lost an even 1v1 vs T8.0 Bow - review cooldown trades in the clip.
+Killed by Even [GUILDEven] on T8.0 Bow at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP vs killer)
+Fight size: 1v1, fame given 25,000
+t=500 Killed by Three +2
+Outnumbered 3v1 - disengage earlier or fight near your group.
+Killed by Three [GUILDThree] on T8.0 Bow at 1,400 IP
+You: T8.3 Claymore at 1,420 IP (+20 IP vs killer)
+Fight size: small-scale (3), fame given 0
+Most damage on you: Three 900 (90%)

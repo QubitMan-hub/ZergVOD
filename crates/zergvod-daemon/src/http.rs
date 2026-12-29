@@ -24,12 +24,13 @@ use zergvod_export::{
     trim_clip, ExportJob, ShareRequest, ShareTarget,
 };
 
-use crate::engine::{free_disk_bytes, release_unused_memory};
+use crate::engine::release_unused_memory;
 use crate::ipc::{constant_time_eq, DaemonRuntime, IpcCommand};
 use crate::runner::{
     desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported, pick_folder,
     set_desktop_shortcut, sync_autostart, wants_desktop_shortcut,
 };
+use crate::saving::free_disk_bytes;
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -145,7 +146,7 @@ impl LoopbackHttpServer {
         config: Arc<Mutex<AppConfig>>,
         runtime: Arc<DaemonRuntime>,
     ) -> std::io::Result<Self> {
-        let _ = fs::create_dir_all(runtime.current_clips_dir());
+        let _ = fs::create_dir_all(runtime.output_dir());
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
 
@@ -413,7 +414,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         reader.read_exact(&mut body)?;
     }
 
-    let clips_dir = state.runtime.current_clips_dir();
+    let clips_dir = state.runtime.output_dir();
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {

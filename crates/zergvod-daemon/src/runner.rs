@@ -981,7 +981,7 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     ));
 
     // Startup crash recovery: repair ONLY unfinalized fragmented fMP4s (never touches normal MP4s).
-    let repaired = runtime.repair_unfinalized_in_dir(&runtime.current_clips_dir());
+    let repaired = runtime.repair_after_crash();
     if repaired > 0 {
         info!(repaired, "Startup crash-recovery completed");
     }

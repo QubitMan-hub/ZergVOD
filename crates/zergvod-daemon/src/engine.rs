@@ -1,43 +1,36 @@
 //! Live zero-copy capture, hardware encode, multi-track audio, in-RAM replay ring, and
 //! crash-safe fMP4 recording engine owned by `DaemonRuntime`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use zergvod_audio::{
-    default_backend as default_audio_backend, AudioBackend, AudioCaptureStream, AudioEncoder,
-    AudioSourceSpec, SoftKneeLimiter, TARGET_SAMPLE_RATE,
-};
+use zergvod_audio::default_backend as default_audio_backend;
 use zergvod_capture::{
-    default_backend as default_capture_backend, desktop_picks_screen, CaptureBackend, CaptureError,
-    CaptureSessionConfig, CaptureTarget, CapturedFrame, WindowInfo,
+    default_backend as default_capture_backend, desktop_picks_screen, find_albion_window,
+    looks_black, window_fills_screen, CaptureError, CaptureSessionConfig, CaptureTarget,
+    CapturedFrame,
 };
+use zergvod_core::time::unix_ms_now;
 use zergvod_core::{
-    shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path, AppConfig,
-    AudioTrackConfig, CaptureModeKind, CaptureTargetConfig, ClipSidecar, EncodedPacket,
-    EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind, MicInputMode, RecorderState,
-    TimelineMarker, VideoCodec, VideoTrackConfig,
+    default_local_data_dir, shared_monotonic_us, AppConfig, CaptureModeKind, CaptureTargetConfig,
+    ClipKind, EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind,
+    RecorderState, TimelineMarker, VideoCodec,
 };
 use zergvod_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
-use zergvod_export::share::{audio_tracks_in_mix, unique_sibling_path, FULL_MIX_TRACK_NAME};
 
-/// Result returned when a real `.mp4` recording or replay clip has been written to disk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedMediaInfo {
-    pub path: PathBuf,
-    pub file_name: String,
-    pub duration_ms: u64,
-    pub size_bytes: u64,
-    pub markers_count: usize,
-    pub is_clip: bool,
-}
+use crate::audio_rig::{audio_bitrate_kbps, AudioRig};
+use crate::capture_target::{is_window_number, resolve};
+use crate::history::{Feed, Footage, History, PastClip};
+use crate::saving::{
+    free_disk_bytes, new_media_path, save_clip, ClipJob, Extras, RecordingFile, SaveReply,
+    SavedMediaInfo, Saves, SessionInfo,
+};
 
 /// Live engine telemetry exposed to `/api/status`, IPC `status`, Tray, and HUD.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +47,21 @@ pub struct LiveEngineStatus {
     #[serde(default)]
     pub codec_fallback: Option<VideoCodec>,
     pub capture_dimensions: Option<(u32, u32)>,
+    /// Ready, but the game or window to record is not open. `last_error` says which one.
+    #[serde(default)]
+    pub waiting: bool,
+    /// The picture shows Albion Online.
+    #[serde(default)]
+    pub target_is_albion: bool,
+    /// Something the user should know, though everything works.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Clips and recordings that are still being written.
+    #[serde(default)]
+    pub pending_saves: usize,
+    /// When the running recording began.
+    #[serde(default)]
+    pub session_start_unix_ms: Option<i64>,
 }
 
 impl Default for LiveEngineStatus {
@@ -69,6 +77,11 @@ impl Default for LiveEngineStatus {
             encoder_name: None,
             codec_fallback: None,
             capture_dimensions: None,
+            waiting: false,
+            target_is_albion: false,
+            note: None,
+            pending_saves: 0,
+            session_start_unix_ms: None,
         }
     }
 }
@@ -119,7 +132,40 @@ pub struct LiveCaptureEngine {
     shutting_down: AtomicBool,
     /// Whether Instant Replay is on. The user can switch it in the middle of a recording.
     replay_on: Arc<AtomicBool>,
+    /// Settings that take effect at once, also in the middle of a recording.
+    live: Arc<Mutex<LiveSettings>>,
+    /// The game window whose picture comes out black. Its screen is captured instead.
+    black_window: Arc<AtomicU64>,
+    saves: Saves,
+    history: Arc<Mutex<Option<History>>>,
     state_listener: Mutex<Option<StateListener>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveSettings {
+    activity: Option<String>,
+    comms: bool,
+    screen_fallback: bool,
+    min_free_bytes: u64,
+}
+
+impl LiveSettings {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            activity: cfg
+                .albion
+                .activities
+                .then(|| cfg.albion.activity.clone())
+                .filter(|key| !key.is_empty()),
+            comms: cfg.albion.comms,
+            screen_fallback: cfg.screen_fallback,
+            min_free_bytes: min_free_bytes(cfg),
+        }
+    }
+}
+
+fn min_free_bytes(cfg: &AppConfig) -> u64 {
+    u64::from(cfg.storage.min_free_gb) * 1024 * 1024 * 1024
 }
 
 impl LiveCaptureEngine {
@@ -127,12 +173,20 @@ impl LiveCaptureEngine {
         *self.state_listener.lock() = Some(listener);
     }
 
+    /// Called for every recording and clip that is complete on disk, also when a recording ended by
+    /// itself.
+    pub fn set_saved_listener(&self, listener: Arc<dyn Fn(SavedMediaInfo) + Send + Sync>) {
+        self.saves.set_listener(listener);
+    }
+
     pub fn status(&self) -> LiveEngineStatus {
-        self.status.lock().clone()
+        let mut status = self.status.lock().clone();
+        status.pending_saves = self.saves.running();
+        status
     }
 
     fn emit_status(&self) {
-        let snap = self.status.lock().clone();
+        let snap = self.status();
         if let Some(cb) = self.state_listener.lock().clone() {
             cb(snap);
         }
@@ -177,10 +231,10 @@ impl LiveCaptureEngine {
             return Err("recording is already active".to_string());
         }
         if let Some(free) = out_path.parent().and_then(free_disk_bytes) {
-            if free < MIN_FREE_TO_START_BYTES {
+            if free < min_free_bytes(config).max(MIN_FREE_TO_START_BYTES) {
                 return Err(format!(
-                    "Disk almost full: {} MB free on the drive with the clips folder",
-                    free / (1024 * 1024)
+                    "The drive is almost full, {:.1} GB left. Free some space or lower the limit in Settings.",
+                    free as f64 / f64::from(1 << 30)
                 ));
             }
         }
@@ -263,9 +317,52 @@ impl LiveCaptureEngine {
         Ok(())
     }
 
+    /// Saves footage of a past moment. Works only while automatic clips are on.
+    pub fn save_past_clip(
+        &self,
+        from_unix_ms: i64,
+        to_unix_ms: i64,
+        path: PathBuf,
+    ) -> Result<SavedMediaInfo, String> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        {
+            let history = self.history.lock();
+            let history = history.as_ref().ok_or("Automatic clips are off")?;
+            history.save(PastClip {
+                from_unix_ms,
+                to_unix_ms,
+                path,
+                activity: self.live.lock().activity.clone(),
+                save: self.saves.begin(),
+                reply,
+            });
+        }
+        answer
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "The capture engine did not answer".to_string())?
+    }
+
+    /// Settings that a running capture follows without a restart.
+    fn follow_settings(&self, config: &AppConfig) {
+        *self.live.lock() = LiveSettings::from_config(config);
+        let wanted =
+            config.instant_replay_enabled && config.albion.auto_clips && config.albion.has_player();
+        let mut history = self.history.lock();
+        if !wanted {
+            *history = None;
+        } else if history.is_none() && !self.shutting_down.load(Ordering::Relaxed) {
+            let dir = default_local_data_dir().join("buffer");
+            match History::start(dir, min_free_bytes(config)) {
+                Ok(started) => *history = Some(started),
+                Err(err) => warn!(error = %err, "Automatic clips cannot keep any footage"),
+            }
+        }
+    }
+
     /// Hot-reloads configuration immediately without restarting the daemon.
     pub fn apply_config(&self, config: &AppConfig) {
         let _lifecycle = self.lifecycle.lock();
+        self.follow_settings(config);
         self.replay_on
             .store(config.instant_replay_enabled, Ordering::Relaxed);
         if self.status.lock().state == RecorderState::Recording {
@@ -299,6 +396,7 @@ impl LiveCaptureEngine {
         let _lifecycle = self.lifecycle.lock();
         let _ = self.stop_recording_locked(false);
         self.stop_worker();
+        *self.history.lock() = None;
         self.emit_status();
     }
 
@@ -336,6 +434,7 @@ impl LiveCaptureEngine {
         if self.running_fingerprint().is_some() {
             return Ok(());
         }
+        self.follow_settings(config);
         if self.shutting_down.load(Ordering::Relaxed) {
             return Err("ZergVOD is shutting down".to_string());
         }
@@ -349,6 +448,10 @@ impl LiveCaptureEngine {
             replay_on: Arc::clone(&self.replay_on),
             status: Arc::clone(&self.status),
             state_listener: self.state_listener.lock().clone(),
+            live: Arc::clone(&self.live),
+            black_window: Arc::clone(&self.black_window),
+            saves: self.saves.clone(),
+            history: Arc::clone(&self.history),
             writers: Mutex::default(),
         };
         let join = thread::Builder::new()
@@ -432,6 +535,10 @@ struct WorkerContext {
     replay_on: Arc<AtomicBool>,
     status: Arc<Mutex<LiveEngineStatus>>,
     state_listener: Option<StateListener>,
+    live: Arc<Mutex<LiveSettings>>,
+    black_window: Arc<AtomicU64>,
+    saves: Saves,
+    history: Arc<Mutex<Option<History>>>,
     /// Threads that still write a file. The worker waits for them before it ends.
     writers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -458,7 +565,8 @@ impl WorkerContext {
         if self.stopping() {
             return;
         }
-        let snap = self.status.lock().clone();
+        let mut snap = self.status.lock().clone();
+        snap.pending_saves = self.saves.running();
         if let Some(cb) = &self.state_listener {
             cb(snap);
         }
@@ -473,6 +581,8 @@ enum SessionEnd {
     WaitingForWindow(String),
     /// The user does not want to share the screen. Wait until they start a recording.
     Declined(String),
+    /// Start again at once: the window grew, or its screen has to be captured instead.
+    Restart,
     Failed(String),
 }
 
@@ -487,7 +597,16 @@ impl SessionEnd {
 
 struct StartRequest {
     out_path: PathBuf,
-    reply: mpsc::SyncSender<Result<PathBuf, String>>,
+    /// Nobody waits when a recording goes on after a restart of the capture.
+    reply: Option<mpsc::SyncSender<Result<PathBuf, String>>>,
+}
+
+impl StartRequest {
+    fn answer(self, result: Result<PathBuf, String>) {
+        if let Some(reply) = self.reply {
+            let _ = reply.send(result);
+        }
+    }
 }
 
 /// Graphics drivers keep their memory after the last device is gone. Give it back once, so an idle
@@ -527,15 +646,17 @@ fn capture_engine_worker(
         let session_start = Instant::now();
         let end = run_capture_session(ctx, cmd_rx, &mut init_tx, &mut pending);
         let declined = matches!(end, SessionEnd::Declined(_));
+        let waiting = matches!(end, SessionEnd::WaitingForWindow(_));
         let (state, reason) = match end {
             SessionEnd::Stopped => return,
+            SessionEnd::Restart => continue,
             SessionEnd::WaitingForWindow(reason) | SessionEnd::Declined(reason) => {
                 (RecorderState::Idle, reason)
             }
             SessionEnd::Failed(reason) => (RecorderState::Error, reason),
         };
         if let Some(req) = pending.take() {
-            let _ = req.reply.send(Err(reason.clone()));
+            req.answer(Err(reason.clone()));
         }
 
         // Tell the user once, not on every retry.
@@ -549,23 +670,28 @@ fn capture_engine_worker(
             ctx.update_status(|st| {
                 *st = LiveEngineStatus {
                     state,
+                    waiting,
                     last_error: Some(reason.clone()),
                     ..Default::default()
                 };
             });
         }
-        // A failed first start is reported by the caller that waits for it.
-        let heard = init_tx
-            .take()
-            .is_some_and(|tx| tx.send(Err(reason.clone())).is_ok());
-        if is_news && !heard {
-            ctx.notify();
-        }
         // The number of a closed window never comes back, except for another window.
         let gone = declined
             || matches!(&ctx.cfg.capture_target,
             CaptureTargetConfig::Window { title_hint } if is_window_number(title_hint));
-        if !ctx.replay_on.load(Ordering::Relaxed) || (gone && state == RecorderState::Idle) {
+        let goes_on = ctx.replay_on.load(Ordering::Relaxed) && !gone;
+        // A failed first start is reported by the caller that waits for it. Waiting for the game is
+        // not a failure.
+        let heard = init_tx.take().is_some_and(|tx| {
+            let started = waiting && goes_on;
+            tx.send(if started { Ok(()) } else { Err(reason.clone()) })
+                .is_ok()
+        });
+        if is_news && !heard {
+            ctx.notify();
+        }
+        if !goes_on {
             return;
         }
 
@@ -573,7 +699,7 @@ fn capture_engine_worker(
             failures = 0;
         }
         let delay = if state == RecorderState::Idle {
-            Duration::from_secs(2)
+            Duration::from_secs(3)
         } else {
             retry_delay(failures)
         };
@@ -584,6 +710,7 @@ fn capture_engine_worker(
         while !ctx.stopping() {
             match cmd_rx.recv_timeout(retry_at.saturating_duration_since(Instant::now())) {
                 Ok(EngineCommand::StartRecording { out_path, reply }) => {
+                    let reply = Some(reply);
                     pending = Some(StartRequest { out_path, reply });
                     break;
                 }
@@ -613,31 +740,6 @@ const MIN_FREE_WHILE_RECORDING_BYTES: u64 = 200 * 1024 * 1024;
 
 const REPLAY_OFF: &str = "Turn on Instant Replay to save clips";
 
-/// Free space for this user on the drive that holds `dir`. `None` when unknown.
-/// shortcut: Windows only, elsewhere a full disk is noticed when a write fails.
-pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
-    #[cfg(target_os = "windows")]
-    {
-        let wide = windows::core::HSTRING::from(dir);
-        let mut free = 0u64;
-        unsafe {
-            windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                &wide,
-                Some(&mut free),
-                None,
-                None,
-            )
-            .ok()?;
-        }
-        Some(free)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
 /// Wait before the next restart: quick at first, then every 30 seconds.
 fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(match failures {
@@ -649,155 +751,26 @@ fn retry_delay(failures: u32) -> Duration {
     })
 }
 
-/// What a sidecar says about every file of one capture session.
-#[derive(Clone)]
-struct SessionInfo {
-    fps: u32,
-    track_names: Vec<String>,
-    capture_mode: CaptureModeKind,
-    target_title: Option<String>,
-}
-
-type SaveReply = mpsc::SyncSender<Result<SavedMediaInfo, String>>;
-
-enum FileMessage {
-    Packet(EncodedPacket),
-    Finish {
-        vcfg: VideoTrackConfig,
-        markers: Vec<TimelineMarker>,
-        reply: SaveReply,
-    },
-}
-
-/// Footage that may wait in memory for a slow drive before the recording stops.
-const MAX_UNWRITTEN_BYTES: usize = 256 * 1024 * 1024;
-
-/// Writes a recording on its own thread, so a slow drive never holds up the capture.
-struct RecordingFile {
-    tx: mpsc::Sender<FileMessage>,
-    unwritten: Arc<AtomicUsize>,
-    error: Arc<Mutex<Option<String>>>,
-}
-
-impl RecordingFile {
-    fn spawn(
-        mut writer: Fmp4Writer,
-        path: PathBuf,
-        info: SessionInfo,
-    ) -> std::io::Result<(Self, thread::JoinHandle<()>)> {
-        let (tx, rx) = mpsc::channel();
-        let file = Self {
-            tx,
-            unwritten: Arc::default(),
-            error: Arc::default(),
-        };
-        let (unwritten, error) = (Arc::clone(&file.unwritten), Arc::clone(&file.error));
-        let thread = thread::Builder::new()
-            .name("zergvod-recording".into())
-            .spawn(move || {
-                let mut failed = false;
-                let mut space_checked = Instant::now();
-                for message in rx {
-                    match message {
-                        FileMessage::Packet(packet) => {
-                            unwritten.fetch_sub(packet.data.len(), Ordering::Relaxed);
-                            // After an error the file ends there, with everything before it intact.
-                            if !failed {
-                                if let Err(e) = writer.push_packet(packet) {
-                                    failed = true;
-                                    *error.lock() = Some(e.to_string());
-                                }
-                            }
-                            if space_checked.elapsed() >= Duration::from_secs(10) {
-                                space_checked = Instant::now();
-                                let free = path.parent().and_then(free_disk_bytes);
-                                // Stop while there is still room to finish the file.
-                                if free.is_some_and(|free| free < MIN_FREE_WHILE_RECORDING_BYTES) {
-                                    *error.lock() = Some("the drive is almost full".into());
-                                }
-                            }
-                        }
-                        FileMessage::Finish {
-                            vcfg,
-                            markers,
-                            reply,
-                        } => {
-                            let _ =
-                                reply.send(finish_recording(writer, path, &info, &vcfg, &markers));
-                            return;
-                        }
-                    }
-                }
-            })?;
-        Ok((file, thread))
-    }
-
-    fn push(&self, packet: EncodedPacket) -> Result<(), String> {
-        if let Some(e) = self.error.lock().take() {
-            return Err(e);
-        }
-        let len = packet.data.len();
-        if self.unwritten.fetch_add(len, Ordering::Relaxed) > MAX_UNWRITTEN_BYTES {
-            return Err("the drive is too slow for this quality".into());
-        }
-        self.tx
-            .send(FileMessage::Packet(packet))
-            .map_err(|_| "the file writer stopped".into())
-    }
-
-    fn finish(self, vcfg: VideoTrackConfig, markers: Vec<TimelineMarker>, reply: SaveReply) {
-        let _ = self.tx.send(FileMessage::Finish {
-            vcfg,
-            markers,
-            reply,
-        });
-    }
-}
-
-/// Closes the file and writes its sidecar.
-fn finish_recording(
-    writer: Fmp4Writer,
-    path: PathBuf,
-    info: &SessionInfo,
-    vcfg: &VideoTrackConfig,
-    markers: &[TimelineMarker],
-) -> Result<SavedMediaInfo, String> {
-    let duration_ms = writer
-        .finalize()
-        .map_err(|e| format!("Cannot finish the recording: {e}"))?;
-    if duration_ms == 0 {
-        // Stopped before the first picture came out of the encoder.
-        let _ = fs::remove_file(&path);
-        return Err("The recording was too short to save".into());
-    }
-    write_sidecar_for_output(&path, duration_ms, vcfg, info, markers);
-    info!(path = %path.display(), duration_ms, "Finalized crash-safe recording");
-    Ok(SavedMediaInfo {
-        file_name: file_name_of(&path),
-        duration_ms,
-        size_bytes: fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-        markers_count: markers.len(),
-        is_clip: false,
-        path,
-    })
-}
-
 struct ActiveRecordingSession {
     path: PathBuf,
     file: RecordingFile,
     started_at: Instant,
-    markers: Vec<TimelineMarker>,
+    /// Time of its first picture.
+    first_pts_us: Option<i64>,
+    markers_count: usize,
     last_hud_tick_sec: u64,
     /// Set when the user stops: time of the last frame that belongs to the file.
     stopping: Option<(i64, SaveReply)>,
 }
 
-/// Where encoded packets go: the replay ring if Instant Replay is on, and the file while recording.
+/// Where encoded packets go: the replay ring if Instant Replay is on, the file while recording, and
+/// the history for automatic clips.
 struct PacketSink {
     ring: EncodedPacketRing,
     replay_on: Arc<AtomicBool>,
     last_video_pts_us: i64,
     rec: Option<ActiveRecordingSession>,
+    history: Option<Feed>,
     /// First write error of the current recording.
     write_error: Option<String>,
 }
@@ -813,370 +786,19 @@ impl PacketSink {
                 self.last_video_pts_us = p.pts_us;
             }
             if let Some(rec) = self.rec.as_mut().filter(|_| self.write_error.is_none()) {
+                if rec.first_pts_us.is_none() && p.is_video_keyframe() {
+                    rec.first_pts_us = Some(p.pts_us);
+                }
                 self.write_error = rec.file.push(p.clone()).err();
+            }
+            if self.history.as_mut().is_some_and(|feed| !feed.push(&p)) {
+                self.history = None;
             }
             if replay_on {
                 self.ring.push(p);
             }
         }
     }
-}
-
-struct AudioTrackPipeline {
-    stream: Box<dyn AudioCaptureStream>,
-    encoder: Box<dyn AudioEncoder>,
-    name: String,
-    limiter: Option<SoftKneeLimiter>,
-    /// Samples encoded so far. This alone decides where the next sample lands on the timeline.
-    frames: i64,
-    in_mix: bool,
-    /// Another track of the mix has this sound too right now.
-    doubled: bool,
-}
-
-/// The "Full Mix" track: everything the viewer should hear, in one track that every player plays.
-struct FullMix {
-    encoder: Box<dyn AudioEncoder>,
-    limiter: SoftKneeLimiter,
-    /// Sum of the tracks from `start_frame` on, stereo interleaved.
-    pending: Vec<f32>,
-    start_frame: i64,
-}
-
-impl FullMix {
-    fn add(&mut self, at_frame: i64, stereo: &[f32]) {
-        let base = ((at_frame - self.start_frame).max(0) * 2) as usize;
-        if self.pending.len() < base + stereo.len() {
-            self.pending.resize(base + stereo.len(), 0.0);
-        }
-        for (dst, s) in self.pending[base..].iter_mut().zip(stereo) {
-            *dst += s;
-        }
-    }
-
-    /// Takes the part that every track has reached. `ready_to` is the slowest track.
-    fn take_ready(&mut self, ready_to: i64) -> Option<(i64, Vec<f32>)> {
-        let n = ((ready_to - self.start_frame).max(0) * 2) as usize;
-        let n = n.min(self.pending.len());
-        if n == 0 {
-            return None;
-        }
-        let mut out: Vec<f32> = self.pending.drain(..n).collect();
-        self.limiter.process_in_place(&mut out);
-        let at = self.start_frame;
-        self.start_frame += (n / 2) as i64;
-        Some((at, out))
-    }
-}
-
-/// All audio of one capture session.
-struct AudioRig {
-    tracks: Vec<AudioTrackPipeline>,
-    mix: Option<FullMix>,
-}
-
-impl AudioRig {
-    fn start(
-        cfg: &AppConfig,
-        cap_backend: &dyn CaptureBackend,
-        aud_backend: &dyn AudioBackend,
-        target_pid: Option<u32>,
-    ) -> Self {
-        let mut rig = Self {
-            tracks: Vec::new(),
-            mix: None,
-        };
-        let bitrate_bps = audio_bitrate_kbps(cfg) * 1_000;
-        // Track 1 is reserved for the mix. Players show the tracks in this order.
-        let mut next_track_id = 2u8;
-        let mut add =
-            |rig: &mut Self, name: &str, stream: Box<dyn AudioCaptureStream>, limit: bool| {
-                match aud_backend.create_aac_encoder(
-                    next_track_id,
-                    name,
-                    TARGET_SAMPLE_RATE,
-                    bitrate_bps,
-                ) {
-                    Ok(encoder) => {
-                        next_track_id += 1;
-                        rig.tracks.push(AudioTrackPipeline {
-                            stream,
-                            encoder,
-                            name: name.to_string(),
-                            limiter: limit.then(SoftKneeLimiter::default),
-                            frames: 0,
-                            in_mix: false,
-                            doubled: false,
-                        });
-                    }
-                    Err(err) => warn!(track = name, error = %err, "Audio encoder failed to start"),
-                }
-            };
-
-        // Game audio when a window is captured, otherwise everything the PC plays.
-        {
-            let excluded = app_hint(cap_backend, cfg.audio.excluded_app_hint.as_deref());
-            let per_app = if let Some(pid) = target_pid.filter(|_| cfg.audio.track_game) {
-                Some((
-                    AudioSourceSpec::ProcessLoopback {
-                        pid,
-                        include_tree: true,
-                    },
-                    "Game Audio".to_string(),
-                ))
-            } else {
-                excluded.and_then(|(app, pid)| {
-                    Some((
-                        app_loopback_spec(&app, pid, false)?,
-                        format!("System Audio (excl. {app})"),
-                    ))
-                })
-            };
-            let started = per_app
-                .and_then(|(spec, name)| {
-                    let stream = aud_backend.start_capture(spec, false, false, false);
-                    if let Err(err) = &stream {
-                        warn!(error = %err, "Per-app audio is not available, recording all system audio");
-                    }
-                    Some((stream.ok()?, name))
-                })
-                .or_else(|| {
-                    let spec = AudioSourceSpec::SystemLoopback;
-                    match aud_backend.start_capture(spec, false, false, false) {
-                        Ok(stream) => Some((stream, "System Audio".to_string())),
-                        Err(err) => {
-                            warn!(error = %err, "System audio failed to start");
-                            None
-                        }
-                    }
-                });
-            if let Some((stream, name)) = started {
-                add(&mut rig, &name, stream, cfg.audio.mix_limiter_enabled);
-            }
-        }
-
-        // Optional voice chat app on its own track (e.g. Discord / TeamSpeak).
-        if cfg.audio.track_discord {
-            if let Some((app, pid)) = app_hint(cap_backend, Some("Discord")) {
-                if let Some(spec) = app_loopback_spec(&app, pid, true)
-                    .filter(|_| target_pid.is_none() || target_pid != pid)
-                {
-                    match aud_backend.start_capture(spec, false, false, false) {
-                        Ok(stream) => add(
-                            &mut rig,
-                            &format!("Comms: {app}"),
-                            stream,
-                            cfg.audio.mix_limiter_enabled,
-                        ),
-                        Err(err) => warn!(error = %err, "Voice chat track is not available"),
-                    }
-                }
-            }
-        }
-
-        if let Some(spec) = mic_source(&cfg.audio.mic_mode, aud_backend) {
-            match aud_backend.start_capture(
-                spec,
-                cfg.audio.xlr_auto_center,
-                cfg.audio.mic_gate_enabled,
-                cfg.audio.clean_mic_rnnoise,
-            ) {
-                Ok(stream) => add(&mut rig, "Microphone", stream, false),
-                Err(err) => warn!(error = %err, "Microphone failed to start"),
-            }
-        }
-
-        // One audible source needs no mix: its own track already is the full mix.
-        let in_mix = audio_tracks_in_mix(&rig.track_names());
-        if in_mix.len() > 1 {
-            match aud_backend.create_aac_encoder(
-                1,
-                FULL_MIX_TRACK_NAME,
-                TARGET_SAMPLE_RATE,
-                bitrate_bps,
-            ) {
-                Ok(encoder) => {
-                    for &i in &in_mix {
-                        rig.tracks[i].in_mix = true;
-                    }
-                    rig.mix = Some(FullMix {
-                        encoder,
-                        limiter: SoftKneeLimiter::default(),
-                        pending: Vec::new(),
-                        start_frame: 0,
-                    });
-                }
-                Err(err) => warn!(error = %err, "Full Mix encoder failed to start"),
-            }
-        }
-        rig
-    }
-
-    fn track_names(&self) -> Vec<String> {
-        self.mix
-            .iter()
-            .map(|_| FULL_MIX_TRACK_NAME.to_string())
-            .chain(self.tracks.iter().map(|t| t.name.clone()))
-            .collect()
-    }
-
-    fn track_configs(&self) -> Vec<AudioTrackConfig> {
-        let mix = self.mix.iter().map(|m| m.encoder.track_config());
-        mix.chain(self.tracks.iter().map(|t| t.encoder.track_config()))
-            .collect()
-    }
-
-    /// Encodes everything captured since the last call and keeps each track on the video clock.
-    fn pump(&mut self, base_pts_us: i64, video_pts_us: i64, sink: &mut PacketSink) {
-        // Large enough for one silent video frame at 15 fps.
-        static SILENCE: [f32; 4096 * 2] = [0.0; 4096 * 2];
-        let Self { tracks, mix } = self;
-        // Then the first track already holds the voice chat, and the mix must not get it twice.
-        let all_apps = tracks.first().is_some_and(|t| t.stream.records_all_apps());
-        for track in tracks.iter_mut().filter(|t| t.name.starts_with("Comms: ")) {
-            track.doubled = all_apps;
-        }
-        for track in tracks.iter_mut() {
-            for mut chunk in track.stream.drain_packets() {
-                if let Some(limiter) = &mut track.limiter {
-                    limiter.process_in_place(&mut chunk.stereo_f32);
-                }
-                let chunk_pts = (chunk.pts_us - base_pts_us).max(0);
-                // Fill any gap (silence, device reconnect) with exact silence, so the samples in
-                // the MP4 stay on the video timeline.
-                let mut pad = compute_audio_gap_pad_frames(
-                    frames_to_us(track.frames),
-                    chunk_pts,
-                    TARGET_SAMPLE_RATE,
-                );
-                while pad > 0 {
-                    let take = pad.min(SILENCE.len() / 2);
-                    track.encode(&SILENCE[..take * 2], mix, sink);
-                    pad -= take;
-                }
-                let skip = align_chunk_to_clock(
-                    frames_to_us(track.frames),
-                    chunk_pts,
-                    &mut chunk.stereo_f32,
-                );
-                track.encode(&chunk.stereo_f32[skip * 2..], mix, sink);
-            }
-            // Loopback devices send nothing while nothing plays. Fill in silence, but only after
-            // >= 120 ms, so late Bluetooth/Sonar/WASAPI bursts never get false silence.
-            let step = (TARGET_SAMPLE_RATE / 60) as usize;
-            let mut fills = 0;
-            while fills < 64
-                && should_inject_silence(
-                    frames_to_us(track.frames),
-                    video_pts_us,
-                    frames_to_us(step as i64),
-                    AUDIO_SILENCE_GRACE_US,
-                )
-            {
-                track.encode(&SILENCE[..step * 2], mix, sink);
-                fills += 1;
-            }
-        }
-        if let Some(mix) = mix {
-            let slowest = tracks.iter().filter(|t| t.in_mix).map(|t| t.frames).min();
-            if let Some((at, pcm)) = mix.take_ready(slowest.unwrap_or(0)) {
-                if let Ok(packets) = mix.encoder.encode_stereo_f32(&pcm, frames_to_us(at)) {
-                    sink.push(packets);
-                }
-            }
-        }
-    }
-
-    /// Throws away what was captured while the video encoder was starting.
-    fn discard_backlog(&mut self) {
-        for t in &mut self.tracks {
-            let _ = t.stream.drain_packets();
-        }
-    }
-
-    fn flush(&mut self, sink: &mut PacketSink) {
-        let encoders = self.mix.iter_mut().map(|m| &mut m.encoder);
-        for encoder in encoders.chain(self.tracks.iter_mut().map(|t| &mut t.encoder)) {
-            if let Ok(tail) = encoder.flush() {
-                sink.push(tail);
-            }
-        }
-    }
-}
-
-impl Drop for AudioRig {
-    fn drop(&mut self) {
-        for t in &mut self.tracks {
-            t.stream.stop();
-        }
-    }
-}
-
-impl AudioTrackPipeline {
-    fn encode(&mut self, stereo: &[f32], mix: &mut Option<FullMix>, sink: &mut PacketSink) {
-        if stereo.is_empty() {
-            return;
-        }
-        if let Some(mix) = mix.as_mut().filter(|_| self.in_mix && !self.doubled) {
-            mix.add(self.frames, stereo);
-        }
-        if let Ok(packets) = self
-            .encoder
-            .encode_stereo_f32(stereo, frames_to_us(self.frames))
-        {
-            sink.push(packets);
-        }
-        self.frames += (stereo.len() / 2) as i64;
-    }
-}
-
-fn mic_source(mode: &MicInputMode, aud_backend: &dyn AudioBackend) -> Option<AudioSourceSpec> {
-    match mode {
-        MicInputMode::None => None,
-        MicInputMode::Specific(id) => Some(AudioSourceSpec::MicDevice(id.clone())),
-        MicInputMode::AutoSafe => {
-            let devices = aud_backend.list_devices().unwrap_or_default();
-            if aud_backend.bluetooth_headset_warning(&devices).is_some() {
-                warn!("Skipping default Bluetooth mic under AutoSafe to preserve Hi-Fi A2DP audio");
-                return None;
-            }
-            #[cfg(target_os = "windows")]
-            let has_mic = zergvod_audio::win::wasapi::has_active_mic_endpoint();
-            #[cfg(not(target_os = "windows"))]
-            let has_mic = true;
-            has_mic.then_some(AudioSourceSpec::DefaultMic)
-        }
-    }
-}
-
-/// Resolves the app a user picked to its process name, plus its process id if it runs right now.
-fn app_hint(cap_backend: &dyn CaptureBackend, hint: Option<&str>) -> Option<(String, Option<u32>)> {
-    let hint = hint.map(str::trim).filter(|h| !h.is_empty())?;
-    let windows = cap_backend.enumerate_windows().unwrap_or_default();
-    Some(match pick_window(windows, hint) {
-        Some(w) if !w.process_name.is_empty() => (w.process_name, Some(w.pid)),
-        Some(w) => (w.title, Some(w.pid)),
-        None => (hint.to_string(), None),
-    })
-}
-
-/// On Windows the audio thread follows the app by name, so it may start later or restart.
-#[cfg(target_os = "windows")]
-fn app_loopback_spec(app: &str, _pid: Option<u32>, include: bool) -> Option<AudioSourceSpec> {
-    Some(AudioSourceSpec::AppLoopback {
-        process_name: app.to_string(),
-        include,
-    })
-}
-
-/// Leaving one app out only works on Windows.
-#[cfg(not(target_os = "windows"))]
-fn app_loopback_spec(_app: &str, pid: Option<u32>, include: bool) -> Option<AudioSourceSpec> {
-    pid.filter(|_| include)
-        .map(|pid| AudioSourceSpec::ProcessLoopback {
-            pid,
-            include_tree: true,
-        })
 }
 
 /// Whether the encoder is fast enough to make up for a stall.
@@ -1203,13 +825,58 @@ impl Pace {
     }
 }
 
+const SCREEN_MODE_NOTE: &str = "Albion is in exclusive fullscreen, so ZergVOD is recording the screen. Other windows are blacked out when you alt-tab.";
+const BLACK_PICTURE_NOTE: &str = "The picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen.";
+
+/// How many looks in a row, one every second, must find a black picture.
+const BLACK_CHECKS: u32 = 10;
+
+/// Looks at the captured window once a second.
+#[derive(Default)]
+struct PictureWatch {
+    seconds: u64,
+    /// Looks that are left until the picture counts as black. Zero when the question is settled.
+    black_checks: u32,
+    last_size: (u32, u32),
+    small_checks: u32,
+}
+
+impl PictureWatch {
+    /// A splash screen or launcher comes first and the game window later. True once the new size
+    /// has settled.
+    fn has_grown(&mut self, from: (u32, u32), frame: &CapturedFrame) -> bool {
+        let size = (frame.width, frame.height);
+        let settled = std::mem::replace(&mut self.last_size, size) == size;
+        let clearly = |new: u32, old: u32| u64::from(new) * 10 > u64::from(old) * 11;
+        settled && (clearly(size.0, from.0) || clearly(size.1, from.1))
+    }
+
+    fn stays_black(&mut self, is_black: impl FnOnce() -> bool) -> bool {
+        if self.black_checks == 0 {
+            return false;
+        }
+        if !is_black() {
+            // It has a picture, so there is nothing left to look for.
+            self.black_checks = 0;
+            return false;
+        }
+        self.black_checks -= 1;
+        self.black_checks == 0
+    }
+
+    fn left_full_screen(&mut self, fills_screen: bool) -> bool {
+        self.small_checks = if fills_screen {
+            0
+        } else {
+            self.small_checks + 1
+        };
+        self.small_checks >= 3
+    }
+}
+
 /// Time of a frame, without the drift that adding up a rounded frame length gives.
 fn frame_pts_us(frame_idx: u64, fps: u32) -> i64 {
     (frame_idx * 1_000_000 / u64::from(fps)) as i64
-}
-
-fn audio_bitrate_kbps(cfg: &AppConfig) -> u32 {
-    cfg.audio.bitrate_kbps.clamp(96, 320)
 }
 
 /// Memory for the whole replay length at the chosen quality, up to the user's limit.
@@ -1240,11 +907,22 @@ fn run_capture_session(
     } else {
         &cfg.capture_target
     };
-    let (target, capture_mode, target_pid, target_title) =
-        match resolve_capture_target(&*cap_backend, wanted) {
-            Ok(t) => t,
-            Err(reason) => return SessionEnd::WaitingForWindow(reason),
-        };
+    let resolved = match resolve(&*cap_backend, wanted) {
+        Ok(t) => t,
+        Err(reason) => return SessionEnd::WaitingForWindow(reason),
+    };
+    let sound = resolved.sound();
+    let capture_mode = resolved.mode;
+    let mut is_albion = resolved.is_albion;
+    let window_id = resolved.window.as_ref().map(|w| w.id);
+    #[allow(unused_mut)]
+    let mut target = resolved.target;
+    let mut screen_mode = false;
+    #[cfg(target_os = "windows")]
+    if let Some(id) = window_id.filter(|id| ctx.black_window.load(Ordering::Relaxed) == *id) {
+        target = CaptureTarget::ScreenOfWindow(id);
+        screen_mode = true;
+    }
     let fps = cfg.fps.clamp(15, 240);
 
     let mut stream = match cap_backend.start(CaptureSessionConfig {
@@ -1308,7 +986,7 @@ fn run_capture_session(
     let encoder_name = encoder.capability().display_name.clone();
     let codec_fallback = (encoder.capability().codec != cfg.video_codec).then_some(cfg.video_codec);
 
-    let mut audio = AudioRig::start(cfg, &*cap_backend, &*aud_backend, target_pid);
+    let mut audio = AudioRig::start(cfg, &*cap_backend, &*aud_backend, sound);
     audio.discard_backlog();
     let track_names = audio.track_names();
 
@@ -1330,9 +1008,17 @@ fn run_capture_session(
         replay_on: Arc::clone(&ctx.replay_on),
         last_video_pts_us: 0,
         rec: None,
+        history: None,
         write_error: None,
     };
     sink.push(warmup_packets);
+
+    let mut note = audio
+        .failed_to_exclude()
+        .map(|app| format!("{app} cannot be left out of the sound on this version of Windows."));
+    if screen_mode {
+        note = Some(SCREEN_MODE_NOTE.to_string());
+    }
 
     let mut heard = false;
     ctx.update_status(|st| {
@@ -1343,6 +1029,8 @@ fn run_capture_session(
             encoder_name: Some(encoder_name.clone()),
             codec_fallback,
             capture_dimensions: Some((width, height)),
+            target_is_albion: is_albion,
+            note: note.clone(),
             ..Default::default()
         };
     });
@@ -1376,80 +1064,100 @@ fn run_capture_session(
     let mut force_next_keyframe = false;
     let mut replay_markers: Vec<(i64, TimelineMarker)> = Vec::new();
     let mut last_stats_sync = Instant::now();
+    let mut resume = false;
     let mut consecutive_encode_errs: u32 = 0;
 
     let session_info = SessionInfo {
         fps,
         track_names,
         capture_mode,
-        target_title,
+        target_title: resolved.window.map(|w| w.title),
+        base_unix_ms: unix_ms_now() - (shared_monotonic_us() - base_pts_us) / 1_000,
+    };
+    let mut watch = PictureWatch {
+        black_checks: if screen_mode { 0 } else { BLACK_CHECKS },
+        ..PictureWatch::default()
+    };
+    let extras = |audio: &AudioRig, from_us: i64, to_us: i64| {
+        let live = ctx.live.lock().clone();
+        Extras {
+            peaks: audio.peaks(from_us, to_us),
+            talk: live.comms.then(|| audio.talk(from_us, to_us)),
+            activity: live.activity,
+        }
     };
 
     let end = 'session: loop {
         // 1. Process any pending control commands without blocking the frame cadence.
         loop {
             let cmd = match pending.take() {
-                Some(StartRequest { out_path, reply }) => {
-                    EngineCommand::StartRecording { out_path, reply }
-                }
+                Some(request) => Err(request),
                 None => match cmd_rx.try_recv() {
-                    Ok(cmd) => cmd,
+                    Ok(EngineCommand::StartRecording { out_path, reply }) => Err(StartRequest {
+                        out_path,
+                        reply: Some(reply),
+                    }),
+                    Ok(cmd) => Ok(cmd),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => break 'session SessionEnd::Stopped,
                 },
             };
-            match cmd {
-                EngineCommand::StopWorker => break 'session SessionEnd::Stopped,
-                EngineCommand::StartRecording { out_path, reply } => {
+            let cmd = match cmd {
+                Ok(cmd) => cmd,
+                Err(request) => {
                     if sink.rec.is_some() {
-                        let _ = reply.send(Err("recording already in progress".into()));
+                        request.answer(Err("recording already in progress".into()));
                         continue;
                     }
-                    match Fmp4Writer::create_with_audio(
-                        &out_path,
-                        encoder.track_config(),
-                        audio.track_configs(),
-                    ) {
-                        Ok(writer) => {
-                            let file = match RecordingFile::spawn(
-                                writer,
-                                out_path.clone(),
-                                session_info.clone(),
-                            ) {
-                                Ok((file, writer)) => {
-                                    ctx.add_writer(writer);
-                                    file
-                                }
-                                Err(e) => {
-                                    let _ = reply.send(Err(format!("Cannot record: {e}")));
-                                    continue;
-                                }
-                            };
+                    let vcfg = encoder.track_config();
+                    let min_free = ctx.live.lock().min_free_bytes;
+                    let path = request.out_path.clone();
+                    let file =
+                        Fmp4Writer::create_with_audio(&path, vcfg.clone(), audio.track_configs())
+                            .map_err(|e| format!("Cannot write to the recordings folder: {e}"))
+                            .and_then(|writer| {
+                                RecordingFile::spawn(
+                                    writer,
+                                    path.clone(),
+                                    &vcfg,
+                                    session_info.clone(),
+                                    min_free.max(MIN_FREE_WHILE_RECORDING_BYTES),
+                                )
+                                .map_err(|e| format!("Cannot record: {e}"))
+                            });
+                    match file {
+                        Ok((file, writer)) => {
+                            ctx.add_writer(writer);
                             force_next_keyframe = true;
                             sink.write_error = None;
                             sink.rec = Some(ActiveRecordingSession {
-                                path: out_path.clone(),
+                                path: path.clone(),
                                 file,
                                 started_at: Instant::now(),
-                                markers: Vec::new(),
+                                first_pts_us: None,
+                                markers_count: 0,
                                 last_hud_tick_sec: 0,
                                 stopping: None,
                             });
                             ctx.update_status(|st| {
                                 st.state = RecorderState::Recording;
                                 st.elapsed_secs = 0;
-                                st.active_output_path = Some(out_path.display().to_string());
+                                st.active_output_path = Some(path.display().to_string());
                                 st.markers_in_session = 0;
                                 st.last_error = None;
+                                st.session_start_unix_ms = Some(unix_ms_now());
                             });
-                            let _ = reply.send(Ok(out_path));
+                            request.answer(Ok(path));
                         }
-                        Err(e) => {
-                            let _ =
-                                reply.send(Err(format!("Cannot write to the clips folder: {e}")));
-                        }
+                        Err(e) => request.answer(Err(e)),
                     }
+                    continue;
                 }
+            };
+            match cmd {
+                EngineCommand::StopWorker => break 'session SessionEnd::Stopped,
+                // Handled above.
+                EngineCommand::StartRecording { .. } => {}
                 EngineCommand::StopRecording { reply } => match &mut sink.rec {
                     // The encoder still holds the last few frames. The file is closed below.
                     Some(rec) => rec.stopping = Some((last_video_pts_us, reply)),
@@ -1473,70 +1181,20 @@ fn run_capture_session(
                             continue;
                         }
                     };
-                    let vcfg = encoder.track_config();
-                    let acfgs = audio.track_configs();
-                    let session_info = session_info.clone();
-                    let recent_markers = replay_markers.clone();
-
-                    // Offload disk muxing + atomic rename + sidecar write onto a dedicated worker
-                    // thread so the 60 fps capture loop NEVER freezes on slow HDDs or OneDrive sync.
+                    let job = ClipJob {
+                        path: out_path,
+                        vcfg: encoder.track_config(),
+                        acfgs: audio.track_configs(),
+                        extras: extras(&audio, snap.origin_pts_us, sink.last_video_pts_us),
+                        footage: snap,
+                        info: session_info.clone(),
+                        markers: replay_markers.clone(),
+                    };
+                    let save = ctx.saves.begin();
+                    // On its own thread, so a slow drive never holds up the capture.
                     let spawn_res = thread::Builder::new()
                         .name("zergvod-replay-mux".into())
-                        .spawn(move || {
-                            let mux = match write_fast_start_mp4_to_path(
-                                &out_path,
-                                &vcfg,
-                                &acfgs,
-                                &snap.packets,
-                            ) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let _ = reply
-                                        .send(Err(format!("Cannot save the replay clip: {e}")));
-                                    return;
-                                }
-                            };
-                            let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                            if size_bytes == 0 {
-                                let _ = reply.send(Err("muxed replay file was empty".into()));
-                                return;
-                            }
-
-                            let clip_start_us = snap.origin_pts_us;
-                            let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
-                            let clip_markers: Vec<TimelineMarker> = recent_markers
-                                .iter()
-                                .filter(|(abs_us, _)| {
-                                    *abs_us >= clip_start_us && *abs_us <= clip_end_us
-                                })
-                                .map(|(abs_us, m)| TimelineMarker {
-                                    t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
-                                    kind: m.kind,
-                                    label: m.label.clone(),
-                                })
-                                .collect();
-                            write_sidecar_for_output(
-                                &out_path,
-                                mux.duration_ms,
-                                &vcfg,
-                                &session_info,
-                                &clip_markers,
-                            );
-                            info!(
-                                path = %out_path.display(),
-                                duration_ms = mux.duration_ms,
-                                size_bytes,
-                                "Saved Instant Replay clip from RAM ring"
-                            );
-                            let _ = reply.send(Ok(SavedMediaInfo {
-                                file_name: file_name_of(&out_path),
-                                path: out_path,
-                                duration_ms: mux.duration_ms,
-                                size_bytes,
-                                markers_count: clip_markers.len(),
-                                is_clip: true,
-                            }));
-                        });
+                        .spawn(move || save.done(save_clip(job), Some(reply)));
                     // The reply channel went into the closure, so the caller gets an error too.
                     match spawn_res {
                         Ok(writer) => ctx.add_writer(writer),
@@ -1551,10 +1209,15 @@ fn run_capture_session(
                         label,
                     };
                     if let Some(rec) = &mut sink.rec {
-                        marker.t_ms = rec.started_at.elapsed().as_millis() as u64;
-                        rec.markers.push(marker.clone());
-                        let count = rec.markers.len();
+                        let start_us = rec.first_pts_us.unwrap_or(abs_us);
+                        marker.t_ms = ((abs_us - start_us).max(0) / 1_000) as u64;
+                        rec.file.mark(marker.clone());
+                        rec.markers_count += 1;
+                        let count = rec.markers_count;
                         ctx.update_status(|st| st.markers_in_session = count);
+                    }
+                    if let Some(feed) = &sink.history {
+                        feed.mark(abs_us, marker.clone());
                     }
                     replay_markers.push((abs_us, marker.clone()));
                     if replay_markers.len() > 256 {
@@ -1581,7 +1244,11 @@ fn run_capture_session(
             Err(err) => {
                 info!(error = %err, "Capture stream ended");
                 break if capture_mode == CaptureModeKind::Window {
-                    SessionEnd::WaitingForWindow("The captured window was closed".into())
+                    SessionEnd::WaitingForWindow(if is_albion {
+                        "Albion Online was closed".into()
+                    } else {
+                        "The captured window was closed".into()
+                    })
                 } else {
                     SessionEnd::from_capture("The display changed", &err)
                 };
@@ -1647,7 +1314,7 @@ fn run_capture_session(
         }
 
         // 4. Drain multi-track audio, encode exact-tick AAC-LC, feed fMP4 + RAM ring.
-        audio.pump(base_pts_us, rel_pts_us, &mut sink);
+        sink.push(audio.pump(base_pts_us, rel_pts_us));
 
         let last_out = sink.last_video_pts_us;
         let all_out = |r: &mut ActiveRecordingSession| {
@@ -1660,10 +1327,12 @@ fn run_capture_session(
                 st.active_output_path = None;
                 st.markers_in_session = 0;
                 st.last_error = None;
+                st.session_start_unix_ms = None;
             });
-            if let Some((_, reply)) = rec.stopping {
-                rec.file.finish(encoder.track_config(), rec.markers, reply);
-            }
+            let extras = extras(&audio, rec.first_pts_us.unwrap_or(0), last_out);
+            let reply = rec.stopping.map(|(_, reply)| reply);
+            rec.file
+                .finish(encoder.track_config(), extras, ctx.saves.begin(), reply);
         }
 
         // If disk became full (ENOSPC) or inaccessible mid-recording, cleanly finalize all
@@ -1675,12 +1344,11 @@ fn run_capture_session(
                     error = %io_err,
                     "Disk write failed mid-recording; finalizing intact footage and stopping cleanly"
                 );
-                let reply = match rec.stopping {
-                    Some((_, reply)) => reply,
-                    None => mpsc::sync_channel(1).0,
-                };
-                rec.file.finish(encoder.track_config(), rec.markers, reply);
-                let reason = format!("Recording stopped (disk full or I/O error): {io_err}");
+                let extras = extras(&audio, rec.first_pts_us.unwrap_or(0), last_out);
+                let reply = rec.stopping.map(|(_, reply)| reply);
+                rec.file
+                    .finish(encoder.track_config(), extras, ctx.saves.begin(), reply);
+                let reason = format!("{io_err}. The recording was stopped and saved.");
                 if !ctx.replay_on.load(Ordering::Relaxed) {
                     break SessionEnd::Failed(reason);
                 }
@@ -1691,6 +1359,7 @@ fn run_capture_session(
                     st.active_output_path = None;
                     st.markers_in_session = 0;
                     st.last_error = Some(reason);
+                    st.session_start_unix_ms = None;
                 });
                 ctx.notify();
             }
@@ -1713,6 +1382,58 @@ fn run_capture_session(
                 st.ring_buffered_secs = rstats.duration_us as f64 / 1_000_000.0;
                 st.ring_ram_bytes = rstats.byte_len;
             });
+
+            // Loudness is kept for the recording and for the longest clip.
+            let clip_us = i64::from(cfg.replay_duration_secs.clamp(5, 600) + 10) * 1_000_000;
+            let rec_from = sink.rec.as_ref().map(|r| r.first_pts_us.unwrap_or(0));
+            audio.forget_before((rel_pts_us - clip_us).min(rec_from.unwrap_or(i64::MAX)));
+
+            // The formats are complete once the first picture came out of the encoder.
+            if sink.history.is_none() && sink.last_video_pts_us > 0 {
+                sink.history = ctx.history.lock().as_ref().map(|history| {
+                    history.feed(Footage {
+                        vcfg: encoder.track_config(),
+                        acfgs: audio.track_configs(),
+                        info: session_info.clone(),
+                    })
+                });
+            }
+
+            watch.seconds += 1;
+            if window_id.is_none() && cfg!(windows) && watch.seconds.is_multiple_of(5) {
+                is_albion = find_albion_window(&*cap_backend).is_some();
+                ctx.update_status(|st| st.target_is_albion = is_albion);
+            }
+            let recording = sink.rec.is_some();
+            let has_grown = watch.has_grown((width, height), &latest_frame);
+            match window_id {
+                Some(_) if has_grown && !recording => {
+                    info!(
+                        width,
+                        height, "The window grew. Starting again at its new size"
+                    );
+                    break SessionEnd::Restart;
+                }
+                Some(id) if screen_mode => {
+                    if watch.left_full_screen(window_fills_screen(id)) && !recording {
+                        ctx.black_window.store(0, Ordering::Relaxed);
+                        break SessionEnd::Restart;
+                    }
+                }
+                Some(id)
+                    if watch
+                        .stays_black(|| window_fills_screen(id) && looks_black(&latest_frame)) =>
+                {
+                    if ctx.live.lock().screen_fallback {
+                        ctx.black_window.store(id, Ordering::Relaxed);
+                        resume = sink.rec.as_ref().is_some_and(|r| r.stopping.is_none());
+                        break SessionEnd::Restart;
+                    }
+                    ctx.update_status(|st| st.note = Some(BLACK_PICTURE_NOTE.to_string()));
+                    ctx.notify();
+                }
+                _ => {}
+            }
         }
         if hud_tick {
             ctx.notify();
@@ -1732,10 +1453,26 @@ fn run_capture_session(
         if let Ok(tail) = encoder.flush() {
             sink.push(tail);
         }
-        audio.flush(&mut sink);
+        sink.push(audio.flush());
         if let Some(rec) = sink.rec.take() {
             let (reply, finished) = mpsc::sync_channel(1);
-            rec.file.finish(encoder.track_config(), rec.markers, reply);
+            let extras = extras(
+                &audio,
+                rec.first_pts_us.unwrap_or(0),
+                sink.last_video_pts_us,
+            );
+            let save = ctx.saves.begin();
+            rec.file
+                .finish(encoder.track_config(), extras, save, Some(reply));
+            if resume {
+                // Goes on in a second file.
+                let dir = rec.path.parent().and_then(|dir| dir.parent());
+                let next = dir.map(|dir| new_media_path(dir, ClipKind::Session, is_albion, ""));
+                if let Some(Ok(out_path)) = next {
+                    let reply = None;
+                    *pending = Some(StartRequest { out_path, reply });
+                }
+            }
             let result = finished.recv();
             match &result {
                 Ok(Ok(_)) => saved = true,
@@ -1758,137 +1495,10 @@ fn run_capture_session(
         }
     };
     match end {
-        SessionEnd::Stopped => SessionEnd::Stopped,
+        SessionEnd::Stopped | SessionEnd::Restart => end,
         SessionEnd::WaitingForWindow(reason) => SessionEnd::WaitingForWindow(note(reason)),
         SessionEnd::Declined(reason) => SessionEnd::Declined(note(reason)),
         SessionEnd::Failed(reason) => SessionEnd::Failed(note(reason)),
-    }
-}
-
-/// Whether an old config stored the number of a window instead of its app or title.
-fn is_window_number(hint: &str) -> bool {
-    hint.trim().parse::<u64>().is_ok_and(|n| n > 0xFFFF)
-}
-
-/// Finds the window a saved target means. New configs store the process name, which survives
-/// restarts. Older ones store a window handle or part of a title.
-fn pick_window(windows: Vec<WindowInfo>, hint: &str) -> Option<WindowInfo> {
-    let want = hint.trim().to_lowercase();
-    if want.is_empty() {
-        return None;
-    }
-    let stem = |name: &str| name.to_lowercase().trim_end_matches(".exe").to_string();
-    let tests: [&dyn Fn(&WindowInfo) -> bool; 5] = [
-        &|w| w.id.to_string() == want,
-        &|w| stem(&w.process_name) == stem(&want),
-        &|w| w.title.to_lowercase() == want,
-        &|w| w.title.to_lowercase().contains(&want),
-        &|w| w.process_name.to_lowercase().contains(&want),
-    ];
-    let at = tests
-        .iter()
-        .find_map(|test| windows.iter().position(|w| w.pid != 0 && test(w)))?;
-    windows.into_iter().nth(at)
-}
-
-type ResolvedTarget = (CaptureTarget, CaptureModeKind, Option<u32>, Option<String>);
-
-fn resolve_capture_target(
-    cap_backend: &dyn CaptureBackend,
-    cfg_target: &CaptureTargetConfig,
-) -> Result<ResolvedTarget, String> {
-    Ok(match cfg_target {
-        CaptureTargetConfig::PrimaryMonitor => (
-            CaptureTarget::PrimaryMonitor,
-            CaptureModeKind::Display,
-            None,
-            None,
-        ),
-        CaptureTargetConfig::Monitor { id } => (
-            CaptureTarget::MonitorId(id.clone()),
-            CaptureModeKind::Display,
-            None,
-            None,
-        ),
-        CaptureTargetConfig::AutoAlbion => {
-            let window = CaptureTargetConfig::Window {
-                title_hint: "Albion-Online.exe".into(),
-            };
-            return resolve_capture_target(cap_backend, &window);
-        }
-        CaptureTargetConfig::Window { title_hint } => {
-            // Never record the whole screen instead: it can show things meant to stay private.
-            let windows = cap_backend.enumerate_windows().map_err(|e| e.to_string())?;
-            let Some(w) = pick_window(windows, title_hint) else {
-                return Err(if is_window_number(title_hint) {
-                    "The captured window was closed. Pick it again in Settings.".to_string()
-                } else {
-                    format!("Waiting for {title_hint} to open")
-                });
-            };
-            (
-                CaptureTarget::WindowId(w.id),
-                CaptureModeKind::Window,
-                Some(w.pid),
-                Some(w.title),
-            )
-        }
-        CaptureTargetConfig::Region {
-            monitor_id,
-            x,
-            y,
-            width,
-            height,
-        } => (
-            CaptureTarget::Region {
-                monitor_id: monitor_id.clone(),
-                x: *x,
-                y: *y,
-                width: *width,
-                height: *height,
-            },
-            CaptureModeKind::Region,
-            None,
-            None,
-        ),
-    })
-}
-
-fn file_name_of(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn write_sidecar_for_output(
-    mp4_path: &Path,
-    duration_ms: u64,
-    vcfg: &VideoTrackConfig,
-    info: &SessionInfo,
-    markers: &[TimelineMarker],
-) {
-    let now_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut sidecar = ClipSidecar::new(
-        file_name_of(mp4_path),
-        now_unix_ms,
-        duration_ms,
-        vcfg.width,
-        vcfg.height,
-        info.fps,
-        1,
-        vcfg.codec,
-        info.capture_mode,
-        info.target_title.clone(),
-    );
-    sidecar.audio_tracks = info.track_names.len() as u8;
-    sidecar.audio_track_names = info.track_names.clone();
-    sidecar.markers = markers.to_vec();
-    let sc_path = sidecar_path_for_clip(mp4_path);
-    if let Err(err) = sidecar.save_atomic(&sc_path) {
-        warn!(path = %sc_path.display(), error = %err, "Failed to write clip sidecar");
     }
 }
 
@@ -1912,159 +1522,45 @@ fn config_capture_fingerprint(cfg: &AppConfig) -> String {
 /// A larger jump of the clock between two frames means the PC was asleep.
 const MAX_CLOCK_JUMP_US: i64 = 10_000_000;
 
-fn frames_to_us(frames: i64) -> i64 {
-    frames * 1_000_000 / i64::from(TARGET_SAMPLE_RATE)
-}
-
-/// Keeps a track from drifting off the clock over a long recording. Returns how many frames to
-/// skip at the start of the chunk.
-///
-/// Sound cards run slightly fast or slow. One sample more or less per chunk is inaudible and
-/// corrects far more than any real device drifts. A chunk that lies fully or partly in the past
-/// (it arrived after silence was filled in) is cut.
-fn align_chunk_to_clock(cursor_us: i64, chunk_pts_us: i64, stereo: &mut Vec<f32>) -> usize {
-    const TOLERANCE_US: i64 = 1_000;
-    let frames = stereo.len() / 2;
-    let ahead_us = cursor_us - chunk_pts_us;
-    if ahead_us > AUDIO_GAP_PAD_THRESHOLD_US {
-        return ((ahead_us * i64::from(TARGET_SAMPLE_RATE) / 1_000_000) as usize).min(frames);
-    }
-    if ahead_us > TOLERANCE_US && frames > 1 {
-        stereo.truncate((frames - 1) * 2);
-    } else if ahead_us < -TOLERANCE_US && frames > 0 {
-        stereo.extend_from_within((frames - 1) * 2..);
-    }
-    0
-}
-
-/// Minimum silence hysteresis gap (120 ms) before injecting synthetic silence into a loopback
-/// track so 20-80 ms Bluetooth / Sonar / WASAPI bursts never cause audible clicks or A/V drift.
-pub(crate) const AUDIO_SILENCE_GRACE_US: i64 = 120_000;
-
-/// Minimum gap (> 1 AAC-LC frame = 1024 / 48000s = 21.333 ms) before padding exact silent PCM
-/// samples ahead of resuming audio so contiguous AAC sample packing never accumulates A/V drift.
-pub(crate) const AUDIO_GAP_PAD_THRESHOLD_US: i64 = 21_333;
-
-/// Computes how many stereo PCM frames of silence must be padded before an audio chunk at
-/// `chunk_pts_us` when the track's encoded cursor is at `pts_cursor_us`.
-pub(crate) fn compute_audio_gap_pad_frames(
-    pts_cursor_us: i64,
-    chunk_pts_us: i64,
-    sample_rate: u32,
-) -> usize {
-    let gap_us = chunk_pts_us.saturating_sub(pts_cursor_us);
-    if gap_us <= AUDIO_GAP_PAD_THRESHOLD_US {
-        return 0;
-    }
-    let sr = u64::from(sample_rate.max(8_000));
-    let frames = ((gap_us as u64).saturating_mul(sr) + 500_000) / 1_000_000;
-    // Cap at 5 seconds per burst to protect against clock anomalies while closing normal gaps.
-    frames.min(sr * 5) as usize
-}
-
-/// Returns `true` only when an audio track trails the shared monotonic video clock by at least
-/// `sil_dur_us + grace_us`.
-pub(crate) fn should_inject_silence(
-    pts_cursor_us: i64,
-    rel_pts_us: i64,
-    sil_dur_us: i64,
-    grace_us: i64,
-) -> bool {
-    pts_cursor_us
-        .saturating_add(sil_dur_us)
-        .saturating_add(grace_us)
-        <= rel_pts_us
-}
-
-/// Creates the clips folder if needed and returns a free, readable file name in it, for example
-/// `ZergVOD_2026-01-31_18-05-09_clip.mp4`.
-pub fn generate_unique_media_path(clips_dir: &Path, suffix: &str) -> Result<PathBuf, String> {
-    fs::create_dir_all(clips_dir)
-        .map_err(|e| format!("Cannot use the clips folder {}: {e}", clips_dir.display()))?;
-    Ok(unique_sibling_path(
-        clips_dir,
-        &format!("ZergVOD_{}", local_timestamp()),
-        &format!("_{suffix}"),
-        "mp4",
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn local_timestamp() -> String {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    format!(
-        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    )
-}
-
-#[cfg(unix)]
-fn local_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let time = secs as libc::time_t;
-    // SAFETY: `tm` is plain data, and both pointers are valid for the call.
-    let mut t: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&time, &mut t) }.is_null() {
-        return secs.to_string();
-    }
-    format!(
-        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-        t.tm_year + 1900,
-        t.tm_mon + 1,
-        t.tm_mday,
-        t.tm_hour,
-        t.tm_min,
-        t.tm_sec
-    )
-}
-
-#[cfg(not(any(target_os = "windows", unix)))]
-fn local_timestamp() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn window(id: u64, process: &str, title: &str) -> WindowInfo {
-        WindowInfo {
-            id,
-            title: title.into(),
-            process_name: process.into(),
-            pid: id as u32,
-            width: 800,
-            height: 600,
-        }
-    }
-
     #[test]
-    fn window_target_prefers_the_exact_app_and_reads_old_configs() {
-        let open = || {
-            vec![
-                window(1, "chrome.exe", "How to beat Hades - Chrome"),
-                window(2, "Hades.exe", "Hades"),
-                window(3, "notepad.exe", "notes"),
-            ]
+    fn a_window_is_black_only_after_ten_looks_and_grows_only_once_settled() {
+        let watch = || PictureWatch {
+            black_checks: BLACK_CHECKS,
+            ..PictureWatch::default()
         };
-        let pick = |hint| pick_window(open(), hint).map(|w| w.id);
-        assert_eq!(pick("Hades.exe"), Some(2));
-        assert_eq!(
-            pick("hades"),
-            Some(2),
-            "a browser tab about the game must not win"
-        );
-        assert_eq!(pick("3"), Some(3), "v0.2.0 stored the window handle");
-        assert_eq!(pick("beat hades"), Some(1));
-        assert_eq!(pick("closed-game.exe"), None);
-        assert_eq!(pick("  "), None);
+        let mut black = watch();
+        let answers: Vec<bool> = (0..12).map(|_| black.stays_black(|| true)).collect();
+        assert_eq!(answers.iter().position(|a| *a), Some(9));
+        assert_eq!(answers.iter().filter(|a| **a).count(), 1);
+        let mut loading = watch();
+        assert!((0..30).all(|i| !loading.stays_black(|| i != 9)));
+
+        let frame = |width, height| CapturedFrame {
+            width,
+            height,
+            pixel_format: zergvod_core::PixelFormat::Bgra8Unorm,
+            color_space: zergvod_core::ColorSpace::SdrRec709,
+            pts_us: 0,
+            surface: zergvod_capture::FrameSurface::CpuBgra8 {
+                data: Vec::new().into(),
+                stride: 0,
+            },
+        };
+        let mut size = watch();
+        let mut grown = |w, h| size.has_grown((800, 600), &frame(w, h));
+        assert!(!grown(800, 600) && !grown(860, 640) && !grown(860, 640));
+        assert!(!grown(1920, 1080), "still changing");
+        assert!(grown(1920, 1080));
+        assert!(!grown(400, 300) && !grown(400, 300));
+
+        let mut screen = watch();
+        let mut left = |fills| screen.left_full_screen(fills);
+        assert!(!left(false) && !left(false) && !left(true));
+        assert!(!left(false) && !left(false) && left(false));
     }
 
     /// A window that never opens lets the worker run without a screen or GPU.
@@ -2081,9 +1577,10 @@ mod tests {
     fn a_missing_window_never_records_the_screen_and_replay_keeps_waiting() {
         let engine = LiveCaptureEngine::default();
         let cfg = config_waiting_for_a_window();
-        assert!(engine.arm_replay(&cfg).is_err());
+        assert!(engine.arm_replay(&cfg).is_ok(), "waiting is no failure");
         let st = engine.status();
         assert_eq!(st.state, RecorderState::Idle);
+        assert!(st.waiting && !st.target_is_albion);
         assert!(st.last_error.is_some());
         assert!(engine.running_fingerprint().is_some(), "still waiting");
 
@@ -2123,94 +1620,6 @@ mod tests {
         assert!(engine.status().last_error.is_none());
     }
 
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn free_space_is_known_for_a_folder() {
-        assert!(free_disk_bytes(&std::env::temp_dir()).is_some_and(|b| b > 0));
-        assert_eq!(free_disk_bytes(Path::new("no:such:folder")), None);
-    }
-
-    #[test]
-    fn full_mix_waits_for_the_slowest_track_and_adds_by_position() {
-        let mut mix = FullMix {
-            encoder: Box::new(NoAudio),
-            limiter: SoftKneeLimiter::default(),
-            pending: Vec::new(),
-            start_frame: 0,
-        };
-        mix.add(0, &[0.1; 8]);
-        assert!(mix.take_ready(0).is_none());
-        mix.add(2, &[0.2; 8]);
-        let (at, pcm) = mix.take_ready(4).expect("first part");
-        assert_eq!((at, pcm.len()), (0, 8));
-        assert!((pcm[0] - 0.1).abs() < 0.01 && (pcm[7] - 0.3).abs() < 0.02);
-        let (at, pcm) = mix.take_ready(6).expect("second part");
-        assert_eq!((at, pcm.len()), (4, 4));
-        assert!((pcm[0] - 0.2).abs() < 0.01);
-    }
-
-    struct NoAudio;
-    impl AudioEncoder for NoAudio {
-        fn track_config(&self) -> AudioTrackConfig {
-            AudioTrackConfig::new_aac(1, "none", TARGET_SAMPLE_RATE, 2)
-        }
-        fn encode_stereo_f32(
-            &mut self,
-            _: &[f32],
-            _: i64,
-        ) -> zergvod_audio::AudioResult<Vec<EncodedPacket>> {
-            Ok(Vec::new())
-        }
-        fn flush(&mut self) -> zergvod_audio::AudioResult<Vec<EncodedPacket>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct FakeStream(bool);
-    impl AudioCaptureStream for FakeStream {
-        fn drain_packets(&mut self) -> Vec<zergvod_audio::AudioPacketPcm> {
-            Vec::new()
-        }
-        fn records_all_apps(&self) -> bool {
-            self.0
-        }
-        fn stop(&mut self) {}
-    }
-
-    #[test]
-    fn voice_chat_leaves_the_mix_when_per_app_sound_fell_back_to_all_sound() {
-        let doubled = |fell_back| {
-            let track = |name: &str, all_apps| AudioTrackPipeline {
-                stream: Box::new(FakeStream(all_apps)),
-                encoder: Box::new(NoAudio),
-                name: name.into(),
-                limiter: None,
-                frames: 0,
-                in_mix: true,
-                doubled: false,
-            };
-            let mut rig = AudioRig {
-                tracks: vec![
-                    track("Game Audio", fell_back),
-                    track("Comms: Discord", false),
-                    track("Microphone", false),
-                ],
-                mix: None,
-            };
-            let mut sink = PacketSink {
-                ring: EncodedPacketRing::new(5, 32),
-                replay_on: Arc::new(AtomicBool::new(true)),
-                last_video_pts_us: 0,
-                rec: None,
-                write_error: None,
-            };
-            rig.pump(0, 0, &mut sink);
-            [0, 1, 2].map(|i| rig.tracks[i].doubled)
-        };
-        assert_eq!(doubled(false), [false, false, false]);
-        assert_eq!(doubled(true), [false, true, false]);
-    }
-
     #[test]
     fn a_recording_fills_the_replay_memory_only_with_instant_replay_on() {
         let mut sink = PacketSink {
@@ -2218,6 +1627,7 @@ mod tests {
             replay_on: Arc::default(),
             last_video_pts_us: 0,
             rec: None,
+            history: None,
             write_error: None,
         };
         // Switched in the middle of the recording.
@@ -2264,63 +1674,6 @@ mod tests {
     }
 
     #[test]
-    fn recordings_are_written_and_closed_off_the_capture_thread() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("rec.mp4");
-        let mut vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
-        vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
-        vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
-        let writer = Fmp4Writer::create_with_audio(&path, vcfg.clone(), Vec::new()).expect("file");
-        let info = SessionInfo {
-            fps: 60,
-            track_names: Vec::new(),
-            capture_mode: CaptureModeKind::Display,
-            target_title: None,
-        };
-        let (file, thread) = RecordingFile::spawn(writer, path.clone(), info).expect("thread");
-        for i in 0..60 {
-            let pts_us = frame_pts_us(i, 60);
-            let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
-            file.push(EncodedPacket {
-                track_id: 0,
-                media: zergvod_core::MediaKind::Video,
-                pts_us,
-                dts_us: pts_us,
-                duration_us: 16_666,
-                is_keyframe: i % 30 == 0,
-                data: vec![0, 0, 0, 1, nal, 0x88, 0x84].into(),
-                format: zergvod_core::BitstreamFormat::AnnexB,
-            })
-            .expect("push");
-        }
-        let (reply, finished) = mpsc::sync_channel(1);
-        file.finish(vcfg, Vec::new(), reply);
-        let saved = finished.recv().expect("reply").expect("saved");
-        assert_eq!(
-            (saved.path.as_path(), saved.duration_ms),
-            (path.as_path(), 1_000)
-        );
-        assert!(sidecar_path_for_clip(&path).exists());
-        thread.join().expect("the thread ends with the file");
-    }
-
-    #[test]
-    fn a_recording_without_a_picture_leaves_no_empty_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("rec.mp4");
-        let vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
-        let writer = Fmp4Writer::create_with_audio(&path, vcfg.clone(), Vec::new()).expect("file");
-        let info = SessionInfo {
-            fps: 60,
-            track_names: Vec::new(),
-            capture_mode: CaptureModeKind::Display,
-            target_title: None,
-        };
-        assert!(finish_recording(writer, path, &info, &vcfg, &[]).is_err());
-        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
-    }
-
-    #[test]
     fn a_stall_is_filled_but_a_slow_encoder_skips() {
         let mut pace = Pace {
             frame_period: Duration::from_micros(16_666),
@@ -2343,90 +1696,5 @@ mod tests {
         assert_eq!(frame_pts_us(60 * 3_600, 60), 3_600_000_000);
         assert_eq!(frame_pts_us(1, 60), 16_666);
         assert_eq!(frame_pts_us(120 * 7, 120), 7_000_000);
-    }
-
-    #[test]
-    fn audio_is_nudged_back_to_the_clock_and_late_chunks_are_cut() {
-        let chunk = vec![0.5f32; 480 * 2];
-        let run = |cursor, pts| {
-            let mut c = chunk.clone();
-            let skip = align_chunk_to_clock(cursor, pts, &mut c);
-            (skip, c.len() / 2)
-        };
-        assert_eq!(run(100_000, 100_500), (0, 480), "in step");
-        assert_eq!(run(100_000, 105_000), (0, 481), "a little behind");
-        assert_eq!(run(105_000, 100_000), (0, 479), "a little ahead");
-        assert_eq!(run(150_000, 100_000), (480, 480), "fully in the past");
-        assert_eq!(align_chunk_to_clock(0, 0, &mut Vec::new()), 0);
-    }
-
-    #[test]
-    fn media_files_get_readable_unique_names_and_a_bad_folder_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let clips = dir.path().join("new").join("clips");
-        let first = generate_unique_media_path(&clips, "clip").expect("path");
-        let name = file_name_of(&first);
-        assert!(
-            name.starts_with("ZergVOD_20") && name.ends_with("_clip.mp4"),
-            "{name}"
-        );
-        assert_eq!(name.len(), "ZergVOD_2026-01-31_18-05-09_clip.mp4".len());
-        fs::write(&first, b"x").expect("write");
-        assert_ne!(
-            generate_unique_media_path(&clips, "clip").expect("path"),
-            first
-        );
-        // A file is in the way of the folder.
-        assert!(generate_unique_media_path(&first, "clip").is_err());
-    }
-
-    #[test]
-    fn silence_injection_hysteresis_ignores_bluetooth_and_wasapi_jitter() {
-        let sil_dur = 16_667;
-        // 20 ms and 80 ms WASAPI / Bluetooth bursts MUST NOT trigger synthetic silence injection.
-        assert!(!should_inject_silence(
-            0,
-            20_000,
-            sil_dur,
-            AUDIO_SILENCE_GRACE_US
-        ));
-        assert!(!should_inject_silence(
-            0,
-            80_000,
-            sil_dur,
-            AUDIO_SILENCE_GRACE_US
-        ));
-        assert!(!should_inject_silence(
-            0,
-            120_000,
-            sil_dur,
-            AUDIO_SILENCE_GRACE_US
-        ));
-        assert!(!should_inject_silence(
-            0,
-            sil_dur + AUDIO_SILENCE_GRACE_US - 1,
-            sil_dur,
-            AUDIO_SILENCE_GRACE_US
-        ));
-        // Once true silence exceeds sil_dur + 120 ms grace, synthetic silence fills the gap.
-        assert!(should_inject_silence(
-            0,
-            sil_dur + AUDIO_SILENCE_GRACE_US,
-            sil_dur,
-            AUDIO_SILENCE_GRACE_US
-        ));
-    }
-
-    #[test]
-    fn audio_gap_padding_eliminates_120ms_desync_on_silence_resume() {
-        // Normal 10-20 ms WASAPI packet cadence needs zero padding.
-        assert_eq!(compute_audio_gap_pad_frames(100_000, 120_000, 48_000), 0);
-        // After 120 ms silence hysteresis, resuming audio pads exact 5760 frames (120 ms at 48 kHz).
-        assert_eq!(
-            compute_audio_gap_pad_frames(1_000_000, 1_120_000, 48_000),
-            5760
-        );
-        // Overlapping or backwards PTS never panics or underflows.
-        assert_eq!(compute_audio_gap_pad_frames(200_000, 150_000, 48_000), 0);
     }
 }

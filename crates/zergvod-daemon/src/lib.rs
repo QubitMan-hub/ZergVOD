@@ -1,9 +1,13 @@
+mod audio_rig;
+mod capture_target;
 pub mod engine;
+mod history;
 pub mod http;
 pub mod hud;
 pub mod icons;
 pub mod ipc;
 pub mod region;
 pub mod runner;
+pub mod saving;
 pub mod selftest;
 pub mod tray;

@@ -10,18 +10,22 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, IsWindow};
 use zergvod_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 
 use super::d3d::{create_shared_d3d11_device_for_monitor, SharedD3d11};
@@ -92,6 +96,44 @@ impl FrameSignal {
     }
 }
 
+/// Which part of the source goes into the recording.
+#[derive(Debug, Clone, Copy)]
+enum Area {
+    Everything,
+    Region(CropRect),
+    /// Without the title bar and the borders.
+    InsideOf(HWND),
+    /// The whole screen, but black while another window is in front.
+    ScreenOf(HWND),
+}
+
+/// The inside of a window, in pixels of its captured picture.
+fn inside_of(window: HWND) -> Option<CropRect> {
+    let (mut frame, mut client) = (RECT::default(), RECT::default());
+    let mut corner = POINT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .ok()?;
+        GetClientRect(window, &mut client).ok()?;
+        if !ClientToScreen(window, &mut corner).as_bool() {
+            return None;
+        }
+    }
+    // A minimized window has no inside.
+    let inside = CropRect {
+        x: (corner.x - frame.left).max(0) as u32,
+        y: (corner.y - frame.top).max(0) as u32,
+        width: client.right.max(0) as u32,
+        height: client.bottom.max(0) as u32,
+    };
+    (inside.width >= 64 && inside.height >= 64).then_some(inside)
+}
+
 /// Zero-copy Windows Graphics Capture stream delivering `ID3D11Texture2D` GPU surfaces.
 pub struct WgcCaptureStream {
     shared: SharedD3d11,
@@ -103,7 +145,7 @@ pub struct WgcCaptureStream {
     wgc_format: DirectXPixelFormat,
     pixel_format: PixelFormat,
     color_space: ColorSpace,
-    crop_rect: Option<CropRect>,
+    area: Area,
     output_dims: (u32, u32),
     /// Our copy of the last picture and its size, so Windows gets its own back at once. Everything
     /// that reads it runs on the same device context, so the next copy waits and one is enough.
@@ -117,7 +159,7 @@ unsafe impl Send for WgcCaptureStream {}
 
 impl WgcCaptureStream {
     pub fn start(config: CaptureSessionConfig) -> CaptureResult<Self> {
-        let (target_hmon, item, is_hdr, crop_rect) = match &config.target {
+        let (target_hmon, item, is_hdr, area) = match &config.target {
             CaptureTarget::PrimaryMonitor => {
                 let monitors = enumerate_monitors_with_handles()?;
                 let mon = monitors
@@ -128,7 +170,7 @@ impl WgcCaptureStream {
                     Some(mon.handle),
                     create_item_for_monitor(mon.handle)?,
                     mon.info.is_hdr,
-                    None,
+                    Area::Everything,
                 )
             }
             CaptureTarget::MonitorId(id) => {
@@ -141,7 +183,7 @@ impl WgcCaptureStream {
                     Some(mon.handle),
                     create_item_for_monitor(mon.handle)?,
                     mon.info.is_hdr,
-                    None,
+                    Area::Everything,
                 )
             }
             CaptureTarget::WindowId(hwnd_val) => {
@@ -151,7 +193,17 @@ impl WgcCaptureStream {
                 let is_hdr = enumerate_monitors_with_handles()?
                     .iter()
                     .any(|m| m.handle == hmon && m.info.is_hdr);
-                (opt_hmon, create_item_for_window(hwnd)?, is_hdr, None)
+                let item = create_item_for_window(hwnd)?;
+                (opt_hmon, item, is_hdr, Area::InsideOf(hwnd))
+            }
+            CaptureTarget::ScreenOfWindow(hwnd_val) => {
+                let hwnd = HWND(*hwnd_val as usize as *mut core::ffi::c_void);
+                let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let is_hdr = enumerate_monitors_with_handles()?
+                    .iter()
+                    .any(|m| m.handle == hmon && m.info.is_hdr);
+                let item = create_item_for_monitor(hmon)?;
+                (Some(hmon), item, is_hdr, Area::ScreenOf(hwnd))
             }
             CaptureTarget::Region {
                 monitor_id,
@@ -177,7 +229,7 @@ impl WgcCaptureStream {
                     Some(mon.handle),
                     create_item_for_monitor(mon.handle)?,
                     mon.info.is_hdr,
-                    Some(crop),
+                    Area::Region(crop),
                 )
             }
         };
@@ -263,9 +315,14 @@ impl WgcCaptureStream {
             .StartCapture()
             .map_err(|e| CaptureError::InitFailed(format!("StartCapture failed: {e}")))?;
 
-        let output_dims = match crop_rect {
-            Some(c) => (c.width, c.height),
-            None => (item_size.Width as u32, item_size.Height as u32),
+        let whole = (item_size.Width as u32, item_size.Height as u32);
+        let output_dims = match area {
+            Area::Region(crop) => (crop.width, crop.height),
+            Area::InsideOf(window) => {
+                let area = area_to_copy(inside_of(window), whole.0, whole.1);
+                (area.right - area.left, area.bottom - area.top)
+            }
+            Area::Everything | Area::ScreenOf(_) => whole,
         };
 
         debug!(
@@ -285,7 +342,7 @@ impl WgcCaptureStream {
             wgc_format,
             pixel_format,
             color_space,
-            crop_rect,
+            area,
             output_dims,
             picture: None,
             stopped: false,
@@ -323,9 +380,6 @@ impl WgcCaptureStream {
                     CaptureError::StreamInterrupted(format!("WGC Recreate failed: {e}"))
                 })?;
             self.pool_size = content_size;
-            if self.crop_rect.is_none() {
-                self.output_dims = (content_size.Width as u32, content_size.Height as u32);
-            }
         }
         Ok(())
     }
@@ -339,6 +393,14 @@ impl CaptureStream for WgcCaptureStream {
     fn next_frame(&mut self, timeout_ms: u32) -> CaptureResult<CapturedFrame> {
         if self.stopped {
             return Err(CaptureError::StreamInterrupted("stream stopped".into()));
+        }
+
+        if let Area::ScreenOf(window) = self.area {
+            if !unsafe { IsWindow(Some(window)) }.as_bool() {
+                return Err(CaptureError::StreamInterrupted(
+                    "capture target window closed".into(),
+                ));
+            }
         }
 
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
@@ -387,8 +449,22 @@ impl CaptureStream for WgcCaptureStream {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut desc) };
-        let area = area_to_copy(self.crop_rect, desc.Width, desc.Height);
+        let mut hide = false;
+        let crop = match self.area {
+            Area::Region(crop) => Some(crop),
+            Area::InsideOf(window) => inside_of(window),
+            Area::ScreenOf(window) => {
+                // Only the game may be seen, never what the user does next to it.
+                hide = unsafe { GetForegroundWindow() } != window;
+                None
+            }
+            Area::Everything => None,
+        };
+        let area = area_to_copy(crop, desc.Width, desc.Height);
         let size = (area.right - area.left, area.bottom - area.top);
+        if !matches!(self.area, Area::Region(_)) {
+            self.output_dims = size;
+        }
         let picture = match &self.picture {
             Some((picture, old_size)) if *old_size == size => picture.clone(),
             _ => {
@@ -397,17 +473,21 @@ impl CaptureStream for WgcCaptureStream {
                 picture
             }
         };
-        unsafe {
-            self.shared.context.CopySubresourceRegion(
-                &picture,
-                0,
-                0,
-                0,
-                0,
-                &src_tex,
-                0,
-                Some(&area),
-            );
+        if hide {
+            clear_picture(&self.shared, &picture)?;
+        } else {
+            unsafe {
+                self.shared.context.CopySubresourceRegion(
+                    &picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &src_tex,
+                    0,
+                    Some(&area),
+                );
+            }
         }
         let _ = frame.Close();
 
@@ -471,6 +551,21 @@ fn create_item_for_window(hwnd: HWND) -> CaptureResult<GraphicsCaptureItem> {
             .CreateForWindow(hwnd)
             .map_err(|e| CaptureError::InitFailed(format!("CreateForWindow failed: {e}")))
     }
+}
+
+fn clear_picture(shared: &SharedD3d11, picture: &ID3D11Texture2D) -> CaptureResult<()> {
+    let mut view = None;
+    unsafe {
+        shared
+            .device
+            .CreateRenderTargetView(picture, None, Some(&mut view))
+            .map_err(|e| CaptureError::StreamInterrupted(format!("clear failed: {e}")))?;
+        if let Some(view) = &view {
+            let black = [0.0, 0.0, 0.0, 1.0];
+            shared.context.ClearRenderTargetView(view, &black);
+        }
+    }
+    Ok(())
 }
 
 fn create_picture(

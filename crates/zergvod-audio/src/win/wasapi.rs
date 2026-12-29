@@ -483,10 +483,22 @@ fn find_process(name: &str) -> Option<u32> {
     top_process(&found)
 }
 
-/// Compares process names. Users may type "Discord" for "Discord.exe".
-fn same_app(a: &str, b: &str) -> bool {
+/// Compares a process name with names such as `Discord*.exe;TeamSpeak.exe`. Users may type "Discord"
+/// for "Discord.exe".
+fn same_app(process: &str, names: &str) -> bool {
     let stem = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-    stem(a) == stem(b)
+    let process = stem(process);
+    names
+        .split(';')
+        .map(stem)
+        .any(|name| match name.split_once('*') {
+            Some((start, end)) => {
+                process.len() >= start.len() + end.len()
+                    && process.starts_with(start)
+                    && process.ends_with(end)
+            }
+            None => !name.is_empty() && name == process,
+        })
 }
 
 /// From `(pid, parent pid)` pairs of one app, the first whose parent is not the same app.
@@ -510,7 +522,7 @@ fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
     };
 
     let (flow, is_loopback) = match source {
-        AudioSourceSpec::SystemLoopback => (eRender, true),
+        AudioSourceSpec::SystemLoopback | AudioSourceSpec::OutputDevice(_) => (eRender, true),
         AudioSourceSpec::DefaultMic | AudioSourceSpec::MicDevice(_) => (eCapture, false),
         // `current_route` turns an app into one of the other sources.
         AudioSourceSpec::ProcessLoopback { .. } | AudioSourceSpec::AppLoopback { .. } => {
@@ -527,8 +539,12 @@ fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
             }
         }
         _ => {
-            // Tier 1-4 endpoint role cascade: eConsole -> eCommunications -> eMultimedia.
             let mut list = Vec::new();
+            if let AudioSourceSpec::OutputDevice(id) = source {
+                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                list.extend(unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.ok());
+            }
+            // Tier 1-4 endpoint role cascade: eConsole -> eCommunications -> eMultimedia.
             for role in [eConsole, eCommunications, eMultimedia] {
                 if let Ok(d) = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) } {
                     list.push(d);
@@ -928,6 +944,13 @@ mod tests {
         let name = me.file_name().expect("name").to_string_lossy();
         assert!(find_process(&name).is_some());
         assert_eq!(find_process("no-such-app-for-zergvod-test"), None);
+        assert!(same_app("DiscordPTB.exe", "Discord*.exe"));
+        assert!(same_app(
+            "TeamSpeak.exe",
+            "ts3client_win64.exe;TeamSpeak.exe"
+        ));
+        assert!(!same_app("Albion-Online_BE.exe", "Albion-Online.exe"));
+        assert!(!same_app("explorer.exe", ""));
         let route = |process_name: &str, include, broken: Option<&AudioSourceSpec>| {
             let process_name = process_name.to_string();
             let source = AudioSourceSpec::AppLoopback {

@@ -1,3 +1,4 @@
+pub mod black;
 pub mod d3d;
 pub mod monitors;
 pub mod wgc;

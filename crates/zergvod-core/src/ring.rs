@@ -169,6 +169,22 @@ impl EncodedPacketRing {
     }
 }
 
+impl ReplaySnapshot {
+    /// Footage between two times, beginning with the keyframe at or before `from_us`.
+    pub fn cut(packets: Vec<EncodedPacket>, from_us: i64, to_us: i64) -> CoreResult<Self> {
+        let keyframes = || packets.iter().filter(|p| p.is_video_keyframe());
+        let origin_pts_us = keyframes()
+            .map(|p| p.pts_us)
+            .filter(|&pts| pts <= from_us)
+            .max()
+            .or_else(|| keyframes().map(|p| p.pts_us).min())
+            .filter(|&pts| pts < to_us)
+            .ok_or(CoreError::NoKeyframeInRing)?;
+        let wanted = packets.into_iter().filter(|p| p.pts_us < to_us);
+        Ok(build_rebased_snapshot(&wanted.collect(), origin_pts_us))
+    }
+}
+
 fn build_rebased_snapshot(
     buffered: &VecDeque<EncodedPacket>,
     origin_pts_us: i64,

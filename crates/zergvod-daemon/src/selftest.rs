@@ -351,11 +351,11 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
             }
             // Only inject synthetic silence after >= 120 ms hysteresis gap so WASAPI bursts never stutter.
             let mut sil_iters = 0;
-            while crate::engine::should_inject_silence(
+            while crate::audio_rig::should_inject_silence(
                 audio_pts_cursor_us,
                 latest_frame.pts_us,
                 16_667,
-                crate::engine::AUDIO_SILENCE_GRACE_US,
+                crate::audio_rig::AUDIO_SILENCE_GRACE_US,
             ) && sil_iters < 4
             {
                 let silence = vec![0.0f32; 800 * 2];

@@ -7,6 +7,7 @@ pub mod legacy;
 #[cfg(target_os = "windows")]
 pub mod media_parts;
 pub mod mp4;
+pub mod net;
 pub mod packet;
 pub mod review;
 pub mod ring;
@@ -34,6 +35,7 @@ pub use mp4::{
     copy_to_fast_start_mp4, inspect_mp4, split_annex_b_nals, write_fast_start_mp4,
     write_fast_start_mp4_to_path, FilePart, Mp4Inspection, MuxReport, SourceFile,
 };
+pub use net::{https_get, https_post_multipart, Attachment, HttpResponse, Limits, NetError};
 pub use packet::{BitstreamFormat, EncodedPacket, MediaKind};
 pub use review::{
     Battle, BattleDeath, BattleSide, Chapter, Fight, Fighter, Peaks, Review, ReviewMarker, Spike,

@@ -64,6 +64,9 @@ pub enum CaptureTarget {
     PrimaryMonitor,
     MonitorId(String),
     WindowId(u64),
+    /// The whole screen that shows this window, and black while another window is in front.
+    #[cfg(target_os = "windows")]
+    ScreenOfWindow(u64),
     Region {
         monitor_id: String,
         x: i32,
@@ -163,6 +166,49 @@ pub fn default_backend() -> Box<dyn CaptureBackend> {
     {
         Box::new(linux::LinuxCaptureBackend)
     }
+}
+
+/// Program name of the game on every platform. `Albion-Online_BE.exe` is only its starter.
+pub const ALBION_PROCESS: &str = "Albion-Online.exe";
+
+/// The open window of Albion Online. Cheap enough to ask every few seconds.
+pub fn find_albion_window(_backend: &dyn CaptureBackend) -> Option<WindowInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        win::windows::find_unity_window(ALBION_PROCESS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let windows = _backend.enumerate_windows().ok()?;
+        windows.into_iter().find(|w| {
+            let process = w.process_name.trim_end_matches(".exe");
+            process.eq_ignore_ascii_case("Albion-Online")
+                || w.title.eq_ignore_ascii_case("Albion Online Client")
+        })
+    }
+}
+
+/// Whether a window covers its whole screen, as a game in full screen does.
+pub fn window_fills_screen(_window: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::windows::fills_screen(_window)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Whether a picture is black all over. It is read back from the graphics card, so do not ask for
+/// every frame.
+pub fn looks_black(_frame: &CapturedFrame) -> bool {
+    #[cfg(target_os = "windows")]
+    if let FrameSurface::NativeGpu(surface) = &_frame.surface {
+        let frame = surface.downcast_ref::<win::WinGpuFrame>();
+        return frame.is_some_and(|f| win::black::looks_black(f).unwrap_or(false));
+    }
+    false
 }
 
 /// On Wayland the user picks a screen or window in a dialog of the desktop. Apps cannot choose.

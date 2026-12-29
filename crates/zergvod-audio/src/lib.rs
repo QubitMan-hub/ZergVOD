@@ -69,8 +69,12 @@ pub enum AudioSourceSpec {
     SystemLoopback,
     /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS).
     ProcessLoopback { pid: u32, include_tree: bool },
+    /// What one playback device plays, or the default one if this device is gone.
+    #[cfg(target_os = "windows")]
+    OutputDevice(String),
     /// Only this app's audio (`include`), or everything except it. Found by process name, so the
-    /// app may start later or restart while the stream runs.
+    /// app may start later or restart while the stream runs. Several names are separated by `;`,
+    /// and `*` stands for any text.
     #[cfg(target_os = "windows")]
     AppLoopback { process_name: String, include: bool },
     /// Default microphone input.
@@ -83,6 +87,8 @@ impl AudioSourceSpec {
     pub fn role(&self) -> AudioTrackRole {
         match self {
             Self::SystemLoopback => AudioTrackRole::SystemMix,
+            #[cfg(target_os = "windows")]
+            Self::OutputDevice(_) => AudioTrackRole::SystemMix,
             Self::ProcessLoopback { .. } => AudioTrackRole::Game,
             #[cfg(target_os = "windows")]
             Self::AppLoopback { .. } => AudioTrackRole::Comms,
