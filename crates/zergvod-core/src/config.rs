@@ -9,20 +9,14 @@ use crate::codec::{HdrMode, VideoCodec};
 use crate::error::CoreResult;
 
 /// Current configuration schema version (corrupt configs reset directly to this).
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
-/// The default of version 1, for every screen size and frame rate.
-const OLD_DEFAULT_VIDEO_KBPS: u32 = 16_000;
-
-const DEFAULT_REPLAY_MAX_RAM_MB: u32 = 1024;
-/// The default up to v0.2.0. Too small for two minutes at the default quality.
-const OLD_DEFAULT_REPLAY_MAX_RAM_MB: u32 = 160;
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum CaptureTargetConfig {
-    /// Older configs call this `auto_active_game`. It always recorded the main display.
+    /// The Albion Online window, found by its program name. Starts and stops with the game.
     #[default]
-    #[serde(alias = "auto_active_game")]
+    AutoAlbion,
     PrimaryMonitor,
     Monitor {
         id: String,
@@ -51,46 +45,86 @@ pub enum MicInputMode {
     None,
 }
 
+/// Scales the automatic bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQuality {
+    Balanced,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl VideoQuality {
+    fn bitrate_factor(self) -> f64 {
+        match self {
+            Self::Balanced => 0.6,
+            Self::High => 1.0,
+            Self::Ultra => 1.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HudPosition {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// The first track is always the Full Mix: everything the PC plays plus the microphone. The other
+/// tracks hold one source each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
-    pub capture_game_track: bool,
-    pub capture_comms_track: bool,
-    pub capture_system_mix: bool,
-    /// Optional app/process hint (e.g. "Discord") recorded on a dedicated Track 2 via process loopback.
-    pub comms_app_hint: Option<String>,
-    /// Optional app/process hint (e.g. "Spotify") excluded from Track 1 system audio (Windows 11+).
+    pub track_game: bool,
+    pub track_discord: bool,
+    pub track_teamspeak: bool,
+    pub track_mic: bool,
+    /// Optional app/process hint (e.g. "Spotify") left out of the Full Mix (Windows).
     pub excluded_app_hint: Option<String>,
+    /// Playback device to record. `None` follows the Windows default.
+    pub output_device_id: Option<String>,
     pub mic_mode: MicInputMode,
+    pub mic_in_mix: bool,
+    pub mic_gain_db: i32,
+    /// Loudness of game and system sound in the Full Mix.
+    pub system_gain_db: i32,
     pub mic_gate_enabled: bool,
     /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (false = strict bypass).
     pub clean_mic_rnnoise: bool,
     pub mix_limiter_enabled: bool,
     pub xlr_auto_center: bool,
-    /// Not used. Stays in the file because v0.2.0 and older cannot read a config without it.
-    pub sample_rate_hz: u32,
     pub bitrate_kbps: u32,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            capture_game_track: true,
-            capture_comms_track: true,
-            capture_system_mix: true,
-            comms_app_hint: None,
+            track_game: true,
+            track_discord: true,
+            track_teamspeak: false,
+            track_mic: true,
             excluded_app_hint: None,
+            output_device_id: None,
             mic_mode: MicInputMode::AutoSafe,
+            mic_in_mix: true,
+            mic_gain_db: 0,
+            system_gain_db: 0,
             mic_gate_enabled: true,
             clean_mic_rnnoise: false,
             mix_limiter_enabled: true,
             xlr_auto_center: true,
-            sample_rate_hz: 48_000,
             bitrate_kbps: 192,
         }
     }
 }
 
+/// An empty text means the action has no hotkey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
@@ -105,8 +139,115 @@ impl Default for HotkeyConfig {
         Self {
             save_replay: "Alt+F10".to_string(),
             toggle_record: "Alt+F9".to_string(),
-            add_bookmark: "Alt+M".to_string(),
+            add_bookmark: "Alt+F8".to_string(),
             combat_modifier_tolerance: true,
+        }
+    }
+}
+
+/// The game server a character lives on. Each has its own killboard and market.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlbionServer {
+    #[default]
+    Americas,
+    Europe,
+    Asia,
+}
+
+impl AlbionServer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Americas => "americas",
+            Self::Europe => "europe",
+            Self::Asia => "asia",
+        }
+    }
+}
+
+/// Everything that asks a public Albion website. Without a character name none of it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlbionConfig {
+    pub player_name: String,
+    pub server: AlbionServer,
+    /// Kills and deaths of a session become chapters and cards.
+    pub review: bool,
+    pub draw: bool,
+    /// Saves a clip of every kill and death.
+    pub auto_clips: bool,
+    pub silver: bool,
+    pub stats: bool,
+    pub battles: bool,
+    /// Notes who talked when. Voice levels only.
+    pub comms: bool,
+    pub activities: bool,
+    /// Key of the chosen activity preset, for example `open` or `hellgate`.
+    pub activity: String,
+    /// Records a session from the moment Albion opens until it closes.
+    pub auto_record: bool,
+    pub webhook: bool,
+    pub webhook_url: String,
+    pub webhook_kills: bool,
+    pub webhook_deaths: bool,
+    /// Seconds before and after a kill or death in clips and highlights.
+    pub clip_pre_secs: u32,
+    pub clip_post_secs: u32,
+}
+
+impl Default for AlbionConfig {
+    fn default() -> Self {
+        Self {
+            player_name: String::new(),
+            server: AlbionServer::default(),
+            review: true,
+            draw: true,
+            auto_clips: false,
+            silver: false,
+            stats: false,
+            battles: false,
+            comms: false,
+            activities: false,
+            activity: "open".to_string(),
+            auto_record: false,
+            webhook: false,
+            webhook_url: String::new(),
+            webhook_kills: true,
+            webhook_deaths: true,
+            clip_pre_secs: 25,
+            clip_post_secs: 8,
+        }
+    }
+}
+
+impl AlbionConfig {
+    pub fn has_player(&self) -> bool {
+        !self.player_name.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// In units of 1,000,000,000 bytes. 0 picks a tenth of the free space, at least 20.
+    pub limit_gb: u32,
+    /// Days until an unstarred session goes to the Recycle Bin. 0 keeps them.
+    pub session_keep_days: u32,
+    /// A session stops below this much free space, in units of 1024^3 bytes.
+    pub min_free_gb: u32,
+    /// Makes old sessions smaller while the PC is idle.
+    pub shrink_old_sessions: bool,
+    pub shrink_after_days: u32,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            limit_gb: 0,
+            session_keep_days: 14,
+            min_free_gb: 5,
+            shrink_old_sessions: false,
+            shrink_after_days: 7,
         }
     }
 }
@@ -115,27 +256,35 @@ impl Default for HotkeyConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,
-    /// Instant Replay is ON by default (0% CPU when idle/no target active).
+    /// Keeps the last minutes in memory while the capture target is there.
     pub instant_replay_enabled: bool,
     pub replay_duration_secs: u32,
     /// Upper limit. The buffer only takes what the replay length and quality need.
     pub replay_max_ram_mb: u32,
     pub video_codec: VideoCodec,
     pub fps: u32,
+    pub video_quality: VideoQuality,
     /// 0 picks one that suits the picture size, frame rate and codec: see `video_kbps`.
     pub video_bitrate_kbps: u32,
     pub keyframe_interval_secs: u32,
     pub hdr_mode: HdrMode,
-    pub show_hud_pill: bool,
     pub capture_cursor: bool,
     pub capture_target: CaptureTargetConfig,
+    /// Records the screen when Albion's window comes through black (exclusive fullscreen).
+    pub screen_fallback: bool,
+    pub show_hud_pill: bool,
+    pub hud_position: HudPosition,
+    pub sounds: bool,
     pub output_dir: Option<PathBuf>,
-    pub retention_max_gb: u32,
+    pub storage: StorageConfig,
+    pub check_updates: bool,
     pub launch_at_startup: bool,
+    pub first_run_done: bool,
     /// Set once the user either adds or dismisses the first-run Desktop shortcut prompt.
     pub desktop_shortcut_prompt_dismissed: bool,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
+    pub albion: AlbionConfig,
 }
 
 impl Default for AppConfig {
@@ -144,21 +293,28 @@ impl Default for AppConfig {
             version: CURRENT_CONFIG_VERSION,
             instant_replay_enabled: true,
             replay_duration_secs: 120,
-            replay_max_ram_mb: DEFAULT_REPLAY_MAX_RAM_MB,
+            replay_max_ram_mb: 1024,
             video_codec: VideoCodec::H264,
             fps: 60,
+            video_quality: VideoQuality::High,
             video_bitrate_kbps: 0,
             keyframe_interval_secs: 2,
             hdr_mode: HdrMode::ToneMapSdr,
-            show_hud_pill: true,
             capture_cursor: true,
             capture_target: CaptureTargetConfig::default(),
+            screen_fallback: true,
+            show_hud_pill: true,
+            hud_position: HudPosition::default(),
+            sounds: true,
             output_dir: None,
-            retention_max_gb: 50,
+            storage: StorageConfig::default(),
+            check_updates: true,
             launch_at_startup: false,
+            first_run_done: false,
             desktop_shortcut_prompt_dismissed: false,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
+            albion: AlbionConfig::default(),
         }
     }
 }
@@ -254,7 +410,12 @@ pub fn default_clips_dir() -> PathBuf {
 pub enum ConfigLoadOutcome {
     Loaded(AppConfig),
     CreatedDefault(AppConfig),
-    ResetFromCorrupt { config: AppConfig, reason: String },
+    /// First start of version 5 on a PC that had an older ZergVOD. Its `settings.json` stays.
+    MigratedFromV4(AppConfig),
+    ResetFromCorrupt {
+        config: AppConfig,
+        reason: String,
+    },
 }
 
 impl ConfigLoadOutcome {
@@ -262,15 +423,20 @@ impl ConfigLoadOutcome {
         match self {
             Self::Loaded(c)
             | Self::CreatedDefault(c)
+            | Self::MigratedFromV4(c)
             | Self::ResetFromCorrupt { config: c, .. } => c,
         }
     }
 }
 
-/// Loads `AppConfig` atomically, resetting corrupt files cleanly to `CURRENT_CONFIG_VERSION`
-/// without executing legacy migrations.
+/// Loads `AppConfig`. Without one it takes over the settings of ZergVOD 4 next to it, and a corrupt
+/// file resets cleanly to the defaults.
 pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
     if !path.exists() {
+        if let Some(cfg) = crate::legacy::read_v4_settings(path) {
+            save_config_atomic(path, &cfg)?;
+            return Ok(ConfigLoadOutcome::MigratedFromV4(cfg));
+        }
         let cfg = AppConfig::default();
         save_config_atomic(path, &cfg)?;
         return Ok(ConfigLoadOutcome::CreatedDefault(cfg));
@@ -286,15 +452,6 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
                     current = CURRENT_CONFIG_VERSION,
                     "Unexpected config version; clamping to current schema"
                 );
-                cfg.version = CURRENT_CONFIG_VERSION;
-            }
-            if cfg.version == 1 {
-                if cfg.video_bitrate_kbps == OLD_DEFAULT_VIDEO_KBPS {
-                    cfg.video_bitrate_kbps = 0;
-                }
-                if cfg.replay_max_ram_mb == OLD_DEFAULT_REPLAY_MAX_RAM_MB {
-                    cfg.replay_max_ram_mb = DEFAULT_REPLAY_MAX_RAM_MB;
-                }
                 cfg.version = CURRENT_CONFIG_VERSION;
             }
             sanitize_config(&mut cfg);
@@ -335,7 +492,8 @@ impl AppConfig {
         } else {
             15_000.0
         };
-        ((base * size * speed) as u32).clamp(4_000, 120_000)
+        let factor = self.video_quality.bitrate_factor();
+        ((base * factor * size * speed) as u32).clamp(4_000, 120_000)
     }
 }
 
@@ -348,6 +506,15 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
         cfg.video_bitrate_kbps = cfg.video_bitrate_kbps.clamp(1_000, 120_000);
     }
     cfg.keyframe_interval_secs = cfg.keyframe_interval_secs.clamp(1, 5);
+    cfg.audio.mic_gain_db = cfg.audio.mic_gain_db.clamp(-12, 12);
+    cfg.audio.system_gain_db = cfg.audio.system_gain_db.clamp(-12, 6);
+    cfg.audio.bitrate_kbps = cfg.audio.bitrate_kbps.clamp(96, 320);
+    cfg.albion.clip_pre_secs = cfg.albion.clip_pre_secs.clamp(1, 120);
+    cfg.albion.clip_post_secs = cfg.albion.clip_post_secs.clamp(1, 60);
+    let name = cfg.albion.player_name.trim();
+    if name.len() != cfg.albion.player_name.len() {
+        cfg.albion.player_name = name.to_string();
+    }
 }
 
 /// Writes any JSON payload atomically via `<file>.tmp` + `sync_all()` + rename.
@@ -482,35 +649,25 @@ mod tests {
     }
 
     #[test]
-    fn configs_of_older_versions_load_and_get_the_new_defaults() {
+    fn a_config_with_missing_keys_gets_the_defaults() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("config.json");
-        let load = |json: &str| {
-            fs::write(&path, json).expect("write");
-            match load_or_init_config(&path).expect("load") {
-                ConfigLoadOutcome::Loaded(cfg) => cfg,
-                other => panic!("expected Loaded, got {other:?}"),
-            }
+        fs::write(
+            &path,
+            r#"{"version":1,"capture_target":{"mode":"primary_monitor"},"fps":30,
+                "albion":{"player_name":" QubitMan ","server":"asia"},"audio":{"mic_gain_db":99}}"#,
+        )
+        .expect("write");
+        let ConfigLoadOutcome::Loaded(cfg) = load_or_init_config(&path).expect("load") else {
+            panic!("expected Loaded");
         };
-        let cfg = load(
-            r#"{"version":1,"capture_target":{"mode":"auto_active_game"},"fps":30,
-                "replay_storage":"ram","replay_max_ram_mb":160,"video_bitrate_kbps":16000}"#,
-        );
-        assert_eq!(cfg.version, CURRENT_CONFIG_VERSION);
         assert_eq!(cfg.capture_target, CaptureTargetConfig::PrimaryMonitor);
         assert_eq!(cfg.fps, 30);
-        assert_eq!(cfg.replay_max_ram_mb, 1024);
-        assert_eq!(
-            cfg.video_bitrate_kbps, 0,
-            "the old default becomes automatic"
-        );
-
-        // A value the user chose stays, also when it equals the old default in a new config.
-        let chosen = load(r#"{"version":1,"video_bitrate_kbps":25000}"#);
-        assert_eq!(chosen.video_bitrate_kbps, 25_000);
-        let new = load(r#"{"version":2,"video_bitrate_kbps":16000,"replay_max_ram_mb":160}"#);
-        assert_eq!(new.video_bitrate_kbps, 16_000);
-        assert_eq!(new.replay_max_ram_mb, 160);
+        assert_eq!(cfg.albion.player_name, "QubitMan");
+        assert_eq!(cfg.albion.server, AlbionServer::Asia);
+        assert!(cfg.albion.review && !cfg.albion.silver && !cfg.albion.webhook);
+        assert_eq!(cfg.audio.mic_gain_db, 12);
+        assert_eq!(cfg.hotkeys.add_bookmark, "Alt+F8");
     }
 
     #[test]
@@ -523,6 +680,11 @@ mod tests {
         assert_eq!(mbps(&cfg, VideoCodec::H264, 3840, 2160), 56);
         cfg.fps = 120;
         assert_eq!(mbps(&cfg, VideoCodec::H264, 1920, 1080), 28);
+        cfg.fps = 60;
+        cfg.video_quality = VideoQuality::Balanced;
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 1920, 1080), 12);
+        cfg.video_quality = VideoQuality::Ultra;
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 1920, 1080), 30);
         cfg.video_bitrate_kbps = 8_000;
         assert_eq!(mbps(&cfg, VideoCodec::H264, 3840, 2160), 8);
     }

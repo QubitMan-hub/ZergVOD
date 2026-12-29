@@ -3577,6 +3577,7 @@ name = "zergvod-core"
 version = "5.0.0"
 dependencies = [
  "bytes",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

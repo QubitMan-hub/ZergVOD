@@ -2,11 +2,11 @@ use std::fs;
 use std::time::Instant;
 
 use bytes::Bytes;
+use tempfile::tempdir;
 use zergvod_core::{
     inspect_mp4, write_fast_start_mp4, write_fast_start_mp4_to_path, AudioTrackConfig,
     BitstreamFormat, EncodedPacket, EncodedPacketRing, MediaKind, VideoCodec, VideoTrackConfig,
 };
-use tempfile::tempdir;
 
 #[test]
 fn instant_replay_save_from_ring_is_sub_100ms_and_fast_start_valid() {

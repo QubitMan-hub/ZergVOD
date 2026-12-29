@@ -690,7 +690,8 @@ pub fn download_verify_and_apply_update(
             verified_sha256: verified_sha,
             installed_path: swap_target.display().to_string(),
             relaunched: true,
-            note: "Verified SHA-256 and swapped binary atomically; relaunched updated ZergVOD.".into(),
+            note: "Verified SHA-256 and swapped binary atomically; relaunched updated ZergVOD."
+                .into(),
         })
     } else {
         // Non-in-place asset (macOS `.dmg`, Linux ELF/Flatpak, or read-only Windows dir):
@@ -955,7 +956,8 @@ mod tests {
 
         // Tamper 1 byte -> must fail verification!
         fs::write(&bin, b"tampered-zergvod-binary-payload").expect("tamper");
-        let err = verify_sha256_file(&bin, "ZergVOD.exe", &good_hash).expect_err("must reject tamper");
+        let err =
+            verify_sha256_file(&bin, "ZergVOD.exe", &good_hash).expect_err("must reject tamper");
         assert!(matches!(err, UpdateError::DigestMismatch { .. }));
     }
 

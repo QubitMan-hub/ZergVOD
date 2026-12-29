@@ -3,13 +3,16 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod fmp4;
+pub mod legacy;
 #[cfg(target_os = "windows")]
 pub mod media_parts;
 pub mod mp4;
 pub mod packet;
+pub mod review;
 pub mod ring;
 pub mod sidecar;
 pub mod state;
+pub mod time;
 pub mod updater;
 
 pub use clock::shared_monotonic_us;
@@ -19,8 +22,9 @@ pub use codec::{
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
     default_config_path, default_local_data_dir, load_or_init_config, resolve_unix_config_dir,
-    sanitize_config, save_config_atomic, AppConfig, AudioConfig, CaptureTargetConfig,
-    ConfigLoadOutcome, HotkeyConfig, MicInputMode, CURRENT_CONFIG_VERSION,
+    sanitize_config, save_config_atomic, AlbionConfig, AlbionServer, AppConfig, AudioConfig,
+    CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, HudPosition, MicInputMode, StorageConfig,
+    VideoQuality, CURRENT_CONFIG_VERSION,
 };
 pub use error::{CoreError, CoreResult};
 pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};
@@ -31,10 +35,14 @@ pub use mp4::{
     write_fast_start_mp4_to_path, FilePart, Mp4Inspection, MuxReport, SourceFile,
 };
 pub use packet::{BitstreamFormat, EncodedPacket, MediaKind};
+pub use review::{
+    Battle, BattleDeath, BattleSide, Chapter, Fight, Fighter, Peaks, Review, ReviewMarker, Spike,
+    TalkSpan,
+};
 pub use ring::{EncodedPacketRing, ReplaySnapshot, RingStats};
 pub use sidecar::{
-    sidecar_path_for_clip, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
-    CURRENT_SIDECAR_VERSION,
+    sidecar_path_for_clip, update_sidecar, CaptureModeKind, ClipKind, ClipSidecar, MarkerKind,
+    TimelineMarker, CURRENT_SIDECAR_VERSION,
 };
 pub use state::RecorderState;
 pub use updater::{
