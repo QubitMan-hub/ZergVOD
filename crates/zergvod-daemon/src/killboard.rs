@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 use zergvod_albion::watch::{poll_interval_secs, ClipPlan, DueEvent};
-use zergvod_albion::{analyzer, report, Albion, AlbionError};
+use zergvod_albion::{analyzer, Albion, AlbionError};
 use zergvod_core::time::unix_ms_now;
 use zergvod_core::{AlbionConfig, RecorderState};
-use zergvod_export::{cut_parts, share, unique_sibling_path, ExportJob, ShareRequest};
+use zergvod_export::{share, unique_sibling_path, ExportJob, ShareRequest};
 
 use crate::runtime::DaemonRuntime;
 
@@ -227,51 +227,4 @@ fn shrink(runtime: &DaemonRuntime, clip: &Path) -> Option<PathBuf> {
             None
         }
     }
-}
-
-/// Writes `review.html` and what it links into `<name>_review` next to the recording. The clips are
-/// only made here, when somebody wants them: they take as much space as the fights in the video.
-pub fn write_report(runtime: &DaemonRuntime, video: &Path) -> Result<PathBuf, String> {
-    let library = &runtime.library;
-    let sidecar = library.sidecar(video)?;
-    let mut review = sidecar
-        .review
-        .ok_or("There is no review of this recording yet.")?;
-    let cfg = runtime.config.lock().albion.clone();
-    let stem = video.file_stem().unwrap_or_default().to_string_lossy();
-    let dir = video.with_file_name(format!("{stem}_review"));
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot write the report: {e}"))?;
-
-    let job = ExportJob::default();
-    let length = sidecar.duration_ms as f64 / 1_000.0;
-    let mut parts = Vec::new();
-    for (i, fight) in review.fights.iter_mut().enumerate() {
-        let part = (
-            (fight.t - f64::from(cfg.clip_pre_secs)).max(0.0),
-            (fight.t + f64::from(cfg.clip_post_secs)).min(length),
-        );
-        let kind = if fight.kill { "kill" } else { "death" };
-        let name = format!("{:02}_{kind}.mp4", i + 1);
-        let is_cut =
-            part.1 - part.0 >= 1.0 && cut_parts(video, &dir.join(&name), &[part], &job).is_ok();
-        fight.clip = is_cut.then_some(name);
-        if is_cut {
-            parts.push(part);
-        }
-        let name = format!("{:02}.jpg", i + 1);
-        let thumb = library.thumb_path(video, Some(fight.t));
-        let has_thumb = thumb.is_some_and(|from| fs::copy(from, dir.join(&name)).is_ok());
-        fight.thumb = has_thumb.then_some(name);
-    }
-    let highlights =
-        !parts.is_empty() && cut_parts(video, &dir.join("highlights.mp4"), &parts, &job).is_ok();
-    let file = video.file_name().unwrap_or_default().to_string_lossy();
-    let page = dir.join("review.html");
-    let write = |path: &Path, text: String| {
-        fs::write(path, text).map_err(|e| format!("Cannot write the report: {e}"))
-    };
-    write(&dir.join("review.md"), report::markdown(&stem, &review))?;
-    write(&page, report::html(&review, &file, highlights))?;
-    library.changed();
-    Ok(page)
 }

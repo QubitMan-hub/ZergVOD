@@ -410,10 +410,10 @@ fn check_changed_settings(old: &AppConfig, new: &AppConfig) -> Result<(), String
         let hk = &new.hotkeys;
         zergvod_hotkey::check_hotkeys([&hk.save_replay, &hk.toggle_record, &hk.add_bookmark])?;
     }
-    let albion = &new.albion;
-    let url_changed =
-        (albion.webhook, &albion.webhook_url) != (old.albion.webhook, &old.albion.webhook_url);
-    if url_changed && albion.webhook && !zergvod_albion::webhook::valid_url(&albion.webhook_url) {
+    // The address can come after the switch.
+    let url = &new.albion.webhook_url;
+    let new_url = !url.is_empty() && *url != old.albion.webhook_url;
+    if new_url && !zergvod_albion::webhook::valid_url(url) {
         return Err(
             "That is not a Discord webhook address. Copy it from the channel settings in Discord."
                 .to_string(),
@@ -572,6 +572,7 @@ mod tests {
 
         let mut webhook = AppConfig::default();
         webhook.albion.webhook = true;
+        assert!(check_changed_settings(&old, &webhook).is_ok());
         webhook.albion.webhook_url = "https://example.com/api/webhooks/1/a".into();
         assert!(check_changed_settings(&old, &webhook).is_err());
         webhook.albion.webhook_url = "https://discord.com/api/webhooks/123/abc".into();

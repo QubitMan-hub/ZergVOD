@@ -104,14 +104,6 @@ pub mod win {
         user_dword(key, w!("SystemUsesLightTheme")).is_some_and(|v| v != 0)
     }
 
-    /// The accent colour of the user as `#rrggbb`.
-    pub fn accent() -> String {
-        let key = w!("SOFTWARE\\Microsoft\\Windows\\DWM");
-        let abgr = user_dword(key, w!("AccentColor")).unwrap_or(0xFFC0_6700);
-        let [r, g, b, _] = abgr.to_le_bytes();
-        format!("#{r:02x}{g:02x}{b:02x}")
-    }
-
     pub fn create_tray_hicon(state: TrayVisualState) -> Option<HICON> {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
         let png = tray_png_bytes(state, is_windows_light_taskbar(), size);

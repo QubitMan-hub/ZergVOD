@@ -18,13 +18,13 @@ use zergvod_audio::default_backend as default_audio_backend;
 use zergvod_capture::default_backend as default_capture_backend;
 use zergvod_core::signature::decode_base64;
 use zergvod_core::{
-    atomic_write_bytes, AlbionConfig, AlbionServer, AppConfig, CaptureTargetConfig, ClipSidecar,
-    MarkerKind, Peaks, RecorderState,
+    atomic_write_bytes, update_sidecar, AlbionConfig, AlbionServer, AppConfig, CaptureTargetConfig,
+    ClipSidecar, MarkerKind, Peaks, RecorderState,
 };
 use zergvod_export::{
-    copy_file_to_clipboard, copy_text_to_clipboard, measure_peaks, open_file, open_url,
-    reveal_in_file_manager, share, trim_clip, unique_sibling_path, ExportError, ExportJob, Freeze,
-    ShareFormat, ShareRequest,
+    copy_file_to_clipboard, copy_text_to_clipboard, measure_peaks, open_url,
+    reveal_in_file_manager, share, trim_clip, unique_sibling_path, ExportError, ExportJob,
+    ExportResult, Freeze, ShareFormat, ShareRequest,
 };
 
 use crate::actions::status_text;
@@ -34,7 +34,6 @@ use crate::desktop::{
 };
 use crate::diagnostics::{app_audio_supported, diagnostics_report, video_encoders};
 use crate::engine::{clip_secs, release_unused_memory};
-use crate::icons;
 use crate::killboard;
 use crate::library::{id_of, limit_bytes, path_of};
 use crate::runtime::DaemonRuntime;
@@ -141,7 +140,7 @@ impl Routes {
             ("POST", "/api/star") => self.star(request),
             ("POST", "/api/meta") => self.set_texts(request),
             ("POST", "/api/draw") => self.set_drawings(request),
-            ("POST", "/api/markers") => self.add_marker(request),
+            ("POST", "/api/markers") => self.change_markers(request),
             ("POST", "/api/delete") => {
                 self.runtime.library.remove(&self.video(request)?)?;
                 ok()
@@ -151,6 +150,7 @@ impl Routes {
                 ok()
             }
             ("POST", "/api/trim") => self.trim(request),
+            ("POST", "/api/highlights") => self.highlights(request),
             ("POST", "/api/share") => self.share(request),
             ("GET", "/api/sharejob") => self.share_progress(request),
             ("POST", "/api/share/cancel") => {
@@ -184,11 +184,6 @@ impl Routes {
                 Ok(Reply::Json(
                     json!({ "job": self.runtime.killboard.review_state(&video) }),
                 ))
-            }
-            ("POST", "/api/report") => {
-                let page = killboard::write_report(&self.runtime, &self.video(request)?)?;
-                open_file(&page).map_err(failed)?;
-                ok()
             }
             ("GET", "/thumb") => {
                 let video = self.video(request)?;
@@ -338,10 +333,11 @@ impl Routes {
             "saving": status.pending_saves,
             "last_error": status.last_error,
             "codec_fallback": status.codec_fallback,
+            // For a full HD picture, to say how large recordings get.
+            "kbps": cfg.video_kbps(cfg.video_codec, 1_920, 1_080),
             "player": albion.player_name,
             "app": VERSION,
             "os": env::consts::OS,
-            "accent": accent(),
             "first_run": !cfg.first_run_done,
             "hotkeys": {
                 "clip": keys.save_replay,
@@ -351,10 +347,8 @@ impl Routes {
             "hotkey_conflicts": *runtime.hotkey_conflicts.lock(),
             "features": {
                 "review": albion.review,
-                "draw": albion.draw,
                 "stats": albion.stats,
                 "battles": albion.battles,
-                "comms": albion.comms,
                 "silver": albion.silver,
             },
             "storage": {
@@ -402,7 +396,6 @@ impl Routes {
             "drawings": sidecar.drawings,
             "talk": sidecar.talk,
             "battles": sidecar.battles,
-            "has_report": sidecar.review.is_some(),
             "review": sidecar.review,
         })))
     }
@@ -480,18 +473,25 @@ impl Routes {
         ok()
     }
 
-    fn add_marker(&self, request: &Request) -> Answer {
+    /// Adds a marker at `t`, or takes away the one there.
+    fn change_markers(&self, request: &Request) -> Answer {
         #[derive(Deserialize)]
         struct Body {
             t: f64,
             #[serde(default)]
             label: String,
+            #[serde(default)]
+            remove: bool,
         }
         let body: Body = request.json()?;
         let label = Some(clean_line(&body.label, MAX_TITLE)).filter(|text| !text.is_empty());
         let changed = self.change(&self.video(request)?, |s| {
             let t_ms = ((body.t.max(0.0) * 1_000.0) as u64).min(s.duration_ms);
-            s.add_marker(t_ms, MarkerKind::Manual, label);
+            if body.remove {
+                s.markers.retain(|m| m.t_ms.abs_diff(t_ms) > 1);
+            } else {
+                s.add_marker(t_ms, MarkerKind::Manual, label);
+            }
         })?;
         Ok(Reply::Json(json!({
             "chapters": changed.chapters(),
@@ -531,18 +531,62 @@ impl Routes {
             end: f64,
         }
         let (video, body): (_, Body) = (self.video(request)?, request.json()?);
+        self.copy_into_clips(&video, "_trim", |path, job| {
+            let trimmed = trim_clip(&video, path, &[(body.start, body.end)], job)?;
+            Ok(trimmed.duration_ms as f64 / 1_000.0)
+        })
+    }
+
+    /// All fights of a recording one after the other, as a new clip.
+    fn highlights(&self, request: &Request) -> Answer {
+        let video = self.video(request)?;
+        let sidecar = self.runtime.library.sidecar(&video)?;
+        let cfg = self.runtime.config.lock().albion.clone();
+        let length = sidecar.duration_ms as f64 / 1_000.0;
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        for fight in sidecar.review.iter().flat_map(|r| &r.fights) {
+            let start = (fight.t - f64::from(cfg.clip_pre_secs)).max(0.0);
+            let end = (fight.t + f64::from(cfg.clip_post_secs)).min(length);
+            match parts.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ if end - start >= 1.0 => parts.push((start, end)),
+                _ => {}
+            }
+        }
+        if parts.is_empty() {
+            return Err(ApiError::new(400, "There are no fights in this recording."));
+        }
+        self.copy_into_clips(&video, "_highlights", |path, job| {
+            let made = trim_clip(&video, path, &parts, job)?;
+            let name = |s: &mut ClipSidecar| {
+                s.title = match s.title.as_str() {
+                    "" => "Highlights".to_string(),
+                    title => format!("{title}: highlights"),
+                };
+            };
+            update_sidecar(path, name).map_err(|e| ExportError::Failed(e.to_string()))?;
+            Ok(made.duration_ms as f64 / 1_000.0)
+        })
+    }
+
+    /// `copy` makes the file and answers how many seconds long it is.
+    fn copy_into_clips(
+        &self,
+        video: &Path,
+        suffix: &str,
+        copy: impl FnOnce(&Path, &ExportJob) -> ExportResult<f64>,
+    ) -> Answer {
         let root = self.runtime.output_dir();
         let dir = root.join("Clips");
         fs::create_dir_all(&dir).map_err(failed)?;
         let stem = video.file_stem().unwrap_or_default().to_string_lossy();
-        let path = unique_sibling_path(&dir, &stem, "_trim", "mp4");
+        let path = unique_sibling_path(&dir, &stem, suffix, "mp4");
         let export = self.begin_export()?;
-        let trimmed = trim_clip(&video, &path, body.start, body.end, &export.job);
-        let outcome = trimmed.map(|trimmed| {
+        let outcome = copy(&path, &export.job).map(|secs| {
             json!({
                 "id": id_of(&root, &path),
                 "name": path.file_name().unwrap_or_default().to_string_lossy(),
-                "dur": trimmed.duration_ms as f64 / 1_000.0,
+                "dur": secs,
             })
         });
         let answer = match &outcome {
@@ -689,7 +733,6 @@ impl Routes {
         struct Body {
             player_name: String,
             server: AlbionServer,
-            limit_gb: u32,
             autostart: bool,
             #[serde(default)]
             install: bool,
@@ -698,7 +741,6 @@ impl Routes {
         self.runtime.change_config(|cfg| {
             cfg.albion.player_name = body.player_name;
             cfg.albion.server = body.server;
-            cfg.storage.limit_gb = body.limit_gb;
             cfg.first_run_done = true;
             Ok(())
         })?;
@@ -843,17 +885,6 @@ fn merge_config(cfg: &mut AppConfig, part: Value) -> Result<(), String> {
     Ok(())
 }
 
-fn accent() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        icons::win::accent()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        icons::DEFAULT_ACCENT.to_string()
-    }
-}
-
 /// How ZergVOD sits in the operating system.
 fn system() -> Value {
     #[cfg(target_os = "windows")]
@@ -995,6 +1026,9 @@ mod tests {
             json!({ "t": 0.4, "label": "" }),
         );
         assert_eq!(marked.expect("marker")["markers"][0]["t"], 0.4);
+        let gone = json!({ "t": 0.4, "remove": true });
+        let left = call("POST", &format!("/api/markers?id={id}"), gone).expect("remove");
+        assert_eq!(left["markers"], json!([]));
 
         let item = call("GET", &format!("/api/item?id={id}"), json!(null)).expect("item");
         assert_eq!(item["title"], "First fight");
@@ -1079,6 +1113,29 @@ mod tests {
         assert_eq!(made["name"], "Albion_1_trim.mp4");
         let list = call(&routes, "GET", "/api/list", &json!(null)).expect("list");
         assert_eq!(list.as_array().map(Vec::len), Some(2));
+
+        let target = format!("/api/highlights?id={id}");
+        let nothing = call(&routes, "POST", &target, &json!(null)).expect_err("no fights");
+        assert_eq!(nothing.status, 400);
+        let video = path_of(&routes.runtime.output_dir(), &id).expect("path");
+        let fight = |t| zergvod_core::Fight {
+            t,
+            ..Default::default()
+        };
+        let fought = routes.change(&video, |s| {
+            s.review = Some(zergvod_core::Review {
+                fights: vec![fight(0.2), fight(0.8)],
+                ..Default::default()
+            });
+        });
+        assert!(fought.is_ok());
+        let made = call(&routes, "POST", &target, &json!(null)).expect("highlights");
+        assert_eq!(made["name"], "Albion_1_highlights.mp4");
+        assert_eq!(made["dur"], 1.0);
+        let target = format!("/api/item?id={}", made["id"].as_str().unwrap_or_default());
+        let item = call(&routes, "GET", &target, &json!(null)).expect("item");
+        assert_eq!(item["title"], "Highlights");
+        assert_eq!(item["review"]["fights"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]

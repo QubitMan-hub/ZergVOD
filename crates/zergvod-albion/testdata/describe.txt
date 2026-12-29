@@ -1,45 +1,45 @@
 t=10 Solo
 Clean solo kill.
-Victim: Solo [GUILDSolo] on T7.0 Sword at 1,400 IP
+Victim: Solo [GUILDSolo] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: 1v1, Open World
 Your damage: 3,000 (100% of total)
 t=20 Deficit
 Clean solo kill despite a 200 IP deficit - strong mechanics.
-Victim: Deficit [GUILDDeficit] on T7.0 Sword at 1,400 IP
+Victim: Deficit [GUILDDeficit] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,200 IP (-200 IP)
 Fight size: 1v1, Open World
 Your damage: 3,000 (100% of total)
 t=30 Carry
 You carried this one: 60% of the damage in a 3-player fight.
-Victim: Carry [GUILDCarry] on T7.0 Sword at 1,400 IP
+Victim: Carry [GUILDCarry] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: small-scale (3), your group 5, Mists
 Your damage: 600 (60% of total)
 t=40 Pick
 Group pick - coordinated catch; your share was 30%.
-Victim: Pick [GUILDPick] on T7.0 Sword at 1,400 IP
+Victim: Pick [GUILDPick] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: group fight (6), your group 20
 Your damage: 300 (30% of total)
 Top damage: Ally 700
 t=50 Mostly
 Mostly your team's kill (10% from you) - watch whether you were in range during the burst.
-Victim: Mostly [GUILDMostly] on T7.0 Sword at 1,400 IP
+Victim: Mostly [GUILDMostly] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: small-scale (3), Hellgate PvE
 Your damage: 100 (10% of total)
 Top damage: Ally 900
 t=60 Team
 Team kill with 3 players, 30% from you - check how the engage started in the 20 s before.
-Victim: Team [GUILDTeam] on T7.0 Sword at 1,400 IP
+Victim: Team [GUILDTeam] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: small-scale (3), GvG Season
 Your damage: 300 (30% of total)
 Top damage: Ally 700
 t=70 NoMe
 Team kill with 3 players, ? from you - check how the engage started in the 20 s before.
-Victim: NoMe [GUILDNoMe] on T7.0 Sword at 1,400 IP
+Victim: NoMe [GUILDNoMe] on T7.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: small-scale (3)
 Top damage: Ally 700
@@ -53,7 +53,7 @@ Your damage: 300 (100% of total)
 t=81 Duelist2
 You carried this one: 100% of the damage in a 15-player fight.
 Same alliance (ZORN) - likely an arena, duel or corrupted dungeon fight.
-Victim: Duelist2 [VERMIN / ZORN] on T4.0 Sword at 1,400 IP
+Victim: Duelist2 [VERMIN / ZORN] on T4.0 Broadsword at 1,400 IP
 You: T8.3 Claymore at 1,420 IP (+20 IP)
 Fight size: ZvZ (15)
 Your damage: 300 (100% of total)

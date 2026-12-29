@@ -1,5 +1,7 @@
 //! Numbers, times and item names, written the way ZergVOD 4 wrote them.
 
+use crate::weapons::weapon_name;
+
 /// `value` with `decimals` places, halves rounded away from zero after 15 significant digits (what
 /// .NET did). No sign: the callers decide what a negative number looks like.
 fn magnitude(value: f64, decimals: u32) -> String {
@@ -86,19 +88,9 @@ pub(crate) fn title_case(text: &str) -> String {
     out
 }
 
-/// `T8_2H_CLAYMORE@3` as `T8.3 Claymore`. Unknown forms pass through, nothing is `-`.
+/// `T8_MAIN_RAPIER_MORGANA@3` as `T8.3 Bloodletter`. Without a name in the game it is written out,
+/// unknown forms pass through, and nothing is `-`.
 pub fn item_name(item: &str) -> String {
-    const PREFIXES: [&str; 9] = [
-        "2H_",
-        "MAIN_",
-        "OFF_",
-        "HEAD_",
-        "ARMOR_",
-        "SHOES_",
-        "CAPEITEM_",
-        "BAG",
-        "MOUNT_",
-    ];
     if item.is_empty() {
         return "-".to_string();
     }
@@ -115,11 +107,28 @@ pub fn item_name(item: &str) -> String {
         }
         _ => (rest, '0'),
     };
+    let name = weapon_name(body).map_or_else(|| written_out(body), str::to_string);
+    format!("T{tier}.{enchant} {name}")
+}
+
+/// `MAIN_RAPIER_MORGANA` as `Rapier Morgana`, the way ZergVOD 4 named everything.
+pub(crate) fn written_out(body: &str) -> String {
+    const PREFIXES: [&str; 9] = [
+        "2H_",
+        "MAIN_",
+        "OFF_",
+        "HEAD_",
+        "ARMOR_",
+        "SHOES_",
+        "CAPEITEM_",
+        "BAG",
+        "MOUNT_",
+    ];
     let body = PREFIXES
         .iter()
         .find_map(|prefix| body.strip_prefix(prefix))
         .unwrap_or(body);
-    format!("T{tier}.{enchant} {}", title_case(&body.replace('_', " ")))
+    title_case(&body.replace('_', " "))
 }
 
 /// Percent-encodes everything that is not plainly allowed in an address, and `keep`.
@@ -220,24 +229,25 @@ mod tests {
     }
 
     #[test]
-    fn item_names_as_version_4() {
+    fn item_names() {
         let cases = [
             ("T8_2H_CLAYMORE@3", "T8.3 Claymore"),
-            ("T4_MAIN_SWORD", "T4.0 Sword"),
+            ("T4_MAIN_SWORD", "T4.0 Broadsword"),
+            ("T6_MAIN_RAPIER_MORGANA@2", "T6.2 Bloodletter"),
             ("T6_OFF_SHIELD", "T6.0 Shield"),
             ("T5_BAG", "T5.0 "),
             ("T5_BAG_INSIGHT@1", "T5.1  Insight"),
             ("T4_CAPEITEM_FW_MARTLOCK@2", "T4.2 Fw Martlock"),
             ("T8_CAPE", "T8.0 Cape"),
             ("T8_MOUNT_HORSE", "T8.0 Horse"),
-            ("T7_2H_BOW_KEEPER@4", "T7.4 Bow Keeper"),
+            ("T7_2H_BOW_KEEPER@4", "T7.4 Bow of Badon"),
             ("T6_2H_TOOL_PICK", "T6.0 Tool Pick"),
             ("UNIQUE_HIDEOUT", "UNIQUE_HIDEOUT"),
             ("T10_MAIN_SWORD", "T10_MAIN_SWORD"),
             ("", "-"),
             ("T8_HEAD_PLATE_SET1", "T8.0 Plate Set1"),
             ("T5_2H_DUALSWORD@10", "T5.0 Dualsword@10"),
-            ("T5_2H_DUALSWORD@0", "T5.0 Dualsword"),
+            ("T5_2H_DUALSWORD@0", "T5.0 Dual Swords"),
             ("t8_main_sword", "t8_main_sword"),
             ("T4_1H_TOOL", "T4.0 1H Tool"),
             ("T4_X1ABC", "T4.0 X1abc"),

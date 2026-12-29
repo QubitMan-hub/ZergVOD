@@ -13,7 +13,7 @@ use zergvod_core::{
 };
 
 use crate::share::{unique_sibling_path, TempFile};
-use crate::trim::{load_or_probe_sidecar, CopyPlan, SourceClip};
+use crate::trim::{load_or_probe_sidecar, written_at, CopyPlan, SourceClip};
 use crate::{ExportError, ExportJob, ExportResult};
 
 const TS_PACKET: usize = 188;
@@ -103,12 +103,6 @@ fn copy_joined(
     source.copy(&temp.0, CopyPlan::default(), job)?;
     let start = start_unix_ms.unwrap_or_else(|| written_at(joined));
     publish(&temp, out_dir, start, state, track_names)
-}
-
-fn written_at(path: &Path) -> i64 {
-    let time = path.metadata().and_then(|m| m.modified()).ok();
-    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 /// Gives a finished video its name and its sidecar.

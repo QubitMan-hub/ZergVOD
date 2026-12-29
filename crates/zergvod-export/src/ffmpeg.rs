@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::share::{
-    frame_step, gif_size, Encode, Frame, LevelMeter, SizePlan, TempFile, FREEZE_SECS,
+    frame_step, gif_size, Encode, Frame, Gif, GifPlan, LevelMeter, SizePlan, TempFile, FREEZE_SECS,
 };
 use crate::{ExportError, ExportJob, ExportResult};
 
@@ -197,9 +197,8 @@ pub(crate) fn mix_sound(encode: &Encode, kbps: u32, job: &ExportJob) -> ExportRe
     run_ffmpeg(cmd, encode, encode.seconds, job)
 }
 
-/// Makes a GIF and returns its size.
-pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32, u32)> {
-    let (width, height) = gif_size(encode.info.width, encode.info.height);
+pub(crate) fn encode_gif(encode: &Encode, plan: GifPlan, job: &ExportJob) -> ExportResult<Gif> {
+    let (width, height) = gif_size(encode.info.width, encode.info.height, plan.width);
     let tonemap = if encode.info.is_hdr { TONEMAP } else { "" };
     let mut cmd = ffmpeg();
     cmd.args(["-ss", &encode.start.to_string()])
@@ -213,7 +212,12 @@ pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32,
         ))
         .args(["-loop", "0", "-f", "gif"]);
     run_ffmpeg(cmd, encode, encode.seconds, job)?;
-    Ok((width, height))
+    let bytes = std::fs::metadata(encode.output).map_or(0, |m| m.len());
+    Ok(Gif {
+        width,
+        height,
+        bytes,
+    })
 }
 
 /// Loudness of one audio track, a value for every 100 ms.

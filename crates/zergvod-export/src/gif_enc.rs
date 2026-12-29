@@ -1,5 +1,5 @@
-//! Zero-dependency pure-Rust GIF89a animated encoder with a 256-color palette per frame, Bayer 4x4
-//! ordered dithering, and variable-width LZW compression (zero external FFmpeg required for GIF loops).
+//! Writes animated GIFs: 255 colors of its own for every picture, light ordered dithering, and only
+//! the pixels that changed, which is what keeps the files small.
 
 use std::io::Write;
 
@@ -10,7 +10,7 @@ const BAYER_4X4: [[i16; 4]; 4] = [
     [7, -1, 5, -3],
 ];
 
-/// 256 colors picked from one frame, plus a lookup from 15-bit color to palette index.
+/// Up to 255 colors picked from the changed pixels of one frame, plus a lookup from 15-bit color to palette index.
 struct FramePalette {
     colors: Vec<[u8; 3]>,
     /// `NOT_MAPPED` until a color is first needed.
@@ -18,6 +18,10 @@ struct FramePalette {
 }
 
 const NOT_MAPPED: u16 = u16::MAX;
+/// The palette index for "as before".
+const UNCHANGED: u8 = 255;
+/// Smaller differences per channel are noise of the video encoder.
+const NOISE: u8 = 6;
 
 fn key_of(px: [i32; 3]) -> usize {
     let c = |v: i32| (v.clamp(0, 255) >> 3) as usize;
@@ -26,10 +30,10 @@ fn key_of(px: [i32; 3]) -> usize {
 
 impl FramePalette {
     /// Median cut: keeps splitting the group of colors with the largest spread.
-    fn from_frame(rgb: &[u8]) -> Self {
+    fn from_pixels<'a>(pixels: impl Iterator<Item = &'a [u8; 3]>) -> Self {
         // Per 15-bit color: pixel count, then the sum of each channel.
         let mut bins = vec![[0u32; 4]; 1 << 15];
-        for px in rgb.as_chunks::<3>().0 {
+        for px in pixels {
             let bin = &mut bins[key_of(px.map(i32::from))];
             bin[0] += 1;
             for c in 0..3 {
@@ -55,7 +59,7 @@ impl FramePalette {
             (count * spread[widest] * spread[widest], widest, from, to)
         };
         let mut groups = vec![measure(&colors, 0, colors.len())];
-        while groups.len() < 256 {
+        while groups.len() < usize::from(UNCHANGED) {
             let Some(at) = (0..groups.len()).max_by_key(|&i| groups[i].0) else {
                 break;
             };
@@ -121,6 +125,10 @@ pub struct GifEncoder<W: Write> {
     width: u16,
     height: u16,
     frame_count: u32,
+    /// What is on screen, as it was before its colors were reduced.
+    shown: Vec<[u8; 3]>,
+    /// The size of the file so far.
+    pub bytes: u64,
 }
 
 impl<W: Write> GifEncoder<W> {
@@ -141,6 +149,8 @@ impl<W: Write> GifEncoder<W> {
             width,
             height,
             frame_count: 0,
+            shown: Vec::new(),
+            bytes: 32,
         })
     }
 
@@ -156,11 +166,26 @@ impl<W: Write> GifEncoder<W> {
         }
 
         let pixels = rgb[..w * h * 3].as_chunks::<3>().0;
-        let mut palette = FramePalette::from_frame(pixels.as_flattened());
+        let is_first = self.shown.is_empty();
+        if is_first {
+            self.shown = pixels.to_vec();
+        }
+        let same = |a: &[u8; 3], b: &[u8; 3]| (0..3).all(|c| a[c].abs_diff(b[c]) <= NOISE);
+        let changed = |px: &[u8; 3], shown: &[u8; 3]| is_first || !same(px, shown);
+        let both = pixels.iter().zip(&self.shown);
+        let new = both.filter(|(px, shown)| changed(px, shown));
+        let mut palette = FramePalette::from_pixels(new.map(|(px, _)| px));
         let indices: Vec<u8> = pixels
             .iter()
+            .zip(&mut self.shown)
             .enumerate()
-            .map(|(i, &px)| palette.index_of(px, i % w, i / w))
+            .map(|(i, (px, shown))| {
+                if !changed(px, shown) {
+                    return UNCHANGED;
+                }
+                *shown = *px;
+                palette.index_of(*px, i % w, i / w)
+            })
             .collect();
         let mut color_table = [0u8; 256 * 3];
         for (dst, src) in color_table
@@ -177,10 +202,10 @@ impl<W: Write> GifEncoder<W> {
             0x21,
             0xF9,
             0x04,
-            0x04, // disposal = do not dispose
+            0x05, // The picture stays below the next one, and `UNCHANGED` lets it through.
             (delay_cs & 0xFF) as u8,
             (delay_cs >> 8) as u8,
-            0x00,
+            UNCHANGED,
             0x00,
         ])?;
 
@@ -203,6 +228,8 @@ impl<W: Write> GifEncoder<W> {
         }
         self.writer.write_all(&[0x00])?; // Block terminator
         self.frame_count += 1;
+        let blocks = compressed.len().div_ceil(255);
+        self.bytes += (8 + 10 + 768 + 2 + blocks + compressed.len()) as u64;
         Ok(())
     }
 
@@ -358,7 +385,7 @@ mod tests {
     fn decode(gif: &[u8], w: usize, h: usize) -> Vec<Vec<u8>> {
         assert!(gif.starts_with(b"GIF89a"));
         let mut at = 13 + 19;
-        let mut frames = Vec::new();
+        let mut frames: Vec<Vec<u8>> = Vec::new();
         while gif[at] == 0x21 {
             let table = &gif[at + 18..at + 18 + 768];
             at += 18 + 768 + 1;
@@ -372,12 +399,13 @@ mod tests {
 
             let indices = unpack_lzw(&data);
             assert_eq!(indices.len(), w * h);
-            frames.push(
-                indices
-                    .iter()
-                    .flat_map(|&i| table[usize::from(i) * 3..][..3].to_vec())
-                    .collect(),
-            );
+            let mut frame = frames.last().cloned().unwrap_or_else(|| vec![0; w * h * 3]);
+            for (px, &i) in frame.as_chunks_mut::<3>().0.iter_mut().zip(&indices) {
+                if i != UNCHANGED {
+                    px.copy_from_slice(&table[usize::from(i) * 3..][..3]);
+                }
+            }
+            frames.push(frame);
         }
         assert_eq!(gif[at], 0x3B);
         frames
@@ -403,11 +431,22 @@ mod tests {
         let mut enc = GifEncoder::new(&mut buf, w as u16, h as u16).expect("gif init");
         enc.write_rgb_frame(&gradient, 8).expect("f1");
         enc.write_rgb_frame(&flat, 8).expect("f2");
-        assert_eq!(enc.finish().expect("finish"), 2);
+        // One pixel changes, and another one only by noise.
+        let mut third = flat.clone();
+        third[..3].copy_from_slice(&[10, 200, 30]);
+        third[3] += NOISE;
+        let before = enc.bytes;
+        enc.write_rgb_frame(&third, 8).expect("f3");
+        assert!(enc.bytes - before < 1_500, "nearly nothing changed");
+        let bytes = enc.bytes;
+        assert_eq!(enc.finish().expect("finish"), 3);
+        assert_eq!(buf.len() as u64, bytes + 1);
 
         let frames = decode(&buf, w, h);
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 3);
         assert_eq!(frames[1], flat, "a flat color must stay exact");
+        assert_eq!(frames[2][..3], [10, 200, 30]);
+        assert_eq!(frames[2][3..], flat[3..]);
         let error: f64 = gradient
             .iter()
             .zip(&frames[0])

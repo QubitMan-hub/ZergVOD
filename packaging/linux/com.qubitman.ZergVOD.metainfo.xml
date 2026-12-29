@@ -2,14 +2,14 @@
 <component type="desktop-application">
   <id>com.qubitman.ZergVOD</id>
   <metadata_license>FSFAP</metadata_license>
-  <project_license>GPL-3.0-only</project_license>
+  <project_license>MIT</project_license>
   <name>ZergVOD</name>
-  <summary>Lightweight screen and game recorder</summary>
+  <summary>Recorder and fight reviewer for Albion Online</summary>
   <description>
     <p>
-      ZergVOD is a fast, bloat-free screen and game recorder with in-RAM Instant Replay,
-      crash-safe recording, lossless trimming, separate tracks for the desktop and the
-      microphone, and a window that uses no memory when closed.
+      ZergVOD records Albion Online, keeps the last minutes ready for a clip, and shows your kills
+      and deaths on the video afterwards, from the public killboard. It never reads or changes the
+      game, and its window uses no memory when closed.
     </p>
   </description>
   <launchable type="desktop-id">com.qubitman.ZergVOD.desktop</launchable>

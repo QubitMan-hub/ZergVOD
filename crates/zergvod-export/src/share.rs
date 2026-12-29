@@ -189,9 +189,22 @@ pub(crate) fn frame_step(source_fps: u32, most: u32) -> (u32, u32) {
     (step, (source / step).max(1))
 }
 
-/// 480 pixels wide at most, which keeps the file small enough to post.
-pub(crate) fn gif_size(width: u32, height: u32) -> (u32, u32) {
-    let out_w = width.clamp(64, 480) & !1;
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GifPlan {
+    /// The most pixels it may be wide.
+    pub width: u32,
+    pub max_bytes: u64,
+}
+
+pub(crate) struct Gif {
+    pub width: u32,
+    pub height: u32,
+    /// An estimate if the encoder stopped early, because the file is far too large.
+    pub bytes: u64,
+}
+
+pub(crate) fn gif_size(width: u32, height: u32, most: u32) -> (u32, u32) {
+    let out_w = width.clamp(64, most) & !1;
     let out_h = u64::from(height) * u64::from(out_w) / u64::from(width.max(1));
     (out_w, (out_h as u32).max(48) & !1)
 }
@@ -305,13 +318,13 @@ pub fn share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareOutcome> 
             },
             None => encode,
         };
-        let (width, height) = encoder::encode_gif(&encode, job)?;
+        let gif = gif_to_fit(&encode, req.limit_mb, job)?;
         let (path, bytes) = publish(&made, &req.out_dir, &name, "gif")?;
         return Ok(ShareOutcome {
             path,
             bytes,
-            width,
-            height,
+            width: gif.width,
+            height: gif.height,
             fps: 12,
         });
     }
@@ -381,6 +394,33 @@ pub fn share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareOutcome> 
         height: info.height,
         fps: info.fps,
     })
+}
+
+/// A GIF has no bitrate to choose, so it gets smaller until it fits.
+fn gif_to_fit(encode: &Encode, limit_mb: f64, job: &ExportJob) -> ExportResult<Gif> {
+    const SMALLEST: u32 = 200;
+    let mut plan = GifPlan {
+        width: 480,
+        max_bytes: if limit_mb > 0.0 {
+            (limit_mb * 1_024.0 * 1_024.0 * FULL) as u64
+        } else {
+            u64::MAX
+        },
+    };
+    loop {
+        let gif = encoder::encode_gif(encode, plan, job)?;
+        if gif.bytes <= plan.max_bytes {
+            return Ok(gif);
+        }
+        if plan.width == SMALLEST {
+            return Err(ExportError::Failed(format!(
+                "Couldn't get it under {limit_mb} MB. Try a shorter part."
+            )));
+        }
+        // Small pictures have more detail per pixel, so it takes a little less than the area says.
+        let shrink = (plan.max_bytes as f64 / gif.bytes as f64).sqrt() * 0.92;
+        plan.width = ((f64::from(gif.width) * shrink) as u32).max(SMALLEST);
+    }
 }
 
 /// Encodes, looks at the real size, and tries again with less data if it is too large.

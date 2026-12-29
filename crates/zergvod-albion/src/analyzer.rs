@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(actual, expected.replace('\r', ""));
         assert_eq!(review.fights[0].sub, "GUILDSolo \u{b7} 12,345 fame");
         assert_eq!(review.fights[0].me.ip, 1420.4);
-        assert_eq!(review.fights[0].them.weapon, "T7.0 Sword");
+        assert_eq!(review.fights[0].them.weapon, "T7.0 Broadsword");
     }
 
     #[test]

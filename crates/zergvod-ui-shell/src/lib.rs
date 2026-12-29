@@ -48,6 +48,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
         .with_inner_size(LogicalSize::new(1180.0, 760.0))
         .with_min_inner_size(LogicalSize::new(780.0, 520.0))
         .with_window_icon(window_icon())
+        .with_theme(Some(Theme::Dark))
         // Shown once the page is there, so nothing flashes.
         .with_visible(false);
 
@@ -63,6 +64,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     {
         use tao::platform::windows::WindowExtWindows;
         register_ui_window_hwnd(window.hwnd() as usize);
+        paint_title_bar(window.hwnd());
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -75,11 +77,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
     let builder = WebViewBuilder::with_web_context(&mut web_context)
-        .with_background_color(if window.theme() == Theme::Light {
-            (0xF6, 0xF6, 0xF6, 255)
-        } else {
-            (0x16, 0x16, 0x16, 255)
-        })
+        .with_background_color((0x16, 0x16, 0x16, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(|_| true) // A dropped file must not replace the page.
         .with_ipc_handler(move |message| {
@@ -195,6 +193,22 @@ fn probe_http_health(port: u16, token: &str) -> bool {
     }
 }
 
+/// The title bar in the colour of the page. Windows 10 cannot do that and keeps its own dark one.
+#[cfg(target_os = "windows")]
+fn paint_title_bar(hwnd: isize) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
+    let color = COLORREF(0x001D_1D1D);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_CAPTION_COLOR,
+            (&raw const color).cast(),
+            size_of::<COLORREF>() as u32,
+        )
+    };
+}
+
 /// ZergVOD's mark, for the title bar and the taskbar.
 fn window_icon() -> Option<Icon> {
     #[cfg(target_os = "windows")]
@@ -217,17 +231,30 @@ fn window_icon() -> Option<Icon> {
     }
 }
 
+/// What the page has to be: complete, on its own, and written the way ZergVOD writes.
 pub fn assert_ui_invariants(html: &str) {
-    assert!(html.contains("--zergvod-bg-canvas: #0B0C10"));
-    assert!(html.contains("--zergvod-accent: #FF3B30"));
     assert!(
-        !html.contains("https://") && !html.contains("http://cdn"),
-        "UI shell must be 100% self-contained with zero external CDN scripts"
+        !html.contains("/*__ZERGVOD_"),
+        "A part of the page is missing"
     );
-    assert!(
-        !html.contains('\u{2014}'),
-        "UI copy must contain zero em-dashes"
-    );
+    for color in ["#161616", "#1d1d1d", "#4cc2ff", "#57cd80", "#ff7070"] {
+        assert!(html.contains(color), "The page lost its colour {color}");
+    }
+    /// Pictures of items, and pages that open in the browser.
+    const LINKS: [&str; 4] = [
+        "https://render.albiononline.com/v1/item/",
+        "https://albiononline.com/killboard/battles/",
+        "https://github.com/QubitMan-hub/ZergVOD",
+        "https://discord.com/api/webhooks/...",
+    ];
+    for (at, _) in html.match_indices("https://") {
+        let known = LINKS.iter().any(|link| html[at..].starts_with(link));
+        let link: String = html[at..].chars().take(60).collect();
+        assert!(known, "The page must not need {link}");
+    }
+    for forbidden in ['\u{2013}', '\u{2014}', '←', '→', '★', '▾', '▸'] {
+        assert!(!html.contains(forbidden), "No {forbidden} in the page");
+    }
 }
 
 #[cfg(test)]
@@ -235,18 +262,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_ui_bundle_honors_design_tokens_and_zero_ai_slop_rules() {
+    fn the_page_is_complete_and_needs_nothing_from_outside() {
         let html = assemble_embedded_html("http://127.0.0.1:45678", "tok", "library");
         assert_ui_invariants(&html);
-        for forbidden in ['←', '→', '★', '▾', '▸'] {
-            assert!(
-                !html.contains(forbidden),
-                "UI must use authored SVG icons, never Unicode glyph {forbidden}"
-            );
+        for needed in [
+            "::selection",
+            ":focus-visible",
+            "prefers-reduced-motion",
+            "tabular-nums",
+            r#""token":"tok""#,
+        ] {
+            assert!(html.contains(needed), "{needed} is missing");
         }
-        assert!(html.contains("::selection"));
-        assert!(html.contains(":focus-visible"));
-        assert!(html.contains("prefers-reduced-motion"));
-        assert!(html.contains("tabular-nums"));
     }
 }

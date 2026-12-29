@@ -150,9 +150,6 @@ pub struct Fight {
     pub verdict: String,
     #[serde(deserialize_with = "or_default")]
     pub notes: Vec<String>,
-    /// File names in the review folder.
-    pub clip: Option<String>,
-    pub thumb: Option<String>,
     #[serde(deserialize_with = "or_default")]
     pub me: Fighter,
     #[serde(deserialize_with = "or_default")]

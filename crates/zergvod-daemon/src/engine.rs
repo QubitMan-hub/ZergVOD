@@ -145,7 +145,6 @@ pub struct LiveCaptureEngine {
 #[derive(Debug, Clone, Default)]
 struct LiveSettings {
     activity: Option<String>,
-    comms: bool,
     screen_fallback: bool,
     min_free_bytes: u64,
 }
@@ -158,7 +157,6 @@ impl LiveSettings {
                 .activities
                 .then(|| cfg.albion.activity.clone())
                 .filter(|key| !key.is_empty()),
-            comms: cfg.albion.comms,
             screen_fallback: cfg.screen_fallback,
             min_free_bytes: min_free_bytes(cfg),
         }
@@ -1097,7 +1095,7 @@ fn run_capture_session(
         let live = ctx.live.lock().clone();
         Extras {
             peaks: audio.peaks(from_us, to_us),
-            talk: live.comms.then(|| audio.talk(from_us, to_us)),
+            talk: Some(audio.talk(from_us, to_us)),
             activity: live.activity,
         }
     };

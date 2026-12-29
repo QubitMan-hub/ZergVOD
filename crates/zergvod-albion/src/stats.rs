@@ -13,6 +13,7 @@ use zergvod_core::atomic_write_bytes;
 use crate::api::{main_hand, num, seven_digit_utc, text};
 use crate::format::item_name;
 use crate::prices::json_number;
+use crate::weapons::known_as;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -231,8 +232,13 @@ fn tallies(rows: &[Row], key: impl Fn(&Row) -> Option<String>) -> Vec<Tally> {
         .collect()
 }
 
+/// The weapon in `T8.3 Bloodletter`, whatever its tier: what matters is what it does.
 fn weapon(name: &str) -> Option<String> {
-    (!name.is_empty() && name != "-").then(|| name.to_string())
+    let bare = match name.split_once(' ') {
+        Some((tier, rest)) if tier.starts_with('T') && tier.contains('.') => rest,
+        _ => name,
+    };
+    (!bare.is_empty() && bare != "-").then(|| known_as(bare))
 }
 
 fn summarize(rows: &[Row]) -> StatsSummary {
@@ -281,7 +287,9 @@ fn summarize(rows: &[Row]) -> StatsSummary {
     .map(|(label, members)| RepeatKiller {
         label,
         deaths: members.len(),
-        weapon: members.last().map_or_else(String::new, |r| r.foe.clone()),
+        weapon: members
+            .last()
+            .map_or_else(String::new, |r| weapon(&r.foe).unwrap_or_default()),
     })
     .collect();
     repeat_killers.sort_by_key(|k| std::cmp::Reverse(k.deaths));
@@ -340,13 +348,13 @@ mod tests {
         }
         let file = std::fs::read_to_string(&path).expect("stats.json");
         assert!(file.starts_with(
-            r#"{"1":{"utc":"2026-12-13T02:00:10.0000000Z","kill":true,"mine":"T8.3 Claymore","myIp":1420,"foe":"T7.0 Sword","foeIp":1400,"foeName":"Solo","size":1,"activity":"hellgate","silver":1234568},"2":"#
+            r#"{"1":{"utc":"2026-12-13T02:00:10.0000000Z","kill":true,"mine":"T8.3 Claymore","myIp":1420,"foe":"T7.0 Broadsword","foeIp":1400,"foeName":"Solo","size":1,"activity":"hellgate","silver":1234568},"2":"#
         ), "{file}");
         assert!(file.ends_with(
             r#""13":{"utc":"2026-12-13T02:08:20.0000000Z","kill":false,"mine":"T8.3 Claymore","myIp":1420,"foe":"T8.0 Bow","foeIp":1400,"foeName":"Three","size":3,"activity":null,"silver":0}}"#
         ), "{file}");
 
-        let expected = r#"{"total":14,"kills":9,"deaths":5,"since":"2026-12-13T02:00:10.0000000Z","byFoeWeapon":[{"label":"T8.0 Bow","kills":0,"deaths":5},{"label":"T4.0 Sword","kills":1,"deaths":0},{"label":"T7.0 Sword","kills":7,"deaths":0}],"byGear":[{"label":"They had 100+ more item power","kills":1,"deaths":1},{"label":"Within 100 item power","kills":8,"deaths":4}],"bySize":[{"label":"1v1 and duos","kills":3,"deaths":2},{"label":"Small groups (3-5)","kills":3,"deaths":2},{"label":"Medium fights (6-20)","kills":2,"deaths":1},{"label":"Big fights (20+)","kills":1,"deaths":0}],"repeatKillers":[],"byBuild":[{"label":"T8.3 Claymore","kills":9,"deaths":5}],"byActivity":[{"label":"Hellgates","kills":5,"deaths":0},{"label":"weird","kills":4,"deaths":0}],"silver":{"lost":0.0,"destroyed":6172840.0}}"#;
+        let expected = r#"{"total":14,"kills":9,"deaths":5,"since":"2026-12-13T02:00:10.0000000Z","byFoeWeapon":[{"label":"Bow","kills":0,"deaths":5},{"label":"Broadsword","kills":8,"deaths":0}],"byGear":[{"label":"They had 100+ more item power","kills":1,"deaths":1},{"label":"Within 100 item power","kills":8,"deaths":4}],"bySize":[{"label":"1v1 and duos","kills":3,"deaths":2},{"label":"Small groups (3-5)","kills":3,"deaths":2},{"label":"Medium fights (6-20)","kills":2,"deaths":1},{"label":"Big fights (20+)","kills":1,"deaths":0}],"repeatKillers":[],"byBuild":[{"label":"Claymore","kills":9,"deaths":5}],"byActivity":[{"label":"Hellgates","kills":5,"deaths":0},{"label":"weird","kills":4,"deaths":0}],"silver":{"lost":0.0,"destroyed":6172840.0}}"#;
         let summary = serde_json::to_string(&stats.summary()).expect("json");
         assert_eq!(summary, expected);
     }
@@ -360,13 +368,13 @@ mod tests {
         assert_eq!(stats.summary().total, 0);
         assert!(path.with_extension("json.bad").exists());
 
-        let old = r#"{"1":{"utc":"b","kill":false,"foe":"T8.0 Bow","foeName":"Al","activity":null},
-                      "2":{"utc":"a","kill":false,"foe":"T4.0 Sword","foeName":"Al","myIp":1.5e3}}"#;
+        let old = r#"{"1":{"utc":"b","kill":false,"foe":"T8.0 Rapier Morgana","foeName":"Al","activity":null},
+                      "2":{"utc":"a","kill":false,"foe":"T4.0 Broadsword","foeName":"Al","myIp":1.5e3}}"#;
         std::fs::write(&path, old).expect("file");
         let killers = stats.summary().repeat_killers;
         assert_eq!(
             (killers[0].deaths, killers[0].weapon.as_str()),
-            (2, "T8.0 Bow")
+            (2, "Bloodletter")
         );
     }
 }

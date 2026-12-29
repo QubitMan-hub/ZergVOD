@@ -117,12 +117,10 @@ fn config_from_v4(json: &Value) -> AppConfig {
     } else {
         flag("FeatReview", true)
     };
-    albion.draw = version < 2 || flag("FeatDraw", true);
     albion.auto_clips = flag("FeatAutoClips", false);
     albion.silver = flag("FeatSilver", false);
     albion.stats = flag("FeatStats", false);
     albion.battles = flag("FeatBattles", false);
-    albion.comms = flag("FeatComms", false);
     albion.activities = flag("FeatActivities", false);
     albion.webhook = flag("FeatWebhook", false);
     albion.webhook_url = text("WebhookUrl").unwrap_or_default().to_string();
@@ -342,7 +340,7 @@ mod tests {
         let albion = &cfg.albion;
         assert_eq!(albion.player_name, "QubitMan");
         assert_eq!(albion.server, AlbionServer::Asia);
-        assert!(!albion.review && albion.draw && albion.silver && !albion.stats);
+        assert!(!albion.review && albion.silver && !albion.stats);
         assert!(albion.webhook && albion.webhook_kills && !albion.webhook_deaths);
         assert_eq!(albion.activity, "mists");
     }

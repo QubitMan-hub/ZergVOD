@@ -443,7 +443,10 @@ pub fn time_text(secs: u32) -> String {
 
 /// One line about what ZergVOD does now, for the tray menu and the window.
 pub fn status_text(status: &LiveEngineStatus, cfg: &AppConfig) -> String {
-    let encoder = status.encoder_name.as_deref().unwrap_or("starting");
+    let encoder = match status.encoder_name.as_deref() {
+        Some(name) => encoder_text(name),
+        None => "starting",
+    };
     match status.state {
         RecorderState::Recording => format!("Recording session  ·  {encoder}"),
         RecorderState::Buffering => {
@@ -459,6 +462,18 @@ pub fn status_text(status: &LiveEngineStatus, cfg: &AppConfig) -> String {
             _ => "Starting".to_string(),
         },
     }
+}
+
+/// Windows names them "Intel® Quick Sync Video H.264 Encoder MFT" and the like.
+fn encoder_text(name: &str) -> &str {
+    const SHORT: [(&str, &str); 4] = [
+        ("Quick Sync", "Intel graphics"),
+        ("NVIDIA", "NVIDIA graphics"),
+        ("NVENC", "NVIDIA graphics"),
+        ("AMD", "AMD graphics"),
+    ];
+    let short = SHORT.iter().find(|(part, _)| name.contains(part));
+    short.map_or(name, |(_, text)| text)
 }
 
 fn is_waiting_for_albion(status: &LiveEngineStatus, cfg: &AppConfig) -> bool {
@@ -558,7 +573,10 @@ mod tests {
             ..LiveEngineStatus::default()
         };
         let tray = tray_status(&status, &cfg);
-        assert_eq!(tray.status, "Keeping the last 2 minutes  ·  NVENC");
+        assert_eq!(
+            tray.status,
+            "Keeping the last 2 minutes  ·  NVIDIA graphics"
+        );
         assert_eq!(tray.visual, TrayVisualState::Armed);
         assert_eq!(tray.activity, None);
         assert!(!wants_session(&status, &cfg));

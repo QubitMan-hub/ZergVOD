@@ -190,52 +190,63 @@ impl ClipSidecar {
         lines.join("\n")
     }
 
-    /// Description of the part from `start_ms` to `end_ms`, for a clip cut out of this recording.
-    /// The star and the loudness bars belong to the whole and stay behind.
-    pub fn part(&self, clip_file: impl Into<String>, start_ms: u64, end_ms: u64) -> Self {
-        let end_ms = end_ms.max(start_ms);
-        let (from, to) = (start_ms as f64 / 1_000.0, end_ms as f64 / 1_000.0);
-        let inside = |t: f64| t >= from && t < to;
+    /// What is known about a copy that has only these `parts` of the recording, one after the other,
+    /// each from and to a millisecond.
+    pub fn of_parts(&self, clip_file: impl Into<String>, parts: &[(u64, u64)]) -> Self {
+        let secs = |ms: u64| ms as f64 / 1_000.0;
+        // From, to, and where that is in the copy.
+        let mut spans: Vec<(f64, f64, f64)> = Vec::with_capacity(parts.len());
+        let mut length = 0;
+        for &(start, end) in parts {
+            spans.push((secs(start), secs(end), secs(length)));
+            length += end.saturating_sub(start);
+        }
+        let place = |t: f64| {
+            let span = spans.iter().find(|s| t >= s.0 && t < s.1)?;
+            Some(t - span.0 + span.2)
+        };
         let mut part = self.clone();
         part.clip_file = clip_file.into();
         part.kind = ClipKind::Clip;
-        part.duration_ms = end_ms - start_ms;
-        part.start_unix_ms += start_ms as i64;
+        part.duration_ms = length;
+        part.start_unix_ms += parts.first().map_or(0, |p| p.0) as i64;
         part.starred = false;
         part.peaks = None;
-        part.markers.retain(|m| inside(m.t_ms as f64 / 1_000.0));
-        for m in &mut part.markers {
-            m.t_ms = m.t_ms.saturating_sub(start_ms);
-        }
+        part.markers.retain_mut(|m| {
+            let at = place(m.t_ms as f64 / 1_000.0);
+            m.t_ms = at.map_or(0, |t| (t * 1_000.0).round() as u64);
+            at.is_some()
+        });
         if let Some(talk) = &mut part.talk {
-            talk.retain(|span| span.1 > from && span.0 < to);
-            for span in talk {
-                span.0 = (span.0 - from).max(0.0);
-                span.1 = span.1.min(to) - from;
+            let all = std::mem::take(talk);
+            for &(from, to, at) in &spans {
+                let inside = all.iter().filter(|s| s.1 > from && s.0 < to);
+                talk.extend(inside.map(|s| {
+                    let (start, end) = (s.0.max(from), s.1.min(to));
+                    TalkSpan(start - from + at, end - from + at, s.2.clone())
+                }));
             }
         }
         if let Some(marks) = part.drawings.as_mut().and_then(Value::as_array_mut) {
-            let at = |mark: &Value| mark.get("t").and_then(Value::as_f64).unwrap_or(-1.0);
-            marks.retain(|mark| inside(at(mark)));
-            for mark in marks.iter_mut() {
-                mark["t"] = Value::from(at(mark) - from);
-            }
+            marks.retain_mut(|mark| {
+                let at = mark.get("t").and_then(Value::as_f64).and_then(place);
+                if let Some(t) = at {
+                    mark["t"] = Value::from(t);
+                }
+                at.is_some()
+            });
         }
         part.drawings = part
             .drawings
             .filter(|d| d.as_array().is_some_and(|marks| !marks.is_empty()));
         if let Some(review) = &mut part.review {
-            review.fights.retain(|f| inside(f.t));
-            for fight in &mut review.fights {
-                fight.t -= from;
-                // They name files in the review folder of the whole recording.
-                fight.clip = None;
-                fight.thumb = None;
-            }
-            review.markers.retain(|m| inside(m.t));
-            for marker in &mut review.markers {
-                marker.t -= from;
-            }
+            let moved = |t: &mut f64| {
+                let at = place(*t);
+                *t = at.unwrap_or_default();
+                at.is_some()
+            };
+            review.fights.retain_mut(|f| moved(&mut f.t));
+            review.markers.retain_mut(|m| moved(&mut m.t));
             let sum = |kill: bool, of: fn(&crate::review::Fight) -> Option<f64>| {
                 let fights = review.fights.iter().filter(|f| f.kill == kill);
                 fights.filter_map(of).reduce(|a, b| a + b)
@@ -244,7 +255,7 @@ impl ClipSidecar {
             review.silver_lost = sum(false, |f| f.silver);
             review.kills = review.fights.iter().filter(|f| f.kill).count() as u32;
             review.deaths = review.fights.len() as u32 - review.kills;
-            review.duration = to - from;
+            review.duration = secs(length);
             // These sum up the whole session.
             review.fame_won = 0.0;
             review.fame_lost = 0.0;
@@ -377,7 +388,6 @@ mod tests {
             kill,
             who: who.into(),
             silver: Some(1e6),
-            clip: Some("01_kill.mp4".into()),
             ..Fight::default()
         };
         sc.review = Some(Review {
@@ -392,7 +402,7 @@ mod tests {
             ["Start", "Marker 1", "Kill: Bob", "Engage", "Death: by Al"]
         );
 
-        let part = sc.part("part.mp4", 30_000, 60_000);
+        let part = sc.of_parts("part.mp4", &[(30_000, 60_000)]);
         assert_eq!((part.duration_ms, part.starred), (30_000, false));
         assert_eq!(part.start_unix_ms, 1_700_000_030_000);
         assert_eq!(part.markers.len(), 1);
@@ -406,7 +416,23 @@ mod tests {
         assert_eq!((review.kills, review.deaths), (0, 1));
         assert_eq!(review.fights[0].t, 15.0);
         assert_eq!((review.silver_won, review.silver_lost), (None, Some(1e6)));
-        assert!(review.fights[0].clip.is_none());
-        assert!(sc.part("empty.mp4", 60_000, 70_000).review.is_none());
+        assert!(sc
+            .of_parts("empty.mp4", &[(60_000, 70_000)])
+            .review
+            .is_none());
+
+        // Highlights: both fights, one after the other.
+        let both = sc.of_parts("both.mp4", &[(5_000, 15_000), (29_000, 50_000)]);
+        assert_eq!(both.duration_ms, 31_000);
+        assert_eq!(both.start_unix_ms, 1_700_000_005_000);
+        let markers: Vec<u64> = both.markers.iter().map(|m| m.t_ms).collect();
+        assert_eq!(markers, [0, 16_000]);
+        assert_eq!(
+            both.talk,
+            Some(vec![TalkSpan(10.0, 14.0, "Discord".into())])
+        );
+        let review = both.review.as_ref().expect("both fights are inside");
+        let fights: Vec<f64> = review.fights.iter().map(|f| f.t).collect();
+        assert_eq!((fights, review.duration), (vec![5.0, 26.0], 31.0));
     }
 }

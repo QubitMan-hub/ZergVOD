@@ -28,11 +28,18 @@ const MAX_CONCURRENT_WORKERS: usize = 32;
 const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 const UI_INDEX_HTML: &str = include_str!("../../../ui/index.html");
-const UI_TOKENS_CSS: &str = include_str!("../../../ui/tokens.css");
-const UI_APP_CSS: &str = include_str!("../../../ui/app.css");
-const UI_APP_JS: &str = include_str!("../../../ui/app.js");
+const UI_CSS: &str = include_str!("../../../ui/app.css");
+/// One script. `app.js` is last, because it starts the page.
+const UI_JS: &str = concat!(
+    include_str!("../../../ui/base.js"),
+    include_str!("../../../ui/player.js"),
+    include_str!("../../../ui/draw.js"),
+    include_str!("../../../ui/share.js"),
+    include_str!("../../../ui/settings.js"),
+    include_str!("../../../ui/app.js"),
+);
 
-/// Builds the self-contained zero-CDN HTML document with `ui/tokens.css` and `127.0.0.1` auth bootstrap.
+/// The whole page in one piece, with the address of this server and the token for it.
 pub fn assemble_embedded_html(base_url: &str, token: &str, initial_view: &str) -> String {
     let bootstrap = format!(
         "window.__ZERGVOD_API__ = {};",
@@ -43,10 +50,9 @@ pub fn assemble_embedded_html(base_url: &str, token: &str, initial_view: &str) -
         })
     );
     UI_INDEX_HTML
-        .replace("/*__ZERGVOD_TOKENS_CSS__*/", UI_TOKENS_CSS)
-        .replace("/*__ZERGVOD_APP_CSS__*/", UI_APP_CSS)
-        .replace("/*__ZERGVOD_BOOTSTRAP_JS__*/", &bootstrap)
-        .replace("/*__ZERGVOD_APP_JS__*/", UI_APP_JS)
+        .replace("/*__ZERGVOD_CSS__*/", UI_CSS)
+        .replace("/*__ZERGVOD_BOOTSTRAP__*/", &bootstrap)
+        .replace("/*__ZERGVOD_JS__*/", UI_JS)
 }
 
 /// Pure-Rust loopback-only (`127.0.0.1:0`) authenticated HTTP/1.1 + Range API server

@@ -500,7 +500,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         .io_write_bytes
         .saturating_sub(metrics_start.io_write_bytes);
 
-    println!("=== ZergVOD M2 Live Zero-Copy GPU + Multi-Track Audio Benchmark ===");
+    println!("=== ZergVOD live test ===");
     println!(
         "Idle Process RAM : {:.2} MB working set / {:.2} MB private (before GPU init; target <10 MB)",
         idle_ram_mb, idle_private_mb

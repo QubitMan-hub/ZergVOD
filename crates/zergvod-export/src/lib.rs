@@ -24,8 +24,8 @@ pub use share::{
     ShareRequest, SizePlan, FREEZE_SECS, GIF_MAX_SECS,
 };
 pub use trim::{
-    cut_parts, extract_audio_track, load_or_probe_sidecar, probe_mp4, read_chapters, trim_clip,
-    ClipInfo, TrimmedClip,
+    extract_audio_track, load_or_probe_sidecar, probe_mp4, read_chapters, trim_clip, ClipInfo,
+    TrimmedClip,
 };
 
 #[derive(Debug, Error)]

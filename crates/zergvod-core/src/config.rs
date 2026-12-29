@@ -173,14 +173,11 @@ pub struct AlbionConfig {
     pub server: AlbionServer,
     /// Kills and deaths of a session become chapters and cards.
     pub review: bool,
-    pub draw: bool,
     /// Saves a clip of every kill and death.
     pub auto_clips: bool,
     pub silver: bool,
     pub stats: bool,
     pub battles: bool,
-    /// Notes who talked when. Voice levels only.
-    pub comms: bool,
     pub activities: bool,
     /// Key of the chosen activity preset, for example `open` or `hellgate`.
     pub activity: String,
@@ -201,12 +198,10 @@ impl Default for AlbionConfig {
             player_name: String::new(),
             server: AlbionServer::default(),
             review: true,
-            draw: true,
             auto_clips: false,
             silver: false,
             stats: false,
             battles: false,
-            comms: false,
             activities: false,
             activity: "open".to_string(),
             auto_record: false,
@@ -223,6 +218,11 @@ impl Default for AlbionConfig {
 impl AlbionConfig {
     pub fn has_player(&self) -> bool {
         !self.player_name.trim().is_empty()
+    }
+
+    /// Switched on, and there is an address to post to.
+    pub fn posts_to_discord(&self) -> bool {
+        self.webhook && !self.webhook_url.trim().is_empty()
     }
 }
 

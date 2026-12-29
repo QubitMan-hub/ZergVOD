@@ -51,7 +51,7 @@ pub fn load_or_probe_sidecar(clip: &Path) -> ExportResult<ClipSidecar> {
         .unwrap_or("clip.mp4");
     let mut sc = ClipSidecar::new(
         name,
-        0,
+        written_at(clip).max(0) as u64,
         info.duration_ms,
         info.width,
         info.height,
@@ -66,6 +66,13 @@ pub fn load_or_probe_sidecar(clip: &Path) -> ExportResult<ClipSidecar> {
     Ok(sc)
 }
 
+/// When a file was last written, which for a video is when it ended.
+pub(crate) fn written_at(path: &Path) -> i64 {
+    let time = path.metadata().and_then(|m| m.modified()).ok();
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrimmedClip {
     /// Where the copy begins in the source: a keyframe at or before the wanted start.
@@ -73,24 +80,28 @@ pub struct TrimmedClip {
     pub duration_ms: u64,
 }
 
-/// Copies a part without loss, together with everything its sidecar says about it. `start` and
-/// `end` are in seconds.
+/// Copies parts of a recording without loss, one after the other, together with everything its
+/// sidecar says about them. They are in seconds, in order, and begin at the keyframe before.
 pub fn trim_clip(
     input: &Path,
     output: &Path,
-    start: f64,
-    end: f64,
+    parts: &[(f64, f64)],
     job: &ExportJob,
 ) -> ExportResult<TrimmedClip> {
     let source = SourceClip::open(input)?;
-    let sidecar = load_or_probe_sidecar(input)?;
-    let from_us = source.keyframe_before(secs_to_us(start));
-    let start_ms = (from_us / 1_000).max(0) as u64;
-    let end_us = secs_to_us(end);
-    let name = file_name(output);
-    let mut part = sidecar.part(name.as_str(), start_ms, (end_us / 1_000).max(0) as u64);
+    let mut copied: Vec<(i64, i64)> = Vec::with_capacity(parts.len());
+    for &(start, end) in parts {
+        let (start, end) = (source.keyframe_before(secs_to_us(start)), secs_to_us(end));
+        match copied.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => copied.push((start, end)),
+        }
+    }
+    let ms = |us: i64| (us / 1_000).max(0) as u64;
+    let spans: Vec<(u64, u64)> = copied.iter().map(|p| (ms(p.0), ms(p.1))).collect();
+    let mut part = load_or_probe_sidecar(input)?.of_parts(file_name(output), &spans);
     let plan = CopyPlan {
-        parts: &[(from_us, end_us)],
+        parts: &copied,
         chapters: &part.chapters(),
         ..CopyPlan::default()
     };
@@ -102,28 +113,9 @@ pub fn trim_clip(
     part.save_atomic(&sidecar_path_for_clip(output))
         .map_err(|e| ExportError::Failed(format!("write trim sidecar: {e}")))?;
     Ok(TrimmedClip {
-        start_ms,
+        start_ms: spans.first().map_or(0, |p| p.0),
         duration_ms: report.duration_ms,
     })
-}
-
-/// Copies several parts, given in seconds, one after the other into one file.
-pub fn cut_parts(
-    input: &Path,
-    output: &Path,
-    parts: &[(f64, f64)],
-    job: &ExportJob,
-) -> ExportResult<()> {
-    let source = SourceClip::open(input)?;
-    let parts: Vec<(i64, i64)> = parts
-        .iter()
-        .map(|&(start, end)| (source.keyframe_before(secs_to_us(start)), secs_to_us(end)))
-        .collect();
-    let plan = CopyPlan {
-        parts: &parts,
-        ..CopyPlan::default()
-    };
-    source.copy(output, plan, job).map(|_| ())
 }
 
 /// Copies one audio track into an `.m4a` that a browser can play.
@@ -1408,7 +1400,7 @@ mod tests {
     use zergvod_core::{inspect_mp4, write_fast_start_mp4_to_path};
 
     fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> (TrimmedClip, ClipSidecar) {
-        let trimmed = trim_clip(src, dst, start, end, &ExportJob::default()).expect("trim");
+        let trimmed = trim_clip(src, dst, &[(start, end)], &ExportJob::default()).expect("trim");
         let sidecar = ClipSidecar::load(&sidecar_path_for_clip(dst)).expect("sidecar");
         (trimmed, sidecar)
     }
@@ -1744,7 +1736,7 @@ mod tests {
         let job = ExportJob::default();
         let starts = (0..20).map(|i| f64::from(i) * 2.5);
         let parts: Vec<_> = starts.map(|start| (start, start + 1.7)).collect();
-        cut_parts(&src, &dst, &parts, &job).expect("highlights");
+        trim_clip(&src, &dst, &parts, &job).expect("highlights");
         let cut = SourceClip::open(&dst).expect("parse");
         let video_ms = cut.info().duration_ms as i64;
         assert!((38_500..=39_500).contains(&video_ms), "{video_ms}");

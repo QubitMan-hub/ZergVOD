@@ -29,14 +29,12 @@ fn main() {
             res.set_icon(icon_path);
         }
         res.set("ProductName", "ZergVOD");
-        res.set(
-            "FileDescription",
-            "ZergVOD Zero-Copy Screen & Game Recorder",
-        );
+        // The name in the Task Manager.
+        res.set("FileDescription", "ZergVOD");
         let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="@VERSION@.0" processorArchitecture="*" name="ZergVOD" type="win32"/>
-  <description>ZergVOD Zero-Copy Screen &amp; Game Recorder</description>
+  <description>Recorder and reviewer for Albion Online</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

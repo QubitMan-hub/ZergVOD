@@ -31,6 +31,6 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>ZergVOD optionally records your microphone on an isolated audio track.</string>
     <key>NSHumanReadableCopyright</key>
-    <string>GPL-3.0-only</string>
+    <string>MIT</string>
 </dict>
 </plist>

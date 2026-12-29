@@ -17,7 +17,7 @@ const SETTLE_MS: i64 = 2_000;
 pub fn poll_interval_secs(cfg: &AlbionConfig) -> Option<u64> {
     if cfg.player_name.is_empty() {
         None
-    } else if cfg.auto_clips || cfg.webhook || cfg.stats {
+    } else if cfg.auto_clips || cfg.posts_to_discord() || cfg.stats {
         Some(60)
     } else {
         cfg.review.then_some(240)

@@ -44,7 +44,9 @@ use windows::Win32::System::Variant::VARIANT;
 use crate::desktop::normalize_windows_shell_path;
 use crate::gif_enc::GifEncoder;
 use crate::overlay::Overlay;
-use crate::share::{frame_step, gif_size, Encode, Frame, LevelMeter, SizePlan, FREEZE_SECS};
+use crate::share::{
+    frame_step, gif_size, Encode, Frame, Gif, GifPlan, LevelMeter, SizePlan, FREEZE_SECS,
+};
 use crate::{ExportError, ExportJob, ExportResult};
 
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1084,12 +1086,12 @@ pub(crate) fn sound_levels(
 }
 
 /// Makes a GIF and returns its size.
-pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32, u32)> {
+pub(crate) fn encode_gif(encode: &Encode, plan: GifPlan, job: &ExportJob) -> ExportResult<Gif> {
     // 12.5 fps: 80 ms, or 8 centiseconds, per frame.
     const STEP_HNS: i64 = 800_000;
     let mut clip = ClipReader::open(encode.input, encode.info.is_hdr, &[], None)?;
-    let size = gif_size(clip.width as u32, clip.height as u32);
-    let (out_w, out_h) = (size.0 as usize, size.1 as usize);
+    let (width, height) = gif_size(clip.width as u32, clip.height as u32, plan.width);
+    let (out_w, out_h) = (width as usize, height as usize);
 
     let io = |e: std::io::Error| ExportError::Failed(format!("write GIF: {e}"));
     let file = File::create(encode.output).map_err(io)?;
@@ -1117,6 +1119,15 @@ pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32,
         next_ts = next_ts.max(ts - STEP_HNS / 2) + STEP_HNS;
         if let Some(last) = shown_at.replace(ts) {
             enc.write_rgb_frame(&rgb, delay(last, ts)).map_err(io)?;
+            // The rest is like the first seconds, so there is no need to wait for all of it.
+            let whole = (enc.bytes as f64 * length_hns as f64 / ts.max(1) as f64) as u64;
+            if ts > 2 * 10_000_000 && whole / 6 > plan.max_bytes / 5 {
+                return Ok(Gif {
+                    width,
+                    height,
+                    bytes: whole,
+                });
+            }
         }
         clip.with_nv12(&sample, |src, stride, uv| scaler.scale(src, stride, uv))?;
         nv12_to_rgb24(&scaler.out, out_w, out_h, &mut rgb);
@@ -1129,8 +1140,13 @@ pub(crate) fn encode_gif(encode: &Encode, job: &ExportJob) -> ExportResult<(u32,
     };
     let end = length_hns.max(last + STEP_HNS);
     enc.write_rgb_frame(&rgb, delay(last, end)).map_err(io)?;
+    let bytes = enc.bytes + 1;
     enc.finish().map_err(io)?;
-    Ok(size)
+    Ok(Gif {
+        width,
+        height,
+        bytes,
+    })
 }
 
 /// For one output axis: which source pixels feed each output pixel, and how much.
@@ -1493,12 +1509,16 @@ mod tests {
             let info = probe_mp4(&src).expect("probe");
             let mut part = encode(&src, &dst, &info);
             part.seconds = frame_hns as f64 * 30.0 / HNS_PER_SEC as f64;
-            let size = encode_gif(&part, &ExportJob::default()).expect("gif");
-            assert_eq!(size, (320, 180));
+            let plan = GifPlan {
+                width: 480,
+                max_bytes: u64::MAX,
+            };
+            let made = encode_gif(&part, plan, &ExportJob::default()).expect("gif");
+            assert_eq!((made.width, made.height), (320, 180));
             let gif = std::fs::read(&dst).expect("read");
             let shown_cs: u32 = gif
                 .windows(13)
-                .filter(|w| w[..4] == [0x21, 0xF9, 4, 4] && w[6..] == [0, 0, 0x2C, 0, 0, 0, 0])
+                .filter(|w| w[..4] == [0x21, 0xF9, 4, 5] && w[6..] == [255, 0, 0x2C, 0, 0, 0, 0])
                 .map(|w| u32::from(u16::from_le_bytes([w[4], w[5]])))
                 .sum();
             let want = (part.seconds * 100.0).round() as u32;
@@ -1674,8 +1694,12 @@ mod tests {
         if installed.is_ok() {
             crate::ffmpeg::encode_video(&part, &plan, &job).expect("ffmpeg");
             check_drawings(&output, 60);
-            let size = crate::ffmpeg::encode_gif(&part, &job).expect("gif");
-            assert_eq!(size, (480, 270));
+            let plan = GifPlan {
+                width: 480,
+                max_bytes: u64::MAX,
+            };
+            let gif = crate::ffmpeg::encode_gif(&part, plan, &job).expect("gif");
+            assert_eq!((gif.width, gif.height), (480, 270));
             crate::ffmpeg::mix_sound(&part, 160, &job).expect("mix");
             let native = sound_levels(&output, 0, 1, &job).expect("levels");
             let other = crate::ffmpeg::sound_levels(&output, 0, 1, &job).expect("levels");

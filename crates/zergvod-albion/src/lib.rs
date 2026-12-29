@@ -15,9 +15,9 @@ pub mod api;
 mod battles;
 pub mod format;
 mod prices;
-pub mod report;
 mod stats;
 pub mod watch;
+mod weapons;
 pub mod webhook;
 
 pub use api::{Curl, Fetch, PlayerInfo};
@@ -210,7 +210,7 @@ impl Albion {
             } else {
                 cfg.webhook_deaths
             };
-            let post = cfg.webhook && wanted;
+            let post = cfg.posts_to_discord() && wanted;
             if clip.is_some() || post {
                 due.push(DueEvent {
                     event_id: event.id,
