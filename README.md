@@ -49,7 +49,7 @@ On a 4-core i5-1135G7 laptop with Intel Iris Xe graphics, Windows 11, 1920x1080 
 
 - **Creator & Dev:** **QubitMan** (Albion Online Asia Server / Discord)
 - **Lead Tester & Honorable Mention:** **Evelynn89** (Albion Online Asia Server / Discord)
-- **Guild Outreach & Honorable Mention:** **lonolaba** (brought ZergVOD to most of the major guilds in Asia)
+- **Guild Outreach & Honorable Mention:** **LonoLaba** (brought ZergVOD to most of the major guilds in Asia)
 - **Video Creator & Honorable Mention:** **Arysaa** ([ZergVOD video on TikTok](https://vt.tiktok.com/ZSGuovUNY/))
 
 <p align="center">
