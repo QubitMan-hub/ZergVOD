@@ -289,6 +289,7 @@ mod tests {
     use super::*;
     use crate::config::{load_or_init_config, CaptureTargetConfig, ConfigLoadOutcome};
     use crate::sidecar::CaptureModeKind;
+    use crate::time::unix_ms_now;
     use tempfile::tempdir;
 
     fn migrated(json: &str) -> AppConfig {
@@ -372,6 +373,11 @@ mod tests {
         fs::write(dir.path().join("settings.json"), "{ not json").expect("write");
         let outcome = load_or_init_config(&dir.path().join("config.json")).expect("load");
         assert!(matches!(outcome, ConfigLoadOutcome::CreatedDefault(_)));
+        // The clean-up leaves everything there was alone, whatever became of the old settings.
+        for cfg in [cfg, outcome.into_config()] {
+            let since = unix_ms_now() - cfg.storage.keep_before_unix_ms;
+            assert!((0..60_000).contains(&since), "{since}");
+        }
     }
 
     #[test]

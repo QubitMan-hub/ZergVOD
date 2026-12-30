@@ -7,6 +7,7 @@ use tracing::warn;
 
 use crate::codec::{ConstantQuality, HdrMode, VideoCodec};
 use crate::error::CoreResult;
+use crate::time::unix_ms_now;
 
 /// Current configuration schema version (corrupt configs reset directly to this).
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
@@ -251,6 +252,9 @@ pub struct StorageConfig {
     pub session_keep_days: u32,
     /// A session stops below this much free space, in units of 1024^3 bytes.
     pub min_free_gb: u32,
+    /// Recordings from before this moment are never removed automatically. It is the first start
+    /// of version 5, so that an update costs nobody an old recording.
+    pub keep_before_unix_ms: i64,
 }
 
 impl Default for StorageConfig {
@@ -259,6 +263,7 @@ impl Default for StorageConfig {
             limit_gb: 0,
             session_keep_days: 14,
             min_free_gb: 5,
+            keep_before_unix_ms: 0,
         }
     }
 }
@@ -448,15 +453,23 @@ impl ConfigLoadOutcome {
     }
 }
 
+/// Without settings nobody knows what the user wants to keep, so everything there is stays.
+fn first_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.storage.keep_before_unix_ms = unix_ms_now();
+    cfg
+}
+
 /// Loads `AppConfig`. Without one it takes over the settings of ZergVOD 4 next to it, and a corrupt
 /// file resets cleanly to the defaults.
 pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
     if !path.exists() {
-        if let Some(cfg) = crate::legacy::read_v4_settings(path) {
+        if let Some(mut cfg) = crate::legacy::read_v4_settings(path) {
+            cfg.storage.keep_before_unix_ms = unix_ms_now();
             save_config_atomic(path, &cfg)?;
             return Ok(ConfigLoadOutcome::MigratedFromV4(cfg));
         }
-        let cfg = AppConfig::default();
+        let cfg = first_config();
         save_config_atomic(path, &cfg)?;
         return Ok(ConfigLoadOutcome::CreatedDefault(cfg));
     }
@@ -485,7 +498,7 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
                 error = %err,
                 "Config JSON corrupt; resetting cleanly to CurrentVersion"
             );
-            let cfg = AppConfig::default();
+            let cfg = first_config();
             save_config_atomic(path, &cfg)?;
             Ok(ConfigLoadOutcome::ResetFromCorrupt {
                 config: cfg,

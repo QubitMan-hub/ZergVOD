@@ -356,9 +356,10 @@ impl DaemonRuntime {
             if !file_name(&parts).starts_with(".parts_") || !parts.is_dir() {
                 continue;
             }
-            let has_footage = entries(&parts)
-                .iter()
-                .any(|p| file_name(p).ends_with(".ts"));
+            let has_footage = entries(&parts).iter().any(|p| {
+                let name = file_name(p);
+                name.ends_with(".ts") || name == "building.mp4"
+            });
             if !has_footage {
                 let _ = recycle(&parts);
                 continue;

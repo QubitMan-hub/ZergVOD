@@ -49,7 +49,7 @@ const Settings = (() => {
       + (hdr || cfg.hdr_mode !== 'tone_map_sdr' ? choice('hdr_mode', 'HDR', [['tone_map_sdr', 'Convert to normal colors'], ['preserve_hdr10', 'Keep HDR10 (HEVC or AV1)']]) : '')
       + heading('Storage')
       + row('Folder', `<span class="path" title="${esc(cfg.output_dir || '')}"><bdi>${esc(folder())}</bdi></span>${button('pickFolder', 'Change...')}`)
-      + choice('storage.limit_gb', 'Use up to', [[0, `Automatic${st.limit && !cfg.storage.limit_gb ? `, ${size(st.limit)}` : ''}`], ...limits], `${size(st.used || 0)} used. After that the oldest go to the Recycle Bin, starred ones never.`)
+      + choice('storage.limit_gb', 'Use up to', [[0, `Automatic${st.limit && !cfg.storage.limit_gb ? `, ${size(st.limit)}` : ''}`], ...limits], `${size(st.used || 0)} used. After that the oldest go to the Recycle Bin. Starred ones${st.from_before ? ` and the ${size(st.from_before)} from before version 5` : ''} always stay.`)
       + choice('storage.session_keep_days', 'Remove sessions after', [[7, '7 days'], [14, '14 days'], [30, '30 days'], [90, '90 days'], [0, 'Never']]);
   }
   const folder = () => cfg.output_dir || (state.os === 'windows' ? 'Videos\\ZergVOD' : 'Videos/ZergVOD');

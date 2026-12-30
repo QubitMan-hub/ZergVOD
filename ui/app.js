@@ -598,7 +598,7 @@ function showLive() {
     const p = Math.min(100, st.used / Math.max(1, st.limit) * 100), box = $('#store');
     box.className = 'store' + (p > 95 ? ' full' : '');
     box.hidden = false;
-    $('#storeText').textContent = `${size(st.used)} of ${size(st.limit)} used`;
+    $('#storeText').textContent = `${size(st.used)} of ${size(st.limit)} used` + (st.from_before ? `, ${size(st.from_before)} older` : '');
     $('#storeBar').style.width = p + '%';
   }
 }

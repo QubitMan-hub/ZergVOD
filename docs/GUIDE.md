@@ -107,6 +107,7 @@ It records with Windows' own screen capture and sound capture, and reads the pub
 - **Use up to** (Settings > Recording): **Automatic** is 10% of the free space, at least 20 GB, or pick 20 GB to 1000 GB. When it is full, the oldest sessions go first, then shared files, then clips.
 - **Remove sessions after** 7, **14** (default), 30 or 90 days, or never.
 - Removed files go to the **Recycle Bin**. **Starred** recordings are never removed automatically.
+- **Recordings from before you updated to version 5** are never removed automatically either, and they do not count towards the limit. Delete them yourself when you no longer need them.
 - A session does not start, and stops and saves, when less than 5 GB is free.
 - The replay lives in memory only and has a fixed size. Settings shows it under **Clip length**.
 - Sessions are crash-safe. After a crash, ZergVOD repairs the file in place the next time it starts.

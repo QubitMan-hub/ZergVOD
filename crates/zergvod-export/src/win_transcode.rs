@@ -1122,7 +1122,9 @@ pub(crate) fn encode_gif(encode: &Encode, plan: GifPlan, job: &ExportJob) -> Exp
             continue;
         }
         next_ts = next_ts.max(ts - STEP_HNS / 2) + STEP_HNS;
-        if let Some(last) = shown_at.replace(ts) {
+        // The first picture may come a moment late. It is shown from the start.
+        let at = if shown_at.is_some() { ts } else { 0 };
+        if let Some(last) = shown_at.replace(at) {
             enc.write_rgb_frame(&rgb, delay(last, ts)).map_err(io)?;
             // The rest is like the first seconds, so there is no need to wait for all of it.
             let whole = (enc.bytes as f64 * length_hns as f64 / ts.max(1) as f64) as u64;

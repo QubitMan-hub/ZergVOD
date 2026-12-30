@@ -56,13 +56,20 @@ pub struct Row {
 /// Size and time of a video and time of its sidecar. A row is made again when they change.
 type FileVersion = (u64, Option<SystemTime>, Option<SystemTime>);
 
+/// The last result of `Library::used_bytes`.
+struct Used {
+    root: PathBuf,
+    at: Instant,
+    bytes: (u64, u64),
+}
+
 pub struct Library {
     data_dir: PathBuf,
     rows: Mutex<HashMap<PathBuf, (FileVersion, Row)>>,
     v4: OnceLock<V4Stores>,
     /// Rises with every change that the files themselves do not show.
     changes: AtomicU64,
-    used: Mutex<Option<(PathBuf, Instant, u64)>>,
+    used: Mutex<Option<Used>>,
     /// Only one thread copies audio tracks out of a video at a time.
     copying_track: Mutex<()>,
 }
@@ -247,33 +254,51 @@ impl Library {
         Ok(())
     }
 
-    /// Bytes in all folders of ours. Counted again after half a minute or a change.
-    pub fn used_bytes(&self, root: &Path) -> u64 {
+    /// Bytes in all folders of ours, and bytes of recordings from before version 5, which do not
+    /// count towards the limit. Counted again after half a minute or a change.
+    pub fn used_bytes(&self, cfg: &StorageConfig, root: &Path) -> (u64, u64) {
         const KEEP: Duration = Duration::from_secs(30);
-        if let Some((of, at, used)) = &*self.used.lock() {
-            if of == root && at.elapsed() < KEEP {
-                return *used;
+        if let Some(last) = &*self.used.lock() {
+            if last.root == root && last.at.elapsed() < KEEP {
+                return last.bytes;
             }
         }
-        let used = COUNTED.iter().map(|dir| bytes_in(&root.join(dir))).sum();
-        *self.used.lock() = Some((root.to_path_buf(), Instant::now(), used));
-        used
+        let all: u64 = COUNTED.iter().map(|dir| bytes_in(&root.join(dir))).sum();
+        let videos = CLEARED.iter().flat_map(|dir| media_in(&root.join(dir)));
+        let before = videos
+            .filter(|(_, meta)| is_from_before(meta, cfg.keep_before_unix_ms))
+            .map(|(path, meta)| {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                meta.len() + bytes_in(&path.with_file_name(format!("{stem}_review")))
+            })
+            .sum();
+        let bytes = (all.saturating_sub(before), before);
+        *self.used.lock() = Some(Used {
+            root: root.to_path_buf(),
+            at: Instant::now(),
+            bytes,
+        });
+        bytes
     }
 
     /// Moves old sessions to the Recycle Bin, then the oldest files until the limit holds. Starred
-    /// ones and `keep` always stay.
+    /// ones, `keep` and what is from before version 5 always stay, and the latter takes no room
+    /// from new recordings.
     pub fn enforce_limits(&self, cfg: &StorageConfig, root: &Path, keep: Option<&Path>) -> usize {
         clear_v4_leftovers(&root.join("Sessions"));
         let mut files: Vec<(usize, SystemTime, PathBuf, u64)> = Vec::new();
         for (order, folder) in CLEARED.iter().enumerate() {
             for (path, meta) in media_in(&root.join(folder)) {
+                if is_from_before(&meta, cfg.keep_before_unix_ms) {
+                    continue;
+                }
                 let time = meta.modified().unwrap_or(UNIX_EPOCH);
                 files.push((order, time, path, meta.len()));
             }
         }
         files.sort();
         let limit = limit_bytes(cfg, root);
-        let mut used = self.used_bytes(root);
+        let (mut used, _) = self.used_bytes(cfg, root);
         let max_age = Duration::from_secs(u64::from(cfg.session_keep_days) * 86_400);
         let now = SystemTime::now();
         let mut removed = 0;
@@ -336,6 +361,13 @@ impl Library {
     }
 }
 
+/// A change gives a file a new time, and so does copying it to another drive, but not both.
+fn is_from_before(meta: &fs::Metadata, unix_ms_limit: i64) -> bool {
+    let times = [meta.modified().ok(), meta.created().ok()];
+    let oldest = times.into_iter().flatten().min();
+    unix_ms_limit > 0 && oldest.is_none_or(|time| (unix_ms(Some(time)) as i64) < unix_ms_limit)
+}
+
 /// The limit the user set, or a tenth of the free space, at least 20 GB.
 pub fn limit_bytes(cfg: &StorageConfig, root: &Path) -> u64 {
     if cfg.limit_gb > 0 {
@@ -394,9 +426,15 @@ fn clear_v4_leftovers(sessions: &Path) {
         let is_backup = path.to_string_lossy().ends_with(".mp4.bak");
         let changed = entry.metadata().and_then(|meta| meta.modified());
         let is_old = changed.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > OLD));
-        // Without the recording, this is the only copy.
-        if is_backup && is_old && path.with_extension("").exists() {
+        if !is_backup || !is_old {
+            continue;
+        }
+        let video = path.with_extension("");
+        if video.exists() {
             let _ = recycle(&path);
+        } else if let Err(err) = fs::rename(&path, &video) {
+            // It broke off in between, so this is the only copy.
+            warn!(path = %path.display(), error = %err, "Cannot bring this recording back");
         }
     }
 }
@@ -672,7 +710,8 @@ mod tests {
             library.thumb_path(&session, None),
             library.thumb_path(&session, Some(1.25))
         );
-        assert_eq!(library.used_bytes(&root), bytes_in(&root));
+        let cfg = StorageConfig::default();
+        assert_eq!(library.used_bytes(&cfg, &root), (bytes_in(&root), 0));
     }
 
     #[test]
@@ -706,6 +745,47 @@ mod tests {
         assert_eq!(limit_bytes(&cfg, dir.path()), 7 * GB);
         cfg.limit_gb = 0;
         assert!(limit_bytes(&cfg, dir.path()) >= 20 * GB);
+    }
+
+    #[test]
+    fn recordings_from_before_version_5_always_stay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = Library::new(dir.path().join("data"));
+        let age = |path: &Path, days: u64| {
+            let file = fs::File::options().write(true).open(path).expect("open");
+            let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+            file.set_modified(time).expect("time");
+        };
+        let old = [
+            video(dir.path(), "Sessions/old.mp4"),
+            video(dir.path(), "Clips/old.mp4"),
+            video(dir.path(), "Shared/old.mp4"),
+        ];
+        for path in &old {
+            age(path, 90);
+        }
+        // Version 4 stopped while it replaced this one.
+        let backup = dir.path().join("Sessions/cut.mp4.bak");
+        fs::write(&backup, "the only copy").expect("backup");
+        age(&backup, 90);
+
+        let updated = SystemTime::now() - Duration::from_secs(60 * 86_400);
+        let cfg = StorageConfig {
+            keep_before_unix_ms: unix_ms(Some(updated)) as i64,
+            ..StorageConfig::default()
+        };
+        assert_eq!(cfg.session_keep_days, 14);
+        assert_eq!(library.enforce_limits(&cfg, dir.path(), None), 0);
+        assert!(old.iter().all(|path| path.exists()));
+        let back = fs::read_to_string(dir.path().join("Sessions/cut.mp4")).expect("back");
+        assert_eq!((back.as_str(), backup.exists()), ("the only copy", false));
+
+        // Only the new one counts.
+        video(dir.path(), "Clips/new.mp4");
+        library.changed();
+        let (counted, before) = library.used_bytes(&cfg, dir.path());
+        assert_eq!(before, 3_013);
+        assert!((1_000..3_000).contains(&counted), "{counted}");
     }
 
     #[test]

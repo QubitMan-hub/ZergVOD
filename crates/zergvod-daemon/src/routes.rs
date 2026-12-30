@@ -319,6 +319,7 @@ impl Routes {
             _ => "idle",
         };
         let (keys, albion) = (&cfg.hotkeys, &cfg.albion);
+        let (used, from_before) = runtime.library.used_bytes(&cfg.storage, &root);
         json!({
             "v": runtime.library.version(&root),
             "select": runtime.select.lock().take(),
@@ -351,7 +352,8 @@ impl Routes {
                 "silver": albion.silver,
             },
             "storage": {
-                "used": runtime.library.used_bytes(&root),
+                "used": used,
+                "from_before": from_before,
                 "limit": limit_bytes(&cfg.storage, &root),
                 "free": free_disk_bytes(&root),
             },
