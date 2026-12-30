@@ -116,6 +116,8 @@ Write-Host "`n5. A newer download while ZergVOD records, and while it is only op
 $before = (Get-Process ZergVOD).Id
 Copy-Item $Exe $download
 (Get-Item $download).LastWriteTime = Get-Date
+# There is no Albion on this PC, so the main screen is recorded.
+$null = Send-ToZergVOD "config" @{ capture_target = @{ mode = "primary_monitor" } }
 $null = & $installed record start
 Start-Sleep 2
 Start-Process $download -Wait

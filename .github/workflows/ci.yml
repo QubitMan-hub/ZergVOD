@@ -59,6 +59,9 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $zergvod = "target\debug\ZergVOD.exe"
+          # There is no Albion on this PC, so the main screen is recorded.
+          $null = New-Item -ItemType Directory -Force "$env:APPDATA\ZergVOD"
+          '{ "version": 1, "capture_target": { "mode": "primary_monitor" } }' | Set-Content "$env:APPDATA\ZergVOD\config.json"
           Start-Process $zergvod --background
           for ($i = 0; $i -lt 60 -and !(Test-Path "$env:LOCALAPPDATA\ZergVOD\daemon.ipc.json"); $i++) { Start-Sleep -Milliseconds 500 }
           $clip = "$env:RUNNER_TEMP\ZergVOD_ci_rec.mp4"
