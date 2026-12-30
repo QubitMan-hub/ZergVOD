@@ -1,6 +1,8 @@
 //! What this PC can do, and the report that users paste when something does not work.
 
 use std::fs;
+#[cfg(not(target_os = "windows"))]
+use std::path::PathBuf;
 
 use parking_lot::Mutex;
 use zergvod_audio::default_backend as default_audio_backend;

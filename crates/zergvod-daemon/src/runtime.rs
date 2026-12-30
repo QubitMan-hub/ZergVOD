@@ -38,14 +38,15 @@ pub struct Paths {
 impl Paths {
     pub fn of_user() -> Self {
         #[cfg(target_os = "windows")]
-        let videos = {
+        let recordings = {
             use windows::Win32::UI::Shell::FOLDERID_Videos;
-            crate::desktop::win::known_folder(&FOLDERID_Videos).map(|dir| dir.join("ZergVOD"))
+            crate::desktop::win::known_folder(&FOLDERID_Videos)
+                .map_or_else(default_clips_dir, |dir| dir.join("ZergVOD"))
         };
         #[cfg(not(target_os = "windows"))]
-        let videos = None;
+        let recordings = default_clips_dir();
         Self {
-            recordings: videos.unwrap_or_else(default_clips_dir),
+            recordings,
             data: persistent_data_dir(),
             config: default_config_path(),
         }

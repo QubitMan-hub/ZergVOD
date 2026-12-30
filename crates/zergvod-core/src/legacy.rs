@@ -230,7 +230,7 @@ pub fn add_v4_details(video: &Path, sidecar: &mut ClipSidecar, stores: &V4Stores
         name.to_string_lossy().into_owned()
     };
     let key = name(video).to_lowercase();
-    sidecar.starred = stores.starred.contains(&key);
+    sidecar.starred |= stores.starred.contains(&key);
     if let Some((title, note)) = stores.notes.get(&key) {
         sidecar.title.clone_from(title);
         sidecar.note.clone_from(note);

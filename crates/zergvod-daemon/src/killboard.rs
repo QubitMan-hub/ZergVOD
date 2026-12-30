@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use zergvod_albion::watch::{poll_interval_secs, ClipPlan, DueEvent};
 use zergvod_albion::{analyzer, Albion, AlbionError};
 use zergvod_core::time::unix_ms_now;
-use zergvod_core::{AlbionConfig, RecorderState};
+use zergvod_core::{AlbionConfig, RecorderState, Review};
 use zergvod_export::{share, unique_sibling_path, ExportJob, ShareRequest};
 
 use crate::runtime::DaemonRuntime;
@@ -89,21 +89,33 @@ fn review(
 ) -> Result<Option<String>, String> {
     let sidecar = runtime.library.sidecar(video)?;
     let outcome = runtime.killboard.albion.review(cfg, &sidecar);
-    let mut outcome = outcome.map_err(|e| match e {
+    let outcome = outcome.map_err(|e| match e {
         AlbionError::NoPlayerName => "Set your character name in Settings first.".to_string(),
         e => format!("The review failed: {e}"),
     })?;
+    let (mut review, is_kept) = fuller(sidecar.review, outcome.review);
     // A transcript that the user made with another tool.
     if let Ok(srt) = fs::read_to_string(video.with_extension("srt")) {
-        analyzer::add_transcript(&mut outcome.review, &srt);
+        analyzer::add_transcript(&mut review, &srt);
     }
     runtime.library.change(video, |sidecar| {
-        sidecar.review = Some(outcome.review);
+        sidecar.review = Some(review);
         if cfg.battles {
             sidecar.battles = outcome.battles;
         }
     })?;
-    Ok(outcome.partial)
+    let kept =
+        || "The killboard no longer lists these fights, so this review was kept.".to_string();
+    Ok(outcome.partial.or_else(|| is_kept.then(kept)))
+}
+
+/// The killboard only lists the last fights, so a new review of an old recording finds fewer than
+/// the one before, or none. `true` if the one before stays.
+fn fuller(before: Option<Review>, new: Review) -> (Review, bool) {
+    match before {
+        Some(before) if before.fights.len() > new.fights.len() => (before, true),
+        _ => (new, false),
+    }
 }
 
 /// After a session: its review, then old recordings make room.
@@ -226,5 +238,27 @@ fn shrink(runtime: &DaemonRuntime, clip: &Path) -> Option<PathBuf> {
             warn!(error = %err, "The clip is too big for Discord");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zergvod_core::Fight;
+
+    #[test]
+    fn a_new_review_never_loses_fights() {
+        let review = |fights: usize| Review {
+            fights: vec![Fight::default(); fights],
+            ..Review::default()
+        };
+        let result = |before: Option<usize>, new: usize| {
+            let (kept, is_kept) = fuller(before.map(review), review(new));
+            (kept.fights.len(), is_kept)
+        };
+        assert_eq!(result(None, 0), (0, false));
+        assert_eq!(result(Some(2), 0), (2, true));
+        assert_eq!(result(Some(2), 2), (2, false));
+        assert_eq!(result(Some(1), 3), (3, false));
     }
 }

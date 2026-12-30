@@ -144,6 +144,13 @@ pub fn expected_asset_name(os: &str, arch: &str, version: &str) -> String {
     }
 }
 
+/// The first line of a signed manifest names its version, so that the files of an old release cannot
+/// be offered as a new one.
+fn is_manifest_of(manifest: &str, version: &str) -> bool {
+    let first = manifest.lines().next().unwrap_or_default();
+    first.trim() == format!("# ZergVOD {version}")
+}
+
 /// Parses a `SHA256SUMS.txt` manifest (`<64-hex>  <filename>`) and looks up `asset_name`.
 pub fn lookup_sha256_in_manifest(manifest: &str, asset_name: &str) -> Option<String> {
     for line in manifest.lines() {
@@ -666,6 +673,9 @@ pub fn download_verify_and_apply_update(
         return Err(UpdateError::NotSigned);
     }
     let manifest_text = String::from_utf8_lossy(&manifest_bytes);
+    if !is_manifest_of(&manifest_text, &report.latest_version) {
+        return Err(UpdateError::NotSigned);
+    }
     let expected_sha = lookup_sha256_in_manifest(&manifest_text, &asset_name)
         .ok_or_else(|| UpdateError::MissingDigest(asset_name.clone()))?;
 
@@ -939,6 +949,15 @@ fn curl_to_file(url: &str, dest: &Path) -> UpdateResult<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_manifest_belongs_to_one_version() {
+        let manifest = "# ZergVOD 5.0.1\r\nabc  ZergVOD.exe\r\n";
+        assert!(is_manifest_of(manifest, "5.0.1"));
+        assert!(!is_manifest_of(manifest, "5.0.10"));
+        assert!(!is_manifest_of("abc  ZergVOD.exe\n", "5.0.1"));
+        assert!(!is_manifest_of("", "5.0.1"));
+    }
 
     #[test]
     fn sha256_matches_nist_fips_180_4_test_vectors() {

@@ -7,6 +7,7 @@ use crate::{ExportError, ExportResult};
 
 /// Normalizes Windows verbatim paths (`\\?\C:\...` and `\\?\UNC\server\share\...`) for
 /// Shell/Explorer invocation without mangling UNC network shares.
+#[cfg(target_os = "windows")]
 pub fn normalize_windows_shell_path(raw: &str) -> String {
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")

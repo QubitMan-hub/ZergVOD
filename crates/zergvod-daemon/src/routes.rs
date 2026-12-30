@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -765,10 +764,11 @@ impl Routes {
     }
 
     /// Leaves time for the answer to reach the window.
+    #[cfg(target_os = "windows")]
     fn shut_down_soon(&self) {
         let runtime = Arc::clone(&self.runtime);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(std::time::Duration::from_millis(300));
             runtime.shutdown();
         });
     }

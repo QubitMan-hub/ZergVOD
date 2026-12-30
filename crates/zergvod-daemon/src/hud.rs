@@ -24,7 +24,7 @@ pub enum HudMode {
 }
 
 /// `4:05`, and from an hour on `1:04:05`.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn clock(secs: u64) -> String {
     let (h, m, s) = (secs / 3_600, secs / 60 % 60, secs % 60);
     if h > 0 {

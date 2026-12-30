@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -15,7 +16,7 @@ use zergvod_core::legacy::{add_v4_details, V4Stores};
 use zergvod_core::signature::decode_base64;
 use zergvod_core::{
     atomic_write_bytes, recording_journal_path, sidecar_path_for_clip, update_sidecar, ClipKind,
-    ClipSidecar, Sha256, StorageConfig,
+    ClipSidecar, CoreError, Sha256, StorageConfig,
 };
 use zergvod_export::{extract_audio_track, load_or_probe_sidecar, ExportJob};
 
@@ -88,10 +89,21 @@ impl Library {
     /// file and what version 4 left next to it, once.
     pub fn sidecar(&self, video: &Path) -> Result<ClipSidecar, String> {
         let path = sidecar_path_for_clip(video);
-        if let Ok(sidecar) = ClipSidecar::load(&path) {
-            return Ok(sidecar);
+        let mut damaged = false;
+        match ClipSidecar::load(&path) {
+            Ok(sidecar) => return Ok(sidecar),
+            Err(CoreError::Io(err)) if err.kind() == ErrorKind::NotFound => {}
+            // Held by another program for a moment. Writing a new one would lose the star.
+            Err(CoreError::Io(err)) => return Err(err.to_string()),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Damaged sidecar, kept aside");
+                damaged = true;
+                fs::rename(&path, path.with_extension("json.bad")).map_err(|e| e.to_string())?;
+            }
         }
         let mut sidecar = load_or_probe_sidecar(video).map_err(|e| e.to_string())?;
+        // It may have been starred.
+        sidecar.starred = damaged;
         let v4 = self.v4.get_or_init(|| V4Stores::load(&self.data_dir));
         add_v4_details(video, &mut sidecar, v4);
         // A read-only folder can still be watched.
@@ -661,6 +673,27 @@ mod tests {
             library.thumb_path(&session, Some(1.25))
         );
         assert_eq!(library.used_bytes(&root), bytes_in(&root));
+    }
+
+    #[test]
+    fn a_locked_or_damaged_sidecar_never_loses_a_star() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clip = dir.path().join("a.mp4");
+        fs::write(&clip, "x").expect("video");
+        let path = sidecar_path_for_clip(&clip);
+        let library = Library::new(dir.path().join("data"));
+
+        // A folder in its place cannot be read either, like a locked file.
+        fs::create_dir(&path).expect("folder");
+        library.sidecar(&clip).expect_err("locked");
+        assert!(path.is_dir());
+        fs::remove_dir(&path).expect("folder");
+
+        fs::write(&path, "{\"starred\": tr").expect("damaged");
+        // The video is no video, so nothing new can be written, but the old text is still there.
+        library.sidecar(&clip).expect_err("no video");
+        let aside = fs::read_to_string(path.with_extension("json.bad")).expect("aside");
+        assert_eq!(aside, "{\"starred\": tr");
     }
 
     #[test]

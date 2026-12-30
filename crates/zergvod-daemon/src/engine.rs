@@ -14,8 +14,7 @@ use zergvod_albion::activity;
 use zergvod_audio::default_backend as default_audio_backend;
 use zergvod_capture::{
     default_backend as default_capture_backend, desktop_picks_screen, find_albion_window,
-    looks_black, window_fills_screen, CaptureError, CaptureSessionConfig, CaptureTarget,
-    CapturedFrame,
+    looks_black, window_fills_screen, CaptureError, CaptureSessionConfig, CapturedFrame,
 };
 use zergvod_core::time::unix_ms_now;
 use zergvod_core::{
@@ -928,14 +927,15 @@ fn run_capture_session(
     let capture_mode = resolved.mode;
     let mut is_albion = resolved.is_albion;
     let window_id = resolved.window.as_ref().map(|w| w.id);
-    #[allow(unused_mut)]
-    let mut target = resolved.target;
-    let mut screen_mode = false;
+    let black = window_id.filter(|id| ctx.black_window.load(Ordering::Relaxed) == *id);
+    let screen_mode = black.is_some();
     #[cfg(target_os = "windows")]
-    if let Some(id) = window_id.filter(|id| ctx.black_window.load(Ordering::Relaxed) == *id) {
-        target = CaptureTarget::ScreenOfWindow(id);
-        screen_mode = true;
-    }
+    let target = black.map_or(
+        resolved.target,
+        zergvod_capture::CaptureTarget::ScreenOfWindow,
+    );
+    #[cfg(not(target_os = "windows"))]
+    let target = resolved.target;
     let fps = cfg.fps.clamp(15, 240);
 
     let mut stream = match cap_backend.start(CaptureSessionConfig {
