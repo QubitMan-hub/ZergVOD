@@ -583,7 +583,7 @@ $('#updGo').onclick = async () => {
 
 function showLive() {
   const recording = state.state === 'recording', holds = recording || state.state === 'buffering', saving = state.saving > 0;
-  $('#status').textContent = saving ? 'Saving...' : recording ? `Recording \u00b7 ${clock(state.elapsed_secs)}` : state.status;
+  $('#status').textContent = saving ? 'Saving...' : recording ? `Recording \u00b7 ${clock(state.elapsed_secs)}` : holds ? 'Ready for a clip' : state.status;
   $('#status').title = state.status;
   $('#dot').className = 'dot' + (recording ? ' rec' : holds ? ' live' : state.state === 'error' ? ' bad' : '');
   const keys = state.hotkeys || {}, rec = $('#recBtn'), clip = $('#clipBtn');

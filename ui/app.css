@@ -219,7 +219,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 /* The side: mark, what goes on, what to list */
 h1{display:flex;align-items:center;gap:10px}
 .mark{width:26px;height:26px;flex:none}
-.live{display:flex;align-items:center;gap:8px;margin:0 0 12px;min-height:30px;color:var(--muted);font-size:13px}
+div.live{display:flex;align-items:center;gap:8px;margin:0 0 12px;min-height:30px;color:var(--muted);font-size:13px}
 .live #status{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .btn.small{padding:3px 10px;font-size:13px;color:var(--fg);flex:none}
 #recBtn.on{color:var(--death);border-color:color-mix(in srgb,var(--death) 45%,var(--line))}
