@@ -1,44 +1,84 @@
-# Builds ZergVOD.exe on a clean Windows runner when a version tag (v1.2.3) on main is pushed, runs the
-# self-tests, signs the exe with the release key and publishes it with its SHA-256 and signature.
-# ZergVOD's updater installs only files signed by the key whose public half is pinned in src/Updater.cs.
-name: release
+# Builds ZergVOD for Windows, macOS and Linux when a version tag on main is pushed, signs the files with
+# the release key and publishes them as a prerelease. Nobody's ZergVOD sees that one yet. After trying
+# the update with it, `gh release edit v5.0.0 --prerelease=false --latest` offers it to everybody.
+name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to Cargo.toml version)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    runs-on: windows-latest
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-
-      - name: Only release commits that are on main
-        shell: powershell
+      - if: startsWith(github.ref, 'refs/tags/v')
         run: |
           git fetch origin main
-          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
-          if ($LASTEXITCODE -ne 0) { Write-Error "$env:GITHUB_REF_NAME is not on main: not releasing"; exit 1 }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_REF_NAME is not on main"; exit 1; }
+          test -s "docs/release-notes/$GITHUB_REF_NAME.md" || { echo "Release notes are missing"; exit 1; }
+          V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $V in Cargo.toml"
+            exit 1
+          fi
 
-      - name: Build
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
-
-      - name: Self-tests (no GPU needed)
+  build-windows:
+    name: Package Windows (Portable ZergVOD.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}".TrimStart('v') }
+          if (-not $v -or $v -eq "main") {
+            $v = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Build single portable ZergVOD.exe
+        run: cargo build --release --bin ZergVOD
+      - name: Smoke test ZergVOD.exe
+        shell: pwsh
+        run: |
+          # A fresh Windows has no Visual C++ runtime. ZergVOD must start there too.
+          $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/ZergVOD.exe"))
+          if ($exe -match "VCRUNTIME140") { throw "ZergVOD.exe needs the Visual C++ runtime" }
+          (& .\target\release\ZergVOD.exe --smoke | Out-Host)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (& .\target\release\ZergVOD.exe selftest | Out-Host)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Add the version number that ZergVOD 4 looks for
         shell: powershell
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'unit.txt'
-          $p = Start-Process bin\ZergVOD.exe -ArgumentList "--unit `"$out`"" -Wait -PassThru
-          Get-Content $out
-          if ($p.ExitCode -ne 0) { Write-Error "self-tests failed: not releasing"; exit 1 }
-
-      - name: Authenticode sign via SignPath (enabled once vars.SIGNPATH_ORG_ID & secrets.SIGNPATH_API_TOKEN are set)
-        id: signpath
+          packaging\windows\add_identity.ps1 -Exe target\release\ZergVOD.exe -Out dist\ZergVOD.exe -Version ${{ steps.ver.outputs.version }}
+          dist\ZergVOD.exe selftest | Out-Host
+          if ($LASTEXITCODE) { throw "It no longer runs" }
+      - name: Sign for Windows with SignPath, once that is set up
         if: ${{ vars.SIGNPATH_ORG_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v1
         with:
@@ -47,61 +87,184 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'zergvod' }}
           signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
           github-artifact-id: ''
-          input-artifact-path: bin/ZergVOD.exe
-          output-artifact-path: bin/ZergVOD.exe
+          input-artifact-path: dist/ZergVOD.exe
+          output-artifact-path: dist/ZergVOD.exe
           wait-for-completion: true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-windows
+          path: dist/*
 
-      - name: Sign
+  build-macos:
+    name: Package macOS (ZergVOD.dmg arm64 + x86_64)
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Determine release version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$V" ] || [ "$V" = "main" ]; then
+            V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build release ZergVOD binaries (arm64 + x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin ZergVOD
+          cargo build --release --target x86_64-apple-darwin --bin ZergVOD
+      - name: Smoke test ZergVOD x86_64 binary
+        run: |
+          ./target/x86_64-apple-darwin/release/ZergVOD --smoke
+          ./target/x86_64-apple-darwin/release/ZergVOD selftest
+      - name: Build ZergVOD.dmg (arm64 & x86_64 matching updater.rs)
+        run: |
+          chmod +x packaging/macos/build_dmg.sh
+          ./packaging/macos/build_dmg.sh target/aarch64-apple-darwin/release/ZergVOD "${{ steps.ver.outputs.version }}" arm64 dist
+          ./packaging/macos/build_dmg.sh target/x86_64-apple-darwin/release/ZergVOD "${{ steps.ver.outputs.version }}" x86_64 dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-macos
+          path: dist/*.dmg
+
+  test-macos-arm64:
+    name: Smoke test ZergVOD.dmg on an arm64 Mac
+    needs: build-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-macos
+      - run: |
+          hdiutil attach ZergVOD-*-macos-arm64.dmg -nobrowse -mountpoint /tmp/zergvod
+          /tmp/zergvod/ZergVOD.app/Contents/MacOS/ZergVOD --smoke
+          /tmp/zergvod/ZergVOD.app/Contents/MacOS/ZergVOD selftest
+
+  build-linux:
+    name: Package Linux (${{ matrix.arch }} ZergVOD.AppImage)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu here, so the files also run on older systems.
+          - arch: x86_64
+            runner: ubuntu-22.04
+            appimagetool_sha256: "46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            appimagetool_sha256: "04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Linux WebView & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.runner }}
+      - name: Determine release version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$V" ] || [ "$V" = "main" ]; then
+            V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build release ZergVOD
+        run: cargo build --release --bin ZergVOD
+      - name: Smoke test Linux binaries
+        run: |
+          ./target/release/ZergVOD --smoke
+          ./target/release/ZergVOD selftest
+      - name: Download SHA-256 pinned appimagetool 1.9.0 & build ZergVOD.AppImage
+        run: |
+          curl --proto =https --tlsv1.2 -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${{ matrix.arch }}.AppImage" \
+            -o /tmp/appimagetool
+          echo "${{ matrix.appimagetool_sha256 }}  /tmp/appimagetool" | sha256sum -c -
+          chmod +x /tmp/appimagetool
+          chmod +x packaging/linux/build_appimage.sh
+          APPIMAGETOOL=/tmp/appimagetool ./packaging/linux/build_appimage.sh \
+            target/release/ZergVOD \
+            "${{ steps.ver.outputs.version }}" \
+            "${{ matrix.arch }}" \
+            dist
+          tar -czf "dist/ZergVOD-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" \
+            -C target/release ZergVOD
+          rm -rf dist/ZergVOD.AppDir
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+
+  publish:
+    name: Generate SHA256SUMS & Publish Release
+    needs: [ci, version, build-windows, build-macos, build-linux, test-macos-arm64]
+    # GitHub cancels a Mac job when it has no free machine. The release then goes out without it, and
+    # "Re-run failed jobs" catches up later. A Mac job that really fails still stops this.
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.build-windows.result == 'success'
+      && needs.build-linux.result == 'success'
+      && needs.build-macos.result != 'failure'
+      && needs.test-macos-arm64.result != 'failure'
+      && needs.ci.result != 'failure'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+      # ZergVOD 4 checks ZergVOD.exe.sig, ZergVOD 5 checks SHA256SUMS.txt.sig and the version in there.
+      - name: Checksums and signatures
         shell: powershell
+        working-directory: release-files
         env:
           ZERGVOD_SIGNING_KEY: ${{ secrets.ZERGVOD_SIGNING_KEY }}
         run: |
-          if (-not $env:ZERGVOD_SIGNING_KEY) { Write-Error "the ZERGVOD_SIGNING_KEY secret is missing: not releasing"; exit 1 }
+          if (-not $env:ZERGVOD_SIGNING_KEY) { throw "The ZERGVOD_SIGNING_KEY secret is missing" }
+          $version = "${{ github.event.inputs.version }}"
+          if (-not $version) { $version = $env:GITHUB_REF_NAME.TrimStart('v') }
+          if ($version -notmatch '^\d') { $version = (Select-String -Path ..\Cargo.toml -Pattern '^version = "([^"]+)"')[0].Matches.Groups[1].Value }
+          $lines = Get-ChildItem -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" }
+          [IO.File]::WriteAllText("$pwd\SHA256SUMS.txt", ((@("# ZergVOD $version") + $lines) -join "`n") + "`n")
+          [IO.File]::WriteAllText("$pwd\ZergVOD.exe.sha256", (($lines -match '  ZergVOD\.exe$')[0]) + "`r`n")
           $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
           $rsa.PersistKeyInCsp = $false
-          # a secret set from Windows PowerShell can start with a byte-order mark: drop it and stray whitespace
+          # A secret set from PowerShell can begin with a byte-order mark.
           $rsa.FromXmlString($env:ZERGVOD_SIGNING_KEY.Trim([char]0xFEFF, [char]0x20, [char]0x0D, [char]0x0A, [char]0x09))
-          $sig = $rsa.SignData([IO.File]::ReadAllBytes("$pwd\bin\ZergVOD.exe"), 'SHA256')
-          [IO.File]::WriteAllText("$pwd\bin\ZergVOD.exe.sig", [Convert]::ToBase64String($sig))
-          $rsa.Dispose()
-          # the exe checks it against its own pinned key: catches a secret that doesn't match the app
-          $p = Start-Process bin\ZergVOD.exe -ArgumentList '--verify-signature bin\ZergVOD.exe bin\ZergVOD.exe.sig' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Write-Error "signature doesn't match the key pinned in the app: not releasing"; exit 1 }
-
-      - name: Checksum
-        id: sum
-        shell: powershell
-        run: |
-          $h = (Get-FileHash bin\ZergVOD.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$h  ZergVOD.exe" | Set-Content -Encoding ascii bin\ZergVOD.exe.sha256
-          "sha=$h" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
-          $kb = [math]::Round((Get-Item bin\ZergVOD.exe).Length / 1KB)
-          "size=$kb" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
-
-      - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ steps.sum.outputs.sha }}
-          SIZE: ${{ steps.sum.outputs.size }}
-          AUTHENTICODE_SIGNED: ${{ steps.signpath.outcome == 'success' && 'true' || 'false' }}
-        shell: pwsh
-        run: |
-          $prev = git describe --tags --abbrev=0 "$env:GITHUB_REF_NAME^" 2>$null
-          $changes = if ($prev) { (git log "$prev..$env:GITHUB_REF_NAME" --no-merges --pretty=format:"- %s") -join "`n" } else { "" }
-          $whatsNew = if ($changes) { "## What's new`n$changes`n`n" } else { "" }
-          $trustNote = if ($env:AUTHENTICODE_SIGNED -eq 'true') {
-            "Signed with a free open-source Authenticode certificate provided by [SignPath Foundation](https://signpath.org)."
-          } else {
-            "Windows may show ""Windows protected your PC"" the first time until Authenticode code signing via SignPath Foundation is enabled. Click **More info**, then **Run anyway**. See the README for details."
+          foreach ($file in "ZergVOD.exe", "SHA256SUMS.txt") {
+            $signature = $rsa.SignData([IO.File]::ReadAllBytes("$pwd\$file"), 'SHA256')
+            [IO.File]::WriteAllText("$pwd\$file.sig", [Convert]::ToBase64String($signature))
+            .\ZergVOD.exe --verify-signature $file "$file.sig" | Out-Host
+            if ($LASTEXITCODE) { throw "The secret does not match the key in the app" }
           }
-          $notes = @"
-          ${whatsNew}ZergVOD.exe ($env:SIZE KB) — single portable Windows 10/11 executable. On first run, click **Install FFmpeg (one click)** if you don't already have FFmpeg (no terminal or admin prompt needed), or run ``winget install Gyan.FFmpeg``.
-
-          SHA-256: ``$env:SHA``
-
-          Check your copy in PowerShell: ``Get-FileHash ZergVOD.exe``. ZergVOD.exe.sig is the release signature
-          the app's updater checks before installing.
-
-          $trustNote
-          "@
-          gh release create $env:GITHUB_REF_NAME bin/ZergVOD.exe bin/ZergVOD.exe.sha256 bin/ZergVOD.exe.sig --title "ZergVOD $env:GITHUB_REF_NAME" --notes $notes
+          $rsa.Dispose()
+          Get-Content SHA256SUMS.txt
+      - name: Upload everything as one bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: zergvod-release-bundle
+          path: release-files/*
+          overwrite: true
+      - name: Publish as a prerelease
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-files/* --prerelease --title "ZergVOD $GITHUB_REF_NAME" \
+            --notes-file "docs/release-notes/$GITHUB_REF_NAME.md" \
+          || gh release upload "$GITHUB_REF_NAME" release-files/* --clobber

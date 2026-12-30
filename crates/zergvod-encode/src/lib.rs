@@ -1,9 +1,10 @@
 use zergvod_capture::CapturedFrame;
-use zergvod_core::{EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
+use zergvod_core::{ConstantQuality, EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod quality;
 #[cfg(target_os = "windows")]
 pub mod win;
 
@@ -54,6 +55,8 @@ pub struct VideoEncoderConfig {
     pub fps_den: u32,
     pub codec: VideoCodec,
     pub bitrate_bps: u32,
+    /// `None` aims at the bitrate in every scene. So do Linux, macOS and encoders without this mode.
+    pub quality: Option<ConstantQuality>,
     pub keyframe_interval_secs: u32,
     pub hdr_mode: HdrMode,
 }

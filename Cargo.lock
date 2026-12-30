@@ -3543,7 +3543,6 @@ version = "5.0.0"
 dependencies = [
  "tracing-subscriber",
  "winresource",
- "zergvod-core",
  "zergvod-daemon",
  "zergvod-ui-shell",
 ]
@@ -3668,7 +3667,6 @@ dependencies = [
 name = "zergvod-ui-shell"
 version = "5.0.0"
 dependencies = [
- "parking_lot",
  "serde_json",
  "tao",
  "windows 0.61.3",

@@ -217,53 +217,6 @@ pub fn local_civil(unix_secs: i64) -> CivilTime {
     }
 }
 
-/// Finds the moment of a local date and time, such as the one in a recording's name.
-pub fn unix_secs_from_local(local: &CivilTime) -> i64 {
-    let wanted = unix_secs(local);
-    // The offset depends on the answer, so try once and correct. Twice covers a clock change.
-    let mut guess = wanted;
-    for _ in 0..2 {
-        guess += wanted - unix_secs(&local_civil(guess));
-    }
-    guess
-}
-
-/// Reads the `yyyy-MM-dd_HH-mm-ss` part of a recording's name.
-pub fn file_stamp_in(name: &str) -> Option<CivilTime> {
-    let bytes = name.as_bytes();
-    for start in 0..bytes.len().saturating_sub(18) {
-        let part = &bytes[start..start + 19];
-        let fits = part.iter().enumerate().all(|(i, c)| match i {
-            4 | 7 | 13 | 16 => *c == b'-',
-            10 => *c == b'_',
-            _ => c.is_ascii_digit(),
-        });
-        if !fits {
-            continue;
-        }
-        let num = |from: usize, to: usize| -> u32 {
-            part[from..to]
-                .iter()
-                .fold(0, |n, d| n * 10 + u32::from(d - b'0'))
-        };
-        let t = CivilTime {
-            year: i64::from(num(0, 4)),
-            month: num(5, 7),
-            day: num(8, 10),
-            hour: num(11, 13),
-            minute: num(14, 16),
-            second: num(17, 19),
-        };
-        let valid = (1..=12).contains(&t.month)
-            && (1..=31).contains(&t.day)
-            && t.hour < 24
-            && t.minute < 60
-            && t.second < 60;
-        return valid.then_some(t);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,20 +243,5 @@ mod tests {
         for bad in ["", "nope", "2026-13-01T00:00:00Z", "2026-12-28T06:30:25.Z"] {
             assert_eq!(parse_iso_utc(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn local_time_and_back() {
-        for secs in [1_798_439_425, 1_782_000_000] {
-            assert_eq!(unix_secs_from_local(&local_civil(secs)), secs);
-        }
-    }
-
-    #[test]
-    fn finds_the_date_in_a_recording_name() {
-        let t = file_stamp_in("Albion_2026-12-14_15-23-23_Kill_Bob_2").expect("stamp");
-        assert_eq!(t.file_stamp(), "2026-12-14_15-23-23");
-        assert_eq!(file_stamp_in("holiday"), None);
-        assert_eq!(file_stamp_in("Albion_2026-19-14_15-23-23"), None);
     }
 }

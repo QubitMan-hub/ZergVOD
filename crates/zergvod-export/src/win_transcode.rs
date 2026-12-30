@@ -20,14 +20,14 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer,
-    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    IMFVideoSampleAllocatorEx, MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-    MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_P010,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode, ICodecAPI,
+    IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
+    IMFSinkWriter, IMFSourceReader, IMFVideoSampleAllocatorEx, MF2DBuffer_LockFlags_Read,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateSourceReaderFromURL, MFCreateVideoSampleAllocatorEx, MFMediaType_Audio,
+    MFMediaType_Video, MFNominalRange_16_235, MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET, MF_E_SAMPLEALLOCATOR_EMPTY,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -712,6 +712,11 @@ impl Mp4Sink {
                 let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
+                // Small clips need every bit. The graphics card has the time to look longer.
+                if width * height * fps <= 1_280 * 720 * 60 {
+                    let slow = VARIANT::from(100u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &slow);
+                }
             }
             Ok::<u32, ExportError>(idx)
         };

@@ -15,7 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 tracing-subscriber.workspace = true
-zergvod-core.workspace = true
 zergvod-daemon = { path = "../zergvod-daemon" }
 zergvod-ui-shell = { path = "../zergvod-ui-shell" }
 

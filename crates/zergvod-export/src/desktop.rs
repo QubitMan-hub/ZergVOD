@@ -52,15 +52,6 @@ pub fn open_url(url: &str) -> ExportResult<()> {
     Ok(())
 }
 
-/// Opens a file with the program that the user chose for its kind.
-pub fn open_file(path: &Path) -> ExportResult<()> {
-    if !path.is_file() {
-        return Err(ExportError::Failed("This file is gone".into()));
-    }
-    open(path.as_os_str());
-    Ok(())
-}
-
 fn open(target: &std::ffi::OsStr) {
     #[cfg(target_os = "windows")]
     {

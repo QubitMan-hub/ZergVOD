@@ -13,9 +13,9 @@ use zergvod_capture::{
 };
 use zergvod_core::{
     inspect_mp4, repair_fmp4_in_place, sidecar_path_for_clip, write_fast_start_mp4,
-    write_fast_start_mp4_to_path, AudioTrackConfig, BitstreamFormat, CaptureModeKind, ClipSidecar,
-    EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind, VideoCodec,
-    VideoTrackConfig,
+    write_fast_start_mp4_to_path, AppConfig, AudioTrackConfig, BitstreamFormat, CaptureModeKind,
+    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind,
+    VideoCodec, VideoTrackConfig,
 };
 use zergvod_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 
@@ -228,13 +228,15 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
     };
 
     let (width, height) = stream.dimensions();
+    let defaults = AppConfig::default();
     let mut encoder = match enc_backend.create_encoder(VideoEncoderConfig {
         width,
         height,
         fps_num: 60,
         fps_den: 1,
         codec,
-        bitrate_bps: 16_000_000,
+        bitrate_bps: defaults.video_kbps(codec, width, height) * 1_000,
+        quality: defaults.constant_quality(codec),
         keyframe_interval_secs: 2,
         hdr_mode: HdrMode::ToneMapSdr,
     }) {

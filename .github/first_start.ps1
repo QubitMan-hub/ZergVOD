@@ -6,7 +6,7 @@ if (!$env:CI) { throw "This removes WebView2. Run it only on a throwaway PC." }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
 
 $download = "$HOME\Downloads\ZergVOD.exe"
-$installed = "$env:LOCALAPPDATA\ZergVOD\ZergVOD.exe"
+$installed = "$env:LOCALAPPDATA\Programs\ZergVOD\ZergVOD.exe"
 $config = "$env:APPDATA\ZergVOD\config.json"
 $shortcut = [Environment]::GetFolderPath("Desktop") + "\ZergVOD.lnk"
 $null = New-Item -ItemType Directory -Force $Pictures, "$HOME\Downloads"
@@ -46,8 +46,15 @@ function Stop-ZergVOD {
     Check "ZergVOD ended" (!(Get-Process ZergVOD -ErrorAction Ignore))
 }
 function Reset-ZergVOD {
-    Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ZergVOD", "$env:APPDATA\ZergVOD", $shortcut -ErrorAction Ignore
+    Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ZergVOD", "$env:APPDATA\ZergVOD", (Split-Path $installed), $shortcut -ErrorAction Ignore
     Copy-Item $Exe $download -Force
+}
+# What the page's buttons send.
+function Send-ToZergVOD($path, $body) {
+    $server = Get-Content "$env:LOCALAPPDATA\ZergVOD\daemon.ipc.json" | ConvertFrom-Json
+    $request = @{ Uri = "http://127.0.0.1:$($server.http_port)/api/$path"; Headers = @{ "X-ZergVOD-Token" = $server.token } }
+    if ($body) { $request += @{ Method = "Post"; ContentType = "application/json"; Body = ($body | ConvertTo-Json) } }
+    Invoke-RestMethod @request
 }
 
 Get-Process ZergVOD -ErrorAction Ignore | Stop-Process -Force
@@ -72,7 +79,7 @@ Start-Sleep 2
 Check "ZergVOD ended" (!(Get-Process ZergVOD -ErrorAction Ignore))
 Check "nothing is on the Desktop" (!(Test-Path $shortcut))
 
-Write-Host "`n2. Install"
+Write-Host "`n2. Install what is missing"
 Start-Process $download
 $setup = Find-Window "ZergVOD setup" 30
 $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -82,21 +89,30 @@ Save-Picture "2-installing"
 $window = Find-Window "ZergVOD" 300
 Check "ZergVOD's window opens after $([int]$clock.Elapsed.TotalSeconds) s" $window
 Start-Sleep 3
-Save-Picture "2-window"
+Save-Picture "2-welcome"
+Check "Microsoft's installer is gone" (!(Test-Path "$env:LOCALAPPDATA\ZergVOD\MicrosoftEdge*"))
+
+Write-Host "`n3. The welcome installs ZergVOD"
+$first = (Get-Process ZergVOD | Where-Object { $_.Path -eq $download }).Id
+$answer = Send-ToZergVOD "setup" @{ player_name = ""; server = "europe"; autostart = $false; install = $true }
+Check "it starts again from its own folder" $answer.restarts
+for ($i = 0; $i -lt 100 -and (Get-Process -Id $first -ErrorAction Ignore); $i++) { Start-Sleep -Milliseconds 200 }
+Check "ZergVOD's window opens" (Find-Window "ZergVOD" 30)
+Start-Sleep 3
+Save-Picture "3-installed"
 Check "it runs from its own folder" ((Get-Process ZergVOD).Path -notcontains $download)
 Check "ZergVOD is on the Desktop" (Test-Path $shortcut)
 $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
 Check "the icon starts the installed ZergVOD" ($target -eq $installed)
-Check "Microsoft's installer is gone" (!(Test-Path "$env:LOCALAPPDATA\ZergVOD\MicrosoftEdge*"))
 Stop-ZergVOD
 
-Write-Host "`n3. The Desktop icon"
+Write-Host "`n4. The Desktop icon"
 Remove-Item $download
 Start-Process $shortcut
 Check "ZergVOD's window opens" (Find-Window "ZergVOD" 30)
-Check "the setup does not ask again" (!(Find-Window "ZergVOD setup" 1))
+Check "nothing is asked again" (!(Find-Window "ZergVOD setup" 1))
 
-Write-Host "`n4. A newer download while ZergVOD records, and while it is only open"
+Write-Host "`n5. A newer download while ZergVOD records, and while it is only open"
 $before = (Get-Process ZergVOD).Id
 Copy-Item $Exe $download
 (Get-Item $download).LastWriteTime = Get-Date
@@ -112,21 +128,6 @@ Check "the old ZergVOD ended" (!(Get-Process -Id $before -ErrorAction Ignore))
 Check "ZergVOD's window opens" (Find-Window "ZergVOD" 30)
 Check "the installed ZergVOD is the new one" ((Get-Item $installed).LastWriteTime -eq (Get-Item $download).LastWriteTime)
 Check "it runs from its own folder" ((Get-Process ZergVOD).Path -notcontains $download)
-Stop-ZergVOD
-
-Write-Host "`n5. A PC that misses nothing, without the Desktop icon"
-Reset-ZergVOD
-Start-Process $download
-$setup = Find-Window "ZergVOD setup" 30
-Check "the setup opens" $setup
-Save-Picture "5-setup"
-Get-Text $setup
-Check "it does not name WebView2" ((Get-Text $setup) -notmatch "WebView2")
-(Use-Part $setup "Add ZergVOD to the Desktop" ([System.Windows.Automation.TogglePattern])).Toggle()
-Press $setup "Start ZergVOD"
-Check "ZergVOD's window opens" (Find-Window "ZergVOD" 30)
-Check "nothing is on the Desktop" (!(Test-Path $shortcut))
-Check "ZergVOD's window does not ask again" ((Get-Content $config | ConvertFrom-Json).desktop_shortcut_prompt_dismissed)
 Stop-ZergVOD
 
 Write-Host "`n6. A start with Windows never asks"

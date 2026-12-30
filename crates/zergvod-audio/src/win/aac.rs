@@ -34,7 +34,7 @@ fn ensure_mf_started() -> AudioResult<()> {
     }
 }
 
-/// In-process Windows Media Foundation AAC-LC encoder (zero external FFmpeg required).
+/// In-process Windows Media Foundation AAC-LC encoder.
 ///
 /// Consumes interleaved 48 kHz stereo `f32` PCM frames, converts cleanly to 16-bit PCM for the
 /// OS AAC MFT, and emits raw AAC-LC access units tagged with exact PTS/duration for MP4 muxing.

@@ -39,6 +39,15 @@ pub enum PixelFormat {
     Rgb10A2Unorm,
 }
 
+/// The same picture quality in every scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstantQuality {
+    /// From 16 to 51, less is better. Six steps halve the data.
+    pub quantizer: u32,
+    /// Lets the graphics card look longer for the best way to store a picture.
+    pub slow: bool,
+}
+
 /// Source color space detected from compositor/swapchain metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ColorSpace {

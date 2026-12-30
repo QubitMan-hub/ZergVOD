@@ -9,35 +9,38 @@ use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_10, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_10, CODECAPI_AVEncCommonLowLatency,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
-    IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT2020,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_2084, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT709, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput,
+    METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSampleExtension_CleanPoint, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT2020, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_2084, MFVideoTransFunc_709, MFVideoTransferMatrix_BT2020_10,
+    MFVideoTransferMatrix_BT709, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
 use zergvod_capture::win::WinGpuFrame;
 use zergvod_capture::{CapturedFrame, FrameSurface};
 use zergvod_core::{
-    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec,
-    VideoTrackConfig,
+    split_annex_b_nals, BitstreamFormat, ColorSpace, ConstantQuality, EncodedPacket, HdrMode,
+    MediaKind, VideoCodec, VideoTrackConfig,
 };
+
+use crate::quality::QualityGovernor;
 
 use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter};
 use super::probe::{
@@ -82,6 +85,9 @@ impl Drop for MftShutdown {
 /// Pictures that can wait in the encoder, until one proves that it needs more.
 const USUAL_IN_FLIGHT: usize = 7;
 
+/// Pixels per second of 1080p at 60 fps. Laptop graphics cannot do more in the slow mode.
+const SLOW_MODE_PIXELS: u64 = 1_920 * 1_088 * 60;
+
 /// More pictures than any encoder looks ahead. A driver that still returns nothing is stuck.
 const MAX_IN_FLIGHT: usize = 35;
 
@@ -110,6 +116,8 @@ struct ActiveMftPipeline {
     pending_need_inputs: u32,
     is_async: bool,
     using_10bit_p010: bool,
+    /// Only while the encoder records with a constant quality.
+    governor: Option<QualityGovernor>,
     input_stream_id: u32,
     output_stream_id: u32,
     last_output_pts_us: Option<i64>,
@@ -563,17 +571,33 @@ impl WinMfVideoEncoder {
 
         // No B-frames, so packets come out in display order, and regular IDR keyframes.
         let codec_api = transform.cast::<ICodecAPI>().ok();
+        let mut governor = None;
         if let Some(api) = &codec_api {
             let gop_frames = (self.config.fps_num.max(1) / self.config.fps_den.max(1))
                 .saturating_mul(self.config.keyframe_interval_secs.max(1))
                 .max(15);
+            if let Some(quality) = self.config.quality {
+                let pixels = u64::from(out_w) * u64::from(out_h) * u64::from(self.config.fps_num);
+                if quality.slow && pixels <= SLOW_MODE_PIXELS * u64::from(self.config.fps_den) {
+                    set_codec_u32(api, &CODECAPI_AVEncCommonQualityVsSpeed, 100);
+                }
+                if use_hardware_d3d && !using_10bit_p010 && set_constant_quality(api, quality) {
+                    governor = Some(QualityGovernor::new(
+                        quality.quantizer,
+                        self.config.bitrate_bps,
+                        f64::from(self.config.fps_num) / f64::from(self.config.fps_den.max(1)),
+                    ));
+                }
+            }
             // Constant bitrate pads a still picture with 10 times the data it needs, all of it in
             // the replay memory. In motion both score the same, and peaks give scene cuts room.
-            if !set_codec_u32(
-                api,
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-            ) {
+            if governor.is_none()
+                && !set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                )
+            {
                 set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonRateControlMode,
@@ -681,6 +705,7 @@ impl WinMfVideoEncoder {
             pending_need_inputs: 0,
             is_async,
             using_10bit_p010,
+            governor,
             input_stream_id,
             output_stream_id,
             last_output_pts_us: None,
@@ -977,6 +1002,14 @@ impl VideoEncoder for WinMfVideoEncoder {
         for pkt in &emitted {
             if pkt.is_keyframe && self.track_config.sps.is_empty() {
                 extract_param_sets_into_config(codec, &pkt.data, &mut self.track_config);
+            }
+        }
+        if let (Some(governor), Some(api)) = (&mut pipe.governor, &pipe.codec_api) {
+            for quantizer in emitted
+                .iter()
+                .filter_map(|pkt| governor.add(pkt.data.len()))
+            {
+                set_quantizer(api, quantizer);
             }
         }
 
@@ -1382,6 +1415,21 @@ fn set_codec_u32(api: &ICodecAPI, key: &GUID, val: u32) -> bool {
     unsafe { api.SetValue(key, &v) }.is_ok()
 }
 
+/// `false` if the encoder keeps to its bitrate.
+fn set_constant_quality(api: &ICodecAPI, quality: ConstantQuality) -> bool {
+    let mode = eAVEncCommonRateControlMode_Quality.0 as u32;
+    set_codec_u32(api, &CODECAPI_AVEncCommonRateControlMode, mode)
+        && unsafe { api.GetValue(&CODECAPI_AVEncCommonRateControlMode) }
+            .is_ok_and(|now| u32::try_from(&now).is_ok_and(|now| now == mode))
+        && set_quantizer(api, quality.quantizer)
+}
+
+fn set_quantizer(api: &ICodecAPI, quantizer: u32) -> bool {
+    // One value each for all pictures, keyframes, pictures in between, and B-frames.
+    let v = VARIANT::from(u64::from(quantizer) * 0x0001_0001_0001_0001);
+    unsafe { api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &v) }.is_ok()
+}
+
 fn set_codec_bool(api: &ICodecAPI, key: &GUID, val: bool) {
     let v = VARIANT::from(val);
     let _ = unsafe { api.SetValue(key, &v) };
@@ -1525,6 +1573,7 @@ mod tests {
             fps_den: 1,
             codec: VideoCodec::H264,
             bitrate_bps: 1_500_000,
+            quality: None,
             keyframe_interval_secs: 1,
             hdr_mode: HdrMode::ToneMapSdr,
         })

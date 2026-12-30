@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::codec::{HdrMode, VideoCodec};
+use crate::codec::{ConstantQuality, HdrMode, VideoCodec};
 use crate::error::CoreResult;
 
 /// Current configuration schema version (corrupt configs reset directly to this).
@@ -61,6 +61,22 @@ impl VideoQuality {
             Self::Balanced => 0.6,
             Self::High => 1.0,
             Self::Ultra => 1.5,
+        }
+    }
+
+    /// Scores in a big Albion fight at 1080p60, where 95 of 100 looks like the game itself: 91, 94
+    /// and 96 (VMAF).
+    fn constant(self, codec: VideoCodec) -> ConstantQuality {
+        let (quantizer, slow) = match self {
+            Self::Balanced => (26, false),
+            Self::High => (22, false),
+            Self::Ultra => (20, true),
+        };
+        // HEVC scores the same two steps higher, with a third less data.
+        let hevc = if codec == VideoCodec::Hevc { 2 } else { 0 };
+        ConstantQuality {
+            quantizer: quantizer + hevc,
+            slow,
         }
     }
 }
@@ -497,6 +513,12 @@ impl AppConfig {
         };
         let factor = self.video_quality.bitrate_factor();
         ((base * factor * size * speed) as u32).clamp(4_000, 120_000)
+    }
+
+    /// `None` if the user chose a bitrate. AV1 counts its quantizer in another way on every card.
+    pub fn constant_quality(&self, codec: VideoCodec) -> Option<ConstantQuality> {
+        let automatic = self.video_bitrate_kbps == 0 && codec != VideoCodec::Av1;
+        automatic.then(|| self.video_quality.constant(codec))
     }
 }
 

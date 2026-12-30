@@ -19,8 +19,8 @@ pub mod updater;
 
 pub use clock::shared_monotonic_us;
 pub use codec::{
-    AudioCodec, AudioTrackConfig, ColorSpace, HdrMode, PixelFormat, VideoCodec, VideoTrackConfig,
-    FULL_MIX_TRACK_NAME,
+    AudioCodec, AudioTrackConfig, ColorSpace, ConstantQuality, HdrMode, PixelFormat, VideoCodec,
+    VideoTrackConfig, FULL_MIX_TRACK_NAME,
 };
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,

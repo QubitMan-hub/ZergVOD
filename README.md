@@ -4,30 +4,46 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe"><img src="docs/brand/download.png" alt="Download ZergVOD for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v4.1.0</a></b> &middot; Windows 10/11 (64-bit) &middot; ~600 KB single exe &middot; Steam, Native &amp; Epic</sub><br>
-  <sub><a href="https://youtu.be/1OVthujn9Us"><b>Watch the 60s demo on YouTube</b></a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/ZergVOD/releases/latest">v5.0.0</a></b> &middot; Windows 10/11 (64-bit) &middot; ~5 MB single exe &middot; Steam, Native &amp; Epic &middot; <a href="https://github.com/QubitMan-hub/ZergVOD/releases">macOS &amp; Linux previews</a></sub><br>
+  <sub><a href="https://youtu.be/1OVthujn9Us"><b>Watch the 60s demo on YouTube</b></a> (recorded with version 4) &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
-Got tired of heavy recorders turning 50-man ZvZ claps into PowerPoints and eating my SSD alive, so I built **ZergVOD**. It sits silently in your tray at ~0.01% CPU until you hit **Alt+F9**, dumps the last 2 minutes with **Alt+F10**, and pulls your kills and deaths straight from the public Albion killboard for fast VOD review and Discord clips.
+Got tired of heavy recorders turning 50-man ZvZ claps into PowerPoints and eating my SSD alive, so I built **ZergVOD**. It sits silently in your tray at 0% CPU until Albion opens, dumps the last 2 minutes with **Alt+F10**, records whole sessions with **Alt+F9**, and pulls your kills and deaths straight from the public Albion killboard for fast VOD review and Discord clips.
+
+**New in version 5:** rebuilt from the ground up in Rust. No FFmpeg to install, less than half the CPU, and one calm dark window. Coming from version 4? Press **Update now** in the app. Your settings, recordings, stars and notes stay.
 
 ## Highlights
 
-- **~570 KB single `.exe`:** ~4% CPU while recording 60 fps on your GPU (NVENC, Intel Quick Sync, AMD AMF). Works in Windowed, Borderless, and Exclusive Fullscreen.
-- **In-RAM replay buffer:** Keeps the rolling 2-minute buffer in RAM (~120 MB) instead of hammering your SSD. **Alt+F10** saves a clip in under a second, **Alt+F8** drops a marker.
-- **5 separate audio tracks + live Mixer:** Splits Mix, Albion, Discord, TeamSpeak, and Mic so you can turn down a loud shot-caller during playback, plus a caller waveform that flags loud engage spikes.
-- **1-click Discord, Regear Proof & YouTube Upload:** Export any death as a `<10 MB` Regear Proof clip, press **`C`** for an instant 30s Discord clip, or press **`Y`** for 1-click YouTube upload (auto-generates `0:00` YouTube chapters from your kills, deaths, and markers + lossless trim).
-- **Fullscreen VOD review & Multi-POV:** Smooth `Ctrl+Scroll` / pinch zoom (up to 400%), fullscreen **`D`** drawing tools (freehand pen, arrows, bomb zones, roles), `,`/`.` frame step, and **Compare** for synced side-by-side teammate POVs.
-- **100% Fair Play:** Never reads memory, touches packets, injects, or draws over Albion. Uses standard Windows capture + public killboard API after the fight.
+- **One small `.exe`, nothing to install:** Your graphics card does the recording (NVENC, Intel Quick Sync, AMD AMF), and the picture never leaves it. Works in Windowed, Fullscreen Window and exclusive Fullscreen.
+- **Replay buffer in RAM:** The last 2 minutes stay in memory, with 0 bytes written to your SSD. **Alt+F10** saves them in a blink, **Alt+F8** drops a marker.
+- **Every voice on its own track:** Albion, Discord, TeamSpeak and your mic next to the full mix. Turn down a loud shot-caller while you watch, or leave a voice out of the clip you share. Loud engage calls show up on the timeline.
+- **Your fights, found for you:** Every kill and death with both builds, item power, silver value, fight size and a short verdict. Jump to any of them with one click.
+- **Share in seconds:** **Regear Proof** makes a stamped clip of a death under 10 MB. **`C`** copies a 30 s clip for Discord. **Share** trims without quality loss and makes 9:16 clips, GIFs and YouTube uploads with `0:00` chapters from your fights.
+- **Made for callers:** Draw arrows, bomb zones and roles on the video, zoom in up to 400%, step frame by frame, and watch a teammate's recording in sync next to yours.
+- **100% Fair Play:** Never reads memory, touches packets, injects, or draws over Albion. Uses standard Windows capture and the public killboard after the fight.
 
 ## Quick setup
 
 1. Grab [ZergVOD.exe](https://github.com/QubitMan-hub/ZergVOD/releases/latest/download/ZergVOD.exe) and run it *(if Windows SmartScreen pops up, click **More info > Run anyway**)*.
-2. Click **Install FFmpeg (one click)** if you don't have FFmpeg yet, enter your Albion name + server, and hit **Start**.
-3. Open Albion and press **Alt+F9** to record or **Alt+F10** to clip. Open **ZergVOD** from your Desktop anytime to watch, draw, and share.
+2. Enter your Albion name and server, and hit **Start**.
+3. Open Albion. **Alt+F10** saves the last 2 minutes, **Alt+F9** starts and stops a session. Open **ZergVOD** from your Desktop or the tray to watch, draw and share.
 
-> **Headset tip:** If Albion audio sounds muffled on a Bluetooth or USB headset while recording, set **Settings > Recording > Advanced > Microphone** to your PC mic or **None**.
+> **Headset tip:** If Albion sounds muffled on a Bluetooth headset while recording, set **Settings > Sound > Microphone** to your PC mic or **Off**.
 
 Need every setting, hotkey, or build steps? Check the [Field guide](docs/GUIDE.md).
+
+## Measured footprint
+
+On a 4-core i5-1135G7 laptop with Intel Iris Xe graphics, Windows 11, 1920x1080 at 60 fps. CPU is of the whole processor.
+
+| | ZergVOD 5 |
+| :--- | :--- |
+| **Waiting in the tray** | `0.00%` CPU, `2.5 MB` RAM |
+| **Replay on, all sound tracks** | `3 to 4%` CPU, about `220 MB` RAM plus the clip itself (up to `600 MB` in nonstop action) |
+| **SSD writes with replay on** | `0 bytes` |
+| **Saving a clip** | `0.1 s` for the last 10 seconds, about `1 s` for all 2 minutes |
+| **30 s clip under 10 MB for Discord** | about `7 s` |
+| **Window closed** | `0 MB`, the page only exists while it is open |
 
 ## Credits & Testing
 

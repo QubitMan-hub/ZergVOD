@@ -171,25 +171,6 @@ impl ClipSidecar {
         chapters
     }
 
-    /// Formats the chapters into YouTube-compatible `0:00` lines.
-    pub fn to_youtube_chapters(&self) -> String {
-        let mut lines = Vec::new();
-        for chapter in self.chapters() {
-            let secs = chapter.t as u64;
-            let (h, m, s) = (secs / 3_600, secs / 60 % 60, secs % 60);
-            let at = if h > 0 {
-                format!("{h}:{m:02}:{s:02}")
-            } else {
-                format!("{m}:{s:02}")
-            };
-            lines.push(format!("{at} {}", chapter.title));
-        }
-        if lines.is_empty() {
-            lines.push("0:00 Start".to_string());
-        }
-        lines.join("\n")
-    }
-
     /// What is known about a copy that has only these `parts` of the recording, one after the other,
     /// each from and to a millisecond.
     pub fn of_parts(&self, clip_file: impl Into<String>, parts: &[(u64, u64)]) -> Self {
@@ -349,9 +330,18 @@ mod tests {
         assert_eq!(loaded.version, CURRENT_SIDECAR_VERSION);
         assert_eq!(loaded.markers.len(), 2);
         assert_eq!(loaded.markers[0].t_ms, 12_000);
+        let chapters: Vec<_> = loaded
+            .chapters()
+            .into_iter()
+            .map(|c| (c.t, c.title))
+            .collect();
         assert_eq!(
-            loaded.to_youtube_chapters(),
-            "0:00 Start\n0:12 Marker 1\n0:45 Big play"
+            chapters,
+            [
+                (0.0, "Start".into()),
+                (12.0, "Marker 1".into()),
+                (45.0, "Big play".into())
+            ]
         );
 
         let renamed = update_sidecar(&clip, |sc| sc.title = "Castle".into()).expect("update");

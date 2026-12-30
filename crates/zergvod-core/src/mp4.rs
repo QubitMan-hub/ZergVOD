@@ -206,7 +206,7 @@ struct PreparedAudioTrack<'a> {
 }
 
 /// Writes a spec-compliant Fast-Start (`ftyp` -> `moov` -> `mdat`) ISO BMFF MP4 file directly
-/// from encoded packets in RAM, with 64-bit `co64` offsets and zero external FFmpeg dependency.
+/// from encoded packets in RAM, with 64-bit `co64` offsets.
 pub fn write_fast_start_mp4_to_path(
     path: &Path,
     video_cfg: &VideoTrackConfig,
@@ -542,7 +542,7 @@ fn us_to_ticks(us: u64, timescale: u32) -> u64 {
     ((u128::from(us) * u128::from(timescale) + 500_000u128) / 1_000_000u128) as u64
 }
 
-fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = (8 + payload.len()) as u32;
     let mut buf = Vec::with_capacity(8 + payload.len());
     buf.extend_from_slice(&total.to_be_bytes());
@@ -551,7 +551,7 @@ fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn wrap_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn wrap_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
     let total = (12 + payload.len()) as u32;
     let mut buf = Vec::with_capacity(12 + payload.len());
     buf.extend_from_slice(&total.to_be_bytes());

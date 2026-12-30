@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use thiserror::Error;
 
 pub use desktop::{
-    copy_file_to_clipboard, copy_text_to_clipboard, open_file, open_url, reveal_in_file_manager,
+    copy_file_to_clipboard, copy_text_to_clipboard, open_url, reveal_in_file_manager,
 };
 pub use recover::recover_v4_session;
 pub use share::{

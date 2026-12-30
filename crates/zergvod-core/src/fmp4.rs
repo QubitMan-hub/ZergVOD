@@ -9,7 +9,7 @@ use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::mp4::{
     build_audio_sample_entry, build_video_sample_entry, fill_av1_config, video_sample_nals,
-    video_sample_ticks, write_samples, SampleData,
+    video_sample_ticks, wrap_box, wrap_full_box, write_samples, SampleData,
 };
 use crate::packet::{EncodedPacket, MediaKind};
 
@@ -817,26 +817,6 @@ fn patch_moov_durations_in_buf(buf: &mut [u8], total_ticks: u64, changed: &mut b
         }
         pos += size;
     }
-}
-
-fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let total = (8 + payload.len()) as u32;
-    let mut b = Vec::with_capacity(8 + payload.len());
-    b.extend_from_slice(&total.to_be_bytes());
-    b.extend_from_slice(fourcc);
-    b.extend_from_slice(payload);
-    b
-}
-
-fn wrap_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
-    let total = (12 + payload.len()) as u32;
-    let mut b = Vec::with_capacity(12 + payload.len());
-    b.extend_from_slice(&total.to_be_bytes());
-    b.extend_from_slice(fourcc);
-    let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
-    b.extend_from_slice(&vf.to_be_bytes());
-    b.extend_from_slice(payload);
-    b
 }
 
 fn build_fmp4_ftyp(codec: VideoCodec) -> Vec<u8> {

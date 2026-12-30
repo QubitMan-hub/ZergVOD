@@ -30,8 +30,10 @@ const Settings = (() => {
 
   // ---- Pages ----
   function recording() {
-    const kbps = state.kbps || 20000, sound = 4 * cfg.audio.bitrate_kbps, perHour = (kbps + sound) * 3600 / 8 / 1e6;
-    const ram = Math.min(cfg.replay_max_ram_mb, Math.round((kbps + sound) * (cfg.replay_duration_secs + 5) / 8 / 1024));
+    const kbps = state.kbps || 20000, sound = 4 * cfg.audio.bitrate_kbps, secs = cfg.replay_duration_secs + 5;
+    // Long fights stay a fifth above the bitrate, short ones take 20 seconds of it more. Same as replay_ring_mb().
+    const perHour = (kbps * 1.2 + sound) * 3600 / 8 / 1e6;
+    const ram = Math.min(cfg.replay_max_ram_mb, Math.round((kbps * (secs * 1.2 + 20) + sound * secs) / 8 / 1024 + 8));
     const has = codec => !probe || probe.encoders.some(e => e.codec === codec), format = (codec, text) => [codec, text + (has(codec) ? '' : ' (not on this PC)'), !has(codec)];
     const hdr = probe && probe.monitors.some(m => m.is_hdr), auto = cfg.capture_target.mode === 'auto_albion', fixed = cfg.video_bitrate_kbps;
     const st = state.storage || {}, limits = [20, 50, 100, 200, 500, 1000].map(n => [n, `${n} GB`]);

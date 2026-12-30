@@ -22,6 +22,7 @@ use zergvod_core::{
     ClipKind, EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind,
     RecorderState, TimelineMarker, VideoCodec,
 };
+use zergvod_encode::quality::QualityGovernor;
 use zergvod_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 
 use crate::audio_rig::{audio_bitrate_kbps, AudioRig};
@@ -59,9 +60,6 @@ pub struct LiveEngineStatus {
     /// Clips and recordings that are still being written.
     #[serde(default)]
     pub pending_saves: usize,
-    /// When the running recording began.
-    #[serde(default)]
-    pub session_start_unix_ms: Option<i64>,
 }
 
 impl Default for LiveEngineStatus {
@@ -81,7 +79,6 @@ impl Default for LiveEngineStatus {
             target_is_albion: false,
             note: None,
             pending_saves: 0,
-            session_start_unix_ms: None,
         }
     }
 }
@@ -828,7 +825,7 @@ impl Pace {
 }
 
 const SCREEN_MODE_NOTE: &str = "Albion is in exclusive fullscreen, so ZergVOD is recording the screen. Other windows are blacked out when you alt-tab.";
-const BLACK_PICTURE_NOTE: &str = "The picture is black in exclusive fullscreen. Turn on \"Record the screen in exclusive fullscreen\" in Settings, or use Windowed Fullscreen.";
+const BLACK_PICTURE_NOTE: &str = "Albion gives a black picture in exclusive fullscreen. Choose Fullscreen Window in the game, or record the main screen instead.";
 
 /// How many looks in a row, one every second, must find a black picture.
 const BLACK_CHECKS: u32 = 10;
@@ -893,13 +890,13 @@ fn ring_secs(cfg: &AppConfig) -> u32 {
 
 /// Memory for the whole replay length at the chosen quality, up to the user's limit.
 fn replay_ring_mb(cfg: &AppConfig, video_kbps: u32, audio_tracks: usize) -> u32 {
-    let kbps = u64::from(video_kbps) + u64::from(audio_bitrate_kbps(cfg)) * audio_tracks as u64;
-    // The ring keeps 5 extra seconds. Encoders overshoot their bitrate by up to a fifth.
-    let secs = u64::from(ring_secs(cfg)) + 5;
-    let needed_mb = kbps * secs * 6 / 5 / 8 / 1024 + 8;
-    u32::try_from(needed_mb)
-        .unwrap_or(u32::MAX)
-        .min(cfg.replay_max_ram_mb)
+    // The ring keeps 5 extra seconds.
+    let secs = f64::from(ring_secs(cfg)) + 5.0;
+    let audio = f64::from(audio_bitrate_kbps(cfg)) * audio_tracks as f64 * secs;
+    let video =
+        f64::from(video_kbps) * (secs * QualityGovernor::LONG_TERM + QualityGovernor::SAVED_SECS);
+    let needed_mb = (audio + video) / 8.0 / 1_024.0 + 8.0;
+    (needed_mb as u32).min(cfg.replay_max_ram_mb)
 }
 
 /// One run of capture, from opening the screen or window until it ends.
@@ -969,6 +966,7 @@ fn run_capture_session(
                 fps_den: 1,
                 codec,
                 bitrate_bps: cfg.video_kbps(codec, width, height) * 1_000,
+                quality: cfg.constant_quality(codec),
                 keyframe_interval_secs: cfg.keyframe_interval_secs.clamp(1, 5),
                 // Windows looks at every frame. Elsewhere the clip gets its colours here, and must
                 // not say HDR when the screen is not.
@@ -1158,7 +1156,6 @@ fn run_capture_session(
                                 st.active_output_path = Some(path.display().to_string());
                                 st.markers_in_session = 0;
                                 st.last_error = None;
-                                st.session_start_unix_ms = Some(unix_ms_now());
                             });
                             request.answer(Ok(path));
                         }
@@ -1336,7 +1333,6 @@ fn run_capture_session(
                 st.active_output_path = None;
                 st.markers_in_session = 0;
                 st.last_error = None;
-                st.session_start_unix_ms = None;
             });
             let extras = extras(&audio, rec.first_pts_us.unwrap_or(0), last_out);
             let reply = rec.stopping.map(|(_, reply)| reply);
@@ -1368,7 +1364,6 @@ fn run_capture_session(
                     st.active_output_path = None;
                     st.markers_in_session = 0;
                     st.last_error = Some(reason);
-                    st.session_start_unix_ms = None;
                 });
                 ctx.notify();
             }

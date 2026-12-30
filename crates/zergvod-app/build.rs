@@ -21,7 +21,7 @@ fn main() {
             }
         }
 
-        let icon_path = "../../src/app.ico";
+        let icon_path = "../../assets/icons/zergvod.ico";
         println!("cargo:rerun-if-changed={icon_path}");
 
         let mut res = winresource::WindowsResource::new();
