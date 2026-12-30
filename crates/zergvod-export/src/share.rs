@@ -246,13 +246,27 @@ impl LevelMeter {
 pub fn measure_peaks(input: &Path, job: &ExportJob) -> ExportResult<Option<Peaks>> {
     /// Quieter than this is noise.
     const LOUD: f32 = 260.0 / 32_768.0;
-    let info = SourceClip::open(input)?.info();
+    let source = SourceClip::open(input)?;
+    let info = source.info();
     let names = &info.audio_track_names;
     let voice = |name: &str| names.iter().position(|n| n == name);
     let first = (!names.is_empty()).then_some(0);
     let tracks = [voice("Discord"), voice("TeamSpeak"), first];
     for track in tracks.into_iter().flatten() {
-        let levels = encoder::sound_levels(input, track, info.duration_ms, job)?;
+        let levels = if source.needs_copy() {
+            let name = format!("zergvod-{}-{track}.tmp.mp4", std::process::id());
+            let sound = TempFile(std::env::temp_dir().join(name));
+            let plan = CopyPlan {
+                parts: &[(0, info.duration_ms as i64 * 1_000)],
+                without_video: true,
+                sound: Sound::Tracks(&[track]),
+                ..CopyPlan::default()
+            };
+            source.copy(&sound.0, plan, job)?;
+            encoder::sound_levels(&sound.0, 0, info.duration_ms, job)?
+        } else {
+            encoder::sound_levels(input, track, info.duration_ms, job)?
+        };
         if track == 0 || levels.iter().any(|&level| level > LOUD) {
             let secs = levels.len() as f64 / 10.0;
             return Ok(Peaks::from_levels(&levels, secs, &names[track]));
@@ -468,7 +482,7 @@ fn encode_to_fit(
 }
 
 /// Copies the part to encode into a file of its own, with the chosen tracks only, and says where
-/// the part begins in there. `None` if the encode needs the whole file.
+/// the part begins in there. `None` if the encode can use the whole file.
 fn cut_for_encode(
     source: &SourceClip,
     encode: &Encode,
@@ -478,7 +492,7 @@ fn cut_for_encode(
     let from_us = source.keyframe_before(secs_to_us(encode.start));
     let to_us = secs_to_us(encode.start + encode.seconds);
     let total_us = encode.info.duration_ms as i64 * 1_000;
-    if from_us <= 0 && to_us >= total_us - 1_000_000 {
+    if from_us <= 0 && to_us >= total_us - 1_000_000 && !source.needs_copy() {
         return Ok(None);
     }
     let plan = CopyPlan {

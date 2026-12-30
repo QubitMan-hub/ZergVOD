@@ -1714,6 +1714,44 @@ mod tests {
     }
 
     #[test]
+    fn sessions_of_version_4_can_be_measured_and_shared_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.mp4");
+        write_clip(&path, 640, 360, 1_000_000);
+        // Version 4 wrote no decoder setup for the sound. Its tag is the 5 in front of 48 kHz stereo.
+        let mut bytes = std::fs::read(&path).expect("read");
+        let setup = (0..bytes.len()).filter(|&i| {
+            let after = &bytes[i + 1..bytes.len().min(i + 9)];
+            bytes[i] == 5 && after.windows(2).take(5).any(|w| w == [0x11, 0x90])
+        });
+        let esds = bytes.windows(4).position(|w| w == b"esds").expect("esds");
+        let at = setup.filter(|&i| i > esds).min().expect("setup");
+        // The part around it ends before it, too: 13 bytes, and in front of them that number.
+        (bytes[at], bytes[at - 14]) = (6, 13);
+        std::fs::write(&path, bytes).expect("write");
+        let job = ExportJob::default();
+        assert!(
+            sound_levels(&path, 0, 1, &job).is_err(),
+            "Windows can read it"
+        );
+
+        let peaks = crate::measure_peaks(&path, &job).expect("measured");
+        assert!(peaks.is_some_and(|p| p.bars.len() > 5));
+        let req = crate::ShareRequest {
+            input: path,
+            out_dir: dir.path().join("Shared"),
+            end: 3.0,
+            limit_mb: 10.0,
+            tracks: vec![0],
+            format: crate::ShareFormat::Vertical,
+            ..Default::default()
+        };
+        let made = crate::share(&req, &job).expect("shared");
+        let levels = sound_levels(&made.path, 0, 1, &job).expect("sound");
+        assert!((0.1..0.32).contains(&levels[10]), "{}", levels[10]);
+    }
+
+    #[test]
     fn shared_clips_are_cut_or_encoded_and_stay_below_the_limit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let steps = write_steps(dir.path());

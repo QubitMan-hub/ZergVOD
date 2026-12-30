@@ -257,6 +257,13 @@ impl SourceClip {
         }
     }
 
+    /// ZergVOD 4 left the decoder setup of the sound out of its sessions, and Windows plays no such
+    /// file. A copy has it again.
+    pub(crate) fn needs_copy(&self) -> bool {
+        let mut configs = self.audio.iter().map(|track| &track.config);
+        configs.any(|c| c.codec == AudioCodec::AacLc && c.audio_specific_config.is_empty())
+    }
+
     /// Where a copy that should begin at `us` has to begin.
     pub(crate) fn keyframe_before(&self, us: i64) -> i64 {
         let keyframes = self.video.samples.iter().filter(|s| s.is_keyframe);
@@ -1092,9 +1099,8 @@ fn parse_audio_stsd(stsd: &[u8], name: String, timescale: u32) -> ExportResult<A
     };
     let mut cfg = AudioTrackConfig::new_aac(1, name, sample_rate, channels);
     cfg.codec = codec;
-    if let Some(asc) = find_child_box(&entry[28..], b"esds").and_then(audio_specific_config) {
-        cfg.audio_specific_config = asc.to_vec();
-    }
+    let setup = find_child_box(&entry[28..], b"esds").and_then(audio_specific_config);
+    cfg.audio_specific_config = setup.unwrap_or_default().to_vec();
     Ok(cfg)
 }
 
